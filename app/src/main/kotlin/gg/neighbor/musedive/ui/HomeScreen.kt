@@ -3,6 +3,7 @@
 
 package gg.neighbor.musedive.ui
 
+import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -39,6 +41,9 @@ import gg.neighbor.musedive.ui.theme.MuseType
 import gg.neighbor.musedive.ui.theme.Signal
 import gg.neighbor.musedive.ui.theme.Space
 import gg.neighbor.musedive.ui.theme.StatusRow
+import gg.neighbor.musedive.vdisplay.VirtualDisplayController
+import gg.neighbor.musedive.vdisplay.VirtualDisplayController.DisplayState
+import gg.neighbor.musedive.vdisplay.VirtualDisplayController.ShizukuState
 
 /** Minimal background controller screen: one Start/Stop button, clear Running/Stopped status, and essential setup. */
 @Composable
@@ -48,17 +53,45 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit) {
     val link by app.status.link.collectAsState()
     val working by app.status.working.collectAsState()
     val running by MuseLinkService.running.collectAsState()
+    val backgroundDisplay by app.prefs.backgroundDisplay.collectAsState()
+    val shizukuState by app.virtualDisplay.shizuku.collectAsState()
+    val displayState by app.virtualDisplay.displayState.collectAsState()
+    val virtualError by app.virtualDisplay.error.collectAsState()
 
     ControllerHome(
         setup = setup,
         running = running,
         link = link,
         working = working,
+        backgroundDisplay = backgroundDisplay,
+        shizukuState = shizukuState,
+        displayState = displayState,
+        virtualError = virtualError,
         onToggle = {
             if (running) {
                 MuseLinkService.quit(context)
             } else {
                 MuseLinkService.start(context)
+            }
+        },
+        onBackgroundDisplayChange = { enabled ->
+            app.prefs.setBackgroundDisplay(enabled)
+            if (enabled) {
+                val state = app.virtualDisplay.refreshShizukuStatus()
+                if (state == ShizukuState.NEEDS_PERMISSION) {
+                    app.virtualDisplay.requestPermission()
+                } else if (state == ShizukuState.READY && running) {
+                    app.virtualDisplay.start()
+                }
+            } else {
+                app.virtualDisplay.stop()
+            }
+        },
+        onGrantShizuku = { app.virtualDisplay.requestPermission() },
+        onOpenShizuku = {
+            val intent = context.packageManager.getLaunchIntentForPackage(VirtualDisplayController.SHIZUKU_PACKAGE)
+            if (intent != null) {
+                runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             }
         },
         onPair = onPair,
@@ -74,7 +107,14 @@ internal fun ControllerHome(
     running: Boolean,
     link: AppStatus.Link,
     working: Boolean,
+    backgroundDisplay: Boolean = false,
+    shizukuState: ShizukuState = ShizukuState.NOT_RUNNING,
+    displayState: DisplayState = DisplayState.OFF,
+    virtualError: String? = null,
     onToggle: () -> Unit,
+    onBackgroundDisplayChange: (Boolean) -> Unit = {},
+    onGrantShizuku: () -> Unit = {},
+    onOpenShizuku: () -> Unit = {},
     onPair: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onOpenAppInfo: () -> Unit,
@@ -109,6 +149,23 @@ internal fun ControllerHome(
     }
     val connectionOk = !needsPair && (!running || link == AppStatus.Link.Ready)
     val retryReason = (link as? AppStatus.Link.Retrying)?.reason.takeIf { running }
+
+    val displayModeText = when {
+        !backgroundDisplay -> stringResource(R.string.vdisplay_mode_real)
+        shizukuState == ShizukuState.NOT_INSTALLED -> stringResource(R.string.vdisplay_mode_not_installed)
+        shizukuState == ShizukuState.NOT_RUNNING -> stringResource(R.string.vdisplay_mode_not_running)
+        shizukuState == ShizukuState.NEEDS_PERMISSION -> stringResource(R.string.vdisplay_mode_needs_perm)
+        displayState == DisplayState.ACTIVE -> stringResource(R.string.vdisplay_mode_active)
+        displayState == DisplayState.STARTING -> stringResource(R.string.vdisplay_mode_starting)
+        displayState == DisplayState.ERROR -> stringResource(R.string.vdisplay_mode_error)
+        else -> stringResource(R.string.vdisplay_mode_real)
+    }
+    val shizukuValue = when (shizukuState) {
+        ShizukuState.READY -> stringResource(R.string.vdisplay_shizuku_ready)
+        ShizukuState.NEEDS_PERMISSION -> stringResource(R.string.vdisplay_shizuku_needs_perm)
+        ShizukuState.NOT_RUNNING -> stringResource(R.string.vdisplay_shizuku_not_running)
+        ShizukuState.NOT_INSTALLED -> stringResource(R.string.vdisplay_shizuku_not_installed)
+    }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -179,6 +236,41 @@ internal fun ControllerHome(
                         title = stringResource(R.string.controller_restricted_help),
                         onClick = onOpenAppInfo,
                     )
+                }
+
+                Row(
+                    Modifier.fillMaxWidth().padding(top = Space.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.vdisplay_toggle), style = MuseType.note)
+                        Text(displayModeText, style = MuseType.small, color = palette.ink2)
+                    }
+                    Spacer(Modifier.width(Space.m))
+                    Switch(checked = backgroundDisplay, onCheckedChange = onBackgroundDisplayChange)
+                }
+
+                if (backgroundDisplay) {
+                    StatusRow(
+                        name = stringResource(R.string.vdisplay_shizuku_label),
+                        ok = shizukuState == ShizukuState.READY && displayState != DisplayState.ERROR,
+                        value = shizukuValue,
+                        onOff = shizukuValue,
+                        raw = virtualError?.takeIf { displayState == DisplayState.ERROR },
+                    )
+                    if (shizukuState == ShizukuState.NEEDS_PERMISSION) {
+                        Key(
+                            text = stringResource(R.string.vdisplay_grant_shizuku),
+                            onClick = onGrantShizuku,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else if (shizukuState == ShizukuState.NOT_RUNNING) {
+                        Key(
+                            text = stringResource(R.string.vdisplay_open_shizuku),
+                            onClick = onOpenShizuku,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
 
                 if (!setup.agreed) {

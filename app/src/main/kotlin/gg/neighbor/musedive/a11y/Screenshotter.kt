@@ -19,13 +19,13 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 class Screenshotter(private val service: AccessibilityService) {
     private val executor = Executors.newSingleThreadExecutor()
 
-    suspend fun jpeg(maxSide: Int, quality: Double): Screenshot {
+    suspend fun jpeg(maxSide: Int, quality: Double, displayId: Int = Display.DEFAULT_DISPLAY): Screenshot {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return Screenshot.Unavailable("api_level")
-        var shot = take()
+        var shot = take(displayId)
         // The system allows about three screenshots a second.
         if (shot is Shot.Failed && shot.code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
             delay(RETRY_MS)
-            shot = take()
+            shot = take(displayId)
         }
         return when (shot) {
             is Shot.Taken -> encode(shot.bitmap, maxSide, quality)
@@ -39,8 +39,8 @@ class Screenshotter(private val service: AccessibilityService) {
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
-    private suspend fun take(): Shot = suspendCancellableCoroutine { cont ->
-        service.takeScreenshot(Display.DEFAULT_DISPLAY, executor, object : AccessibilityService.TakeScreenshotCallback {
+    private suspend fun take(displayId: Int): Shot = suspendCancellableCoroutine { cont ->
+        service.takeScreenshot(displayId, executor, object : AccessibilityService.TakeScreenshotCallback {
             override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
                 val buffer = result.hardwareBuffer
                 val hardware = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)

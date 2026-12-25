@@ -81,6 +81,11 @@ class MuseLinkService : Service() {
                 .collect { paused -> if (paused) dispatcher.stopAll() }
         }
         scope.launch {
+            app.prefs.backgroundDisplay.collect { enabled ->
+                if (enabled) app.virtualDisplay.start() else app.virtualDisplay.stop()
+            }
+        }
+        scope.launch {
             while (isActive) {
                 work.tick()
                 delay(TICK_MS)
@@ -107,6 +112,7 @@ class MuseLinkService : Service() {
                 }
                 if (app.prefs.policy.value.paused) app.prefs.setPaused(false)
                 app.prefs.shouldRun = true
+                if (app.prefs.backgroundDisplay.value) app.virtualDisplay.start()
                 followStatusInNotification()
                 ensureLink()
             }
@@ -118,6 +124,7 @@ class MuseLinkService : Service() {
         instance = null
         running.value = false
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network) }
+        app.virtualDisplay.stop()
         dispatcher.stopAll()
         scope.cancel()
         app.status.link.value = AppStatus.Link.Off

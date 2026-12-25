@@ -66,6 +66,27 @@ class SetupShots {
         assertEquals(1, toggled)
     }
 
+    @Test fun controllerBackgroundDisplayActive() {
+        compose.shoot("controller_vdisplay") {
+            ControllerHome(
+                setup = SetupState(agreed = true, accessibility = true, paired = true),
+                running = true,
+                link = AppStatus.Link.Ready,
+                working = false,
+                backgroundDisplay = true,
+                shizukuState = gg.neighbor.musedive.vdisplay.VirtualDisplayController.ShizukuState.READY,
+                displayState = gg.neighbor.musedive.vdisplay.VirtualDisplayController.DisplayState.ACTIVE,
+                onToggle = {},
+                onPair = {},
+                onOpenAccessibility = {},
+                onOpenAppInfo = {},
+                onAgree = {},
+            )
+        }
+        compose.onNodeWithText("Hidden virtual display active").assertIsDisplayed()
+        compose.onNodeWithText("Shizuku").assertIsDisplayed()
+    }
+
     @Test fun controllerNeedsSetupDisablesStart() {
         var openedA11y = false
         var openedPair = false

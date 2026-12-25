@@ -15,6 +15,7 @@ import gg.neighbor.musedive.core.command.ImeKey
 import gg.neighbor.musedive.core.command.KeyAction
 import gg.neighbor.musedive.core.command.TextField
 import gg.neighbor.musedive.core.command.TextInsert
+import gg.neighbor.musedive.vdisplay.VirtualDisplayController
 
 /** `phone.key` on Android (DESIGN.md 6.4): global actions, input-method keys, and node actions as fallbacks. */
 object GlobalKeys {
@@ -30,11 +31,28 @@ object GlobalKeys {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT else null
     }
 
+    fun virtualKeyCode(action: GlobalAction): Int? = when (action) {
+        GlobalAction.BACK -> KeyEvent.KEYCODE_BACK
+        GlobalAction.HOME -> KeyEvent.KEYCODE_HOME
+        GlobalAction.RECENTS -> KeyEvent.KEYCODE_APP_SWITCH
+        else -> null
+    }
+
     /** Returns how the key went out, or null when it cannot be pressed here. */
-    fun press(service: AccessibilityService, entry: TextEntry, action: KeyAction, field: TextField?): String? {
+    fun press(
+        service: AccessibilityService,
+        entry: TextEntry,
+        action: KeyAction,
+        field: TextField?,
+        virtualDisplay: VirtualDisplayController? = null,
+    ): String? {
         val node = field?.ref as? AccessibilityNodeInfo
         return when (action) {
-            is KeyAction.Global -> id(action.action)?.takeIf(service::performGlobalAction)?.let { "global_action" }
+            is KeyAction.Global -> if (virtualDisplay?.isActive == true) {
+                virtualKeyCode(action.action)?.takeIf(virtualDisplay::keyEvent)?.let { "virtual_key" }
+            } else {
+                id(action.action)?.takeIf(service::performGlobalAction)?.let { "global_action" }
+            }
             KeyAction.Enter -> field?.let(entry::enter)
             KeyAction.Backspace -> when {
                 entry.sendKey(KeyEvent.KEYCODE_DEL) -> "ime_key"

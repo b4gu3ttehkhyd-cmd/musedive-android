@@ -25,6 +25,9 @@ class AppLauncher(private val context: Context) {
         return runCatching { context.startActivity(intent) }.isSuccess
     }
 
+    fun componentName(app: LauncherApp): String? =
+        context.packageManager.getLaunchIntentForPackage(app.packageName)?.component?.flattenToShortString()
+
     fun homePackages(): Set<String> {
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
         val pm = context.packageManager

@@ -8,12 +8,14 @@ import android.content.Context
 import gg.neighbor.musedive.core.command.CommandTrace
 import gg.neighbor.musedive.cue.Notifications
 import gg.neighbor.musedive.link.PairingStore
+import gg.neighbor.musedive.vdisplay.VirtualDisplayController
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /** Process-wide state shared by the services and the UI (they run in one process). */
 class MuseDiveApp : Application() {
     val prefs by lazy { AppPrefs(this) }
     val pairing by lazy { PairingStore(this) }
+    val virtualDisplay by lazy { VirtualDisplayController(this) }
     val status = AppStatus()
 
     override fun onCreate() {
