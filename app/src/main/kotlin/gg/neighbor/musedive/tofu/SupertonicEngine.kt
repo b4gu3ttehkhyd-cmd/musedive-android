@@ -279,7 +279,8 @@ class SupertonicEngine(private val modelDir: File) {
             vocoderResult = vocoderSession!!.run(mapOf("latent" to finalLatentTensor))
             val wavBatch = vocoderResult[0].value as Array<FloatArray>
             val rawWav = wavBatch[0]
-            val targetLen = min(rawWav.size, wavLen.toInt().coerceAtLeast(1))
+            // Keep a small 100ms tail cushion so final consonants/syllables are never clipped.
+            val targetLen = min(rawWav.size, (wavLen + cfg.sampleRate / 10).toInt().coerceAtLeast(1))
             return rawWav.copyOf(targetLen)
         } finally {
             textIdsTensor.close()
@@ -356,33 +357,65 @@ class SupertonicEngine(private val modelDir: File) {
             return "<$safeLang>$text</$safeLang>"
         }
 
-        internal fun chunkText(text: String, maxLen: Int): List<String> {
+        fun chunkText(text: String, maxLen: Int): List<String> {
             val trimmed = text.trim()
-            if (trimmed.length <= maxLen) return listOf(trimmed)
-            val sentences = trimmed.split(Regex("(?<=[.!?])\\s+"))
+            if (trimmed.isEmpty()) return emptyList()
             val result = ArrayList<String>()
+            val paragraphs = trimmed.split(Regex("\\r?\\n+"))
+            for (para in paragraphs) {
+                val cleanPara = para.trim()
+                if (cleanPara.isEmpty()) continue
+                val sentences = cleanPara.split(Regex("(?<=[.!?。！？])\\s+|(?<=[。！？])"))
+                val cur = StringBuilder()
+                for (rawSentence in sentences) {
+                    val piece = rawSentence.trim()
+                    if (piece.isEmpty()) continue
+                    if (cur.isNotEmpty() && cur.length + piece.length + 1 > maxLen) {
+                        result += cur.toString()
+                        cur.setLength(0)
+                    }
+                    if (piece.length > maxLen) {
+                        if (cur.isNotEmpty()) {
+                            result += cur.toString()
+                            cur.setLength(0)
+                        }
+                        splitLongSentence(piece, maxLen, result)
+                    } else {
+                        if (cur.isNotEmpty()) cur.append(' ')
+                        cur.append(piece)
+                    }
+                }
+                if (cur.isNotEmpty()) result += cur.toString()
+            }
+            return result
+        }
+
+        private fun splitLongSentence(sentence: String, maxLen: Int, out: MutableList<String>) {
+            val words = sentence.split(Regex("\\s+"))
             val cur = StringBuilder()
-            for (s in sentences) {
-                val piece = s.trim()
-                if (piece.isEmpty()) continue
-                if (cur.isNotEmpty() && cur.length + piece.length + 1 > maxLen) {
-                    result += cur.toString()
+            for (word in words) {
+                if (word.isEmpty()) continue
+                if (cur.isNotEmpty() && cur.length + word.length + 1 > maxLen) {
+                    out += cur.toString()
                     cur.setLength(0)
                 }
-                if (piece.length > maxLen) {
+                if (word.length > maxLen) {
+                    if (cur.isNotEmpty()) {
+                        out += cur.toString()
+                        cur.setLength(0)
+                    }
                     var start = 0
-                    while (start < piece.length) {
-                        val end = min(piece.length, start + maxLen)
-                        result += piece.substring(start, end).trim()
+                    while (start < word.length) {
+                        val end = min(word.length, start + maxLen)
+                        out += word.substring(start, end)
                         start = end
                     }
                 } else {
                     if (cur.isNotEmpty()) cur.append(' ')
-                    cur.append(piece)
+                    cur.append(word)
                 }
             }
-            if (cur.isNotEmpty()) result += cur.toString()
-            return result
+            if (cur.isNotEmpty()) out += cur.toString()
         }
     }
 }

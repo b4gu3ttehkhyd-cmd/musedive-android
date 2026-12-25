@@ -332,7 +332,8 @@ class TalkController(
                 }
                 activeTurnJob = replyJob
 
-                // Monitor the turn: as soon as Tofu begins answering, listen with hardware AEC for voice barge-in.
+                // Monitor the turn: wait until audio is actually playing (plus brief AEC settle) before listening for barge-in,
+                // so AEC calibrates against live playback instead of pre-synthesis silence.
                 var bargeInTriggered = false
                 while (isActive && replyJob.isActive) {
                     if (!canListenForBargeIn()) {
@@ -340,14 +341,16 @@ class TalkController(
                         delay(BARGE_IN_POLL_MS)
                         continue
                     }
-                    if (!isSpeaking()) {
+                    if (!speaker.playingAudio.value) {
                         delay(BARGE_IN_POLL_MS)
                         continue
                     }
+                    delay(BARGE_IN_AUDIO_SETTLE_MS)
+                    if (!replyJob.isActive || !speaker.playingAudio.value || !canListenForBargeIn()) continue
                     status.continuousState.value = ContinuousState.LISTENING
                     val bargePcm = recorder.listenContinuous(
                         useEchoCancellation = true,
-                        isAssistantSpeaking = { isSpeaking() },
+                        isAssistantSpeaking = { speaker.playingAudio.value || isSpeaking() },
                         shouldContinue = {
                             canListenForBargeIn() && (replyJob.isActive || bargeInTriggered)
                         },
@@ -468,18 +471,15 @@ class TalkController(
                 if (shouldSpeak) {
                     spokeAnyReply = true
                     status.talk.value = TalkPhase.ANSWERING
-                    val gen = currentTurnSpeakGen
-                    scope.launch { speaker.speak(text, gen) }
+                    speaker.enqueue(scope, text, currentTurnSpeakGen)
                 }
             },
         ).run(chat, node, pcm)
         if (turns.get() != id) return
         if (outcome is VoiceTurn.Outcome.Failed) tell(R.string.talk_failed)
         if (!spokeAnyReply) return
-        // Let the last reply be heard to the end before the turn is over.
-        delay(SPEECH_START_MS)
-        if (turns.get() != id) return
-        speaker.speaking.first { !it || turns.get() != id }
+        // Wait accurately until every queued sentence finishes playing (or until interrupted).
+        speaker.awaitIdle(currentTurnSpeakGen)
     }
 
     private fun tell(message: Int) {
@@ -492,11 +492,10 @@ class TalkController(
         const val POLL_MS = 200L
         const val CONTINUOUS_POLL_MS = 250L
         const val BARGE_IN_POLL_MS = 100L
+        const val BARGE_IN_AUDIO_SETTLE_MS = 300L
         const val WAKE_CHIME_SETTLE_MS = 320L
         const val POST_SPEECH_COOLDOWN_MS = 500L
         /** Quiet inactivity timeout before returning from active hands-free chat to "hey Tofu" standby. */
         const val CONVERSATION_IDLE_TIMEOUT_MS = 45_000L
-        /** Text-to-speech takes a moment to report that it started speaking. */
-        const val SPEECH_START_MS = 500L
     }
 }
