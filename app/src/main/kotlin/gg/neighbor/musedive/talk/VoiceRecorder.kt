@@ -65,8 +65,12 @@ class VoiceRecorder(private val context: Context) {
         val detector = VoiceEndDetector(rate)
         val kept = ArrayList<ShortArray>()
         var skip = rate * SKIP_MS / 1000
-        var manualPeakRms = 0.0
+        var totalSamples = 0
+        var manualSpeakerRms = 0.0
         var manualDropSamples = 0
+        var manualVoiceStreak = 0
+        var lastSpeakerEnd = 0
+        var endedByRelativeDrop = false
         try {
             recorder.startRecording()
             val buffer = ShortArray(block)
@@ -81,18 +85,40 @@ class VoiceRecorder(private val context: Context) {
                     if (chunk.isEmpty()) continue
                 }
                 kept += chunk
+                totalSamples += chunk.size
                 if (detector.feed(chunk)) break
-                // Relative-drop guard: if room noise stays slightly above VoiceEndDetector's fixed floor
-                // after the user finishes speaking, still end cleanly once volume drops well below their peak voice.
+                // Lock end-of-speech onto the user's own near-field speaking volume so background noise
+                // and other people talking further away cannot keep press-Talk listening stuck open.
                 val rms = gg.neighbor.musedive.tofu.ContinuousVad.rms(chunk)
                 if (detector.heardSpeech) {
-                    if (rms > manualPeakRms) manualPeakRms = rms
-                    val dropThreshold = (manualPeakRms * 0.30).coerceIn(260.0, 750.0)
-                    if (manualPeakRms >= 550.0 && rms < dropThreshold) {
+                    if (manualSpeakerRms == 0.0 || rms >= manualSpeakerRms) {
+                        manualSpeakerRms = if (manualSpeakerRms == 0.0) rms else manualSpeakerRms * 0.65 + rms * 0.35
+                    } else if (rms >= manualSpeakerRms * 0.70) {
+                        manualSpeakerRms = manualSpeakerRms * 0.85 + rms * 0.15
+                    }
+                    val dropThreshold = (manualSpeakerRms * 0.52).coerceIn(280.0, 2200.0)
+                    if (manualSpeakerRms >= 500.0 && rms < dropThreshold) {
+                        manualVoiceStreak = 0
                         manualDropSamples += chunk.size
-                        if (manualDropSamples >= rate) break // 1.0s clearly below speaker's voice
+                        if (manualDropSamples >= (rate * 85) / 100) {
+                            endedByRelativeDrop = true
+                            break // 850ms clearly below speaker's voice
+                        }
+                    } else if (manualDropSamples > 0) {
+                        manualVoiceStreak++
+                        if (manualVoiceStreak >= 2 || rms >= dropThreshold * 1.30) {
+                            manualDropSamples = 0
+                            manualVoiceStreak = 0
+                            lastSpeakerEnd = totalSamples
+                        } else {
+                            manualDropSamples += chunk.size
+                            if (manualDropSamples >= (rate * 85) / 100) {
+                                endedByRelativeDrop = true
+                                break
+                            }
+                        }
                     } else {
-                        manualDropSamples = 0
+                        lastSpeakerEnd = totalSamples
                     }
                 }
             }
@@ -100,9 +126,19 @@ class VoiceRecorder(private val context: Context) {
             runCatching { recorder.stop() }
             recorder.release()
         }
-        val pcm = ShortArray(kept.sumOf { it.size })
+        val keepSamples = if (endedByRelativeDrop && lastSpeakerEnd > 0) {
+            (lastSpeakerEnd + (rate * 3) / 10).coerceAtMost(totalSamples)
+        } else {
+            totalSamples
+        }
+        val pcm = ShortArray(keepSamples)
         var at = 0
-        kept.forEach { it.copyInto(pcm, at); at += it.size }
+        for (part in kept) {
+            if (at >= keepSamples) break
+            val len = minOf(part.size, keepSamples - at)
+            part.copyInto(pcm, at, 0, len)
+            at += len
+        }
         val realSpeech = gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(pcm, rate)
         Note(pcm, realSpeech)
     }
