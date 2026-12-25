@@ -78,7 +78,7 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit) {
             app.prefs.setBackgroundDisplay(enabled)
             if (enabled) {
                 val state = app.virtualDisplay.refreshShizukuStatus()
-                if (state == ShizukuState.NEEDS_PERMISSION) {
+                if (state == ShizukuState.NEEDS_PERMISSION || state == ShizukuState.NOT_RUNNING) {
                     app.virtualDisplay.requestPermission()
                 } else if (state == ShizukuState.READY && running) {
                     app.virtualDisplay.start()
@@ -87,7 +87,14 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit) {
                 app.virtualDisplay.stop()
             }
         },
-        onGrantShizuku = { app.virtualDisplay.requestPermission() },
+        onGrantShizuku = {
+            if (!app.virtualDisplay.requestPermission()) {
+                val intent = context.packageManager.getLaunchIntentForPackage(VirtualDisplayController.SHIZUKU_PACKAGE)
+                if (intent != null) {
+                    runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                }
+            }
+        },
         onOpenShizuku = {
             val intent = context.packageManager.getLaunchIntentForPackage(VirtualDisplayController.SHIZUKU_PACKAGE)
             if (intent != null) {

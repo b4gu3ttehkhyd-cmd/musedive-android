@@ -43,6 +43,7 @@ class VirtualDisplayController(context: Context) {
     @Volatile private var remote: IVirtualDisplayService? = null
     @Volatile private var bound = false
     @Volatile private var wantActive = false
+    @Volatile private var pendingPermissionRequest = false
 
     val widthPx: Int = DEFAULT_WIDTH_PX
     val heightPx: Int = DEFAULT_HEIGHT_PX
@@ -53,6 +54,7 @@ class VirtualDisplayController(context: Context) {
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(app.packageName, VirtualDisplayShellService::class.java.name))
+            .tag("vdisplay")
             .daemon(false)
             .processNameSuffix("vdisplay")
             .debuggable(BuildConfig.DEBUG)
@@ -98,8 +100,13 @@ class VirtualDisplayController(context: Context) {
     }
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
-        refreshShizukuStatus()
-        if (wantActive && _shizuku.value == ShizukuState.READY && !isActive) start()
+        val state = refreshShizukuStatus()
+        if (pendingPermissionRequest && state == ShizukuState.NEEDS_PERMISSION) {
+            pendingPermissionRequest = false
+            requestPermission()
+        } else if (wantActive && state == ShizukuState.READY && !isActive) {
+            start()
+        }
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
@@ -112,6 +119,7 @@ class VirtualDisplayController(context: Context) {
 
     private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode != REQUEST_CODE_SHIZUKU) return@OnRequestPermissionResultListener
+        pendingPermissionRequest = false
         refreshShizukuStatus()
         if (grantResult == PackageManager.PERMISSION_GRANTED && wantActive) start()
     }
@@ -133,7 +141,21 @@ class VirtualDisplayController(context: Context) {
 
     fun requestPermission(): Boolean {
         val state = refreshShizukuStatus()
-        if (state != ShizukuState.NEEDS_PERMISSION) return state == ShizukuState.READY
+        if (state == ShizukuState.READY) {
+            pendingPermissionRequest = false
+            return true
+        }
+        if (state == ShizukuState.NOT_RUNNING) {
+            pendingPermissionRequest = true
+            return false
+        }
+        if (state != ShizukuState.NEEDS_PERMISSION) {
+            pendingPermissionRequest = false
+            return false
+        }
+        pendingPermissionRequest = false
+        val permanentlyDenied = runCatching { Shizuku.shouldShowRequestPermissionRationale() }.getOrDefault(false)
+        if (permanentlyDenied) return false
         return runCatching {
             Shizuku.requestPermission(REQUEST_CODE_SHIZUKU)
             true
@@ -181,6 +203,7 @@ class VirtualDisplayController(context: Context) {
 
     fun stop() {
         wantActive = false
+        pendingPermissionRequest = false
         val current = remote
         remote = null
         val wasBound = bound

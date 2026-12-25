@@ -4,6 +4,7 @@
 package gg.neighbor.musedive.a11y
 
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -27,7 +28,13 @@ internal class CursorMotion(
     }
     fun x(now: Long) = x0 + (targetX - x0) * progress(now)
     fun y(now: Long) = y0 + (targetY - y0) * progress(now)
-    fun opacity(now: Long) = 1f - ((now - start - hold - 480) / 240f).coerceIn(0f, 1f)
+    fun opacity(now: Long) = 1f - ((now - start - hold - FADE_DELAY_MS) / FADE_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+    val endTimeMs: Long get() = start + hold + FADE_DELAY_MS + FADE_DURATION_MS
+
+    companion object {
+        const val FADE_DELAY_MS = 140L
+        const val FADE_DURATION_MS = 220L
+    }
 }
 
 /** Only the service owns the overlay. Gesture dispatch never waits for the UI thread or an animation. */
@@ -36,12 +43,14 @@ class MuseCursor(private val service: PilotAccessibilityService) {
     private val windows by lazy { service.getSystemService(WindowManager::class.java) }
     private var view: Pointer? = null
     private var motion: CursorMotion? = null
+    private var frameTask: Runnable? = null
+    private var cleanupTask: Runnable? = null
 
     fun tap(x: Float, y: Float, hold: Long, secondTap: Long = 0) {
         val start = SystemClock.uptimeMillis()
         main.post {
             val old = motion
-            show(CursorMotion(start, old?.x(start) ?: x, old?.y(start) ?: y, x, y, 125, hold, false, secondTap))
+            show(CursorMotion(start, old?.x(start) ?: x, old?.y(start) ?: y, x, y, TAP_TRAVEL_MS, hold, false, secondTap))
         }
     }
 
@@ -52,6 +61,7 @@ class MuseCursor(private val service: PilotAccessibilityService) {
 
     private fun show(next: CursorMotion) {
         if (PilotAccessibilityService.current !== service) return
+        cancelTimers()
         motion = next
         if (view == null) {
             val pointer = Pointer()
@@ -71,20 +81,69 @@ class MuseCursor(private val service: PilotAccessibilityService) {
                 view = pointer
             } catch (_: WindowManager.BadTokenException) {
                 motion = null
+                return
             } catch (_: SecurityException) {
                 motion = null
+                return
             } catch (_: WindowManager.InvalidDisplayException) {
                 motion = null
+                return
             }
         }
-        view?.invalidate()
+        view?.apply {
+            alpha = 1f
+            visibility = View.VISIBLE
+            invalidate()
+        }
+
+        val tick = object : Runnable {
+            override fun run() {
+                if (motion !== next) return
+                val v = view ?: return
+                val a = next.opacity(SystemClock.uptimeMillis())
+                if (a <= 0f) {
+                    removeOverlay()
+                    return
+                }
+                v.alpha = a
+                v.invalidate()
+                main.postDelayed(this, FRAME_MS)
+            }
+        }
+        val cleanup = Runnable {
+            if (motion === next) removeOverlay()
+        }
+        frameTask = tick
+        cleanupTask = cleanup
+        val remaining = (next.endTimeMs - SystemClock.uptimeMillis()).coerceAtLeast(0L)
+        main.postDelayed(tick, FRAME_MS)
+        main.postDelayed(cleanup, remaining + CLEANUP_MARGIN_MS)
     }
 
     fun clear() {
-        main.removeCallbacksAndMessages(null)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            removeOverlay()
+        } else {
+            main.post(::removeOverlay)
+        }
+    }
+
+    private fun cancelTimers() {
+        frameTask?.let(main::removeCallbacks)
+        cleanupTask?.let(main::removeCallbacks)
+        frameTask = null
+        cleanupTask = null
+    }
+
+    private fun removeOverlay() {
+        cancelTimers()
         motion = null
-        view?.let { runCatching { windows.removeViewImmediate(it) } }
+        val current = view ?: return
         view = null
+        current.alpha = 0f
+        current.visibility = View.GONE
+        runCatching { windows.removeViewImmediate(current) }
+            .onFailure { runCatching { windows.removeView(current) } }
     }
 
     private inner class Pointer : View(service) {
@@ -93,12 +152,12 @@ class MuseCursor(private val service: PilotAccessibilityService) {
         private val density = resources.displayMetrics.density
         private val arrow = Path().apply {
             moveTo(0f, 0f)
-            lineTo(4f, 25f)
-            lineTo(10f, 19f)
-            lineTo(15f, 29f)
-            lineTo(20f, 26f)
-            lineTo(15f, 16f)
-            lineTo(24f, 15f)
+            lineTo(2.5f, 16f)
+            lineTo(6.5f, 12f)
+            lineTo(9.5f, 18.5f)
+            lineTo(12.5f, 17f)
+            lineTo(9.5f, 10.5f)
+            lineTo(15f, 10f)
             close()
         }
 
@@ -110,11 +169,7 @@ class MuseCursor(private val service: PilotAccessibilityService) {
         override fun onDraw(canvas: Canvas) {
             val m = motion ?: return
             val now = SystemClock.uptimeMillis()
-            val alpha = m.opacity(now)
-            if (alpha <= 0f) {
-                main.post { if (motion === m) clear() }
-                return
-            }
+            if (m.opacity(now) <= 0f) return
             getLocationOnScreen(origin)
             canvas.translate(-origin[0].toFloat(), -origin[1].toFloat())
             canvas.scale(density, density)
@@ -125,38 +180,34 @@ class MuseCursor(private val service: PilotAccessibilityService) {
             val x = m.x(now) / density
             val y = m.y(now) / density
             canvas.translate(x, y)
-            canvas.scale(if (x + 26 > width / density) -1f else 1f, if (y + 31 > height / density) -1f else 1f)
+            canvas.scale(if (x + 17 > width / density) -1f else 1f, if (y + 20 > height / density) -1f else 1f)
             paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 4f
-            paint.color = 0xFF321A14.toInt()
-            paint.alpha = (125 * alpha).toInt()
-            canvas.drawPath(arrow, paint)
-            paint.strokeWidth = 2.5f
-            paint.color = android.graphics.Color.WHITE
-            paint.alpha = (255 * alpha).toInt()
+            paint.strokeWidth = 1.6f
+            paint.color = Color.WHITE
+            paint.alpha = 230
             canvas.drawPath(arrow, paint)
             paint.style = Paint.Style.FILL
-            paint.color = ORANGE
-            paint.alpha = (255 * alpha).toInt()
+            paint.color = CURSOR_BLACK
+            paint.alpha = 255
             canvas.drawPath(arrow, paint)
-            // No frames are needed while a stationary pointer waits for the fade.
-            val age = now - m.start
-            val still = if (m.swipe) age >= m.hold else age >= m.secondTap + 380
-            if (still && age < m.hold + 480) {
-                postInvalidateDelayed(m.hold + 480 - age)
-            } else postInvalidateOnAnimation()
         }
 
         private fun ripple(canvas: Canvas, m: CursorMotion, age: Long) {
-            if (age !in 0..380L) return
-            val t = age / 380f
+            if (age !in 0..RIPPLE_MS) return
+            val t = age / RIPPLE_MS.toFloat()
             paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 3f - 1.5f * t
-            paint.color = ORANGE
-            paint.alpha = (225 * (1 - t)).toInt()
-            canvas.drawCircle(m.targetX / density, m.targetY / density, 5 + 29 * t * (2 - t), paint)
+            paint.strokeWidth = 1.6f - 0.8f * t
+            paint.color = CURSOR_BLACK
+            paint.alpha = (140 * (1 - t)).toInt()
+            canvas.drawCircle(m.targetX / density, m.targetY / density, 3f + 11f * t * (2 - t), paint)
         }
     }
 
-    private companion object { const val ORANGE = 0xFFE5532D.toInt() }
+    private companion object {
+        const val CURSOR_BLACK = 0xFF111111.toInt()
+        const val TAP_TRAVEL_MS = 80L
+        const val RIPPLE_MS = 180L
+        const val FRAME_MS = 16L
+        const val CLEANUP_MARGIN_MS = 32L
+    }
 }
