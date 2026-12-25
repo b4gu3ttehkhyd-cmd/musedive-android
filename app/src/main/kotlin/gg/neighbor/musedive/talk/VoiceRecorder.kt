@@ -65,6 +65,8 @@ class VoiceRecorder(private val context: Context) {
         val detector = VoiceEndDetector(rate)
         val kept = ArrayList<ShortArray>()
         var skip = rate * SKIP_MS / 1000
+        var manualPeakRms = 0.0
+        var manualDropSamples = 0
         try {
             recorder.startRecording()
             val buffer = ShortArray(block)
@@ -80,6 +82,19 @@ class VoiceRecorder(private val context: Context) {
                 }
                 kept += chunk
                 if (detector.feed(chunk)) break
+                // Relative-drop guard: if room noise stays slightly above VoiceEndDetector's fixed floor
+                // after the user finishes speaking, still end cleanly once volume drops well below their peak voice.
+                val rms = gg.neighbor.musedive.tofu.ContinuousVad.rms(chunk)
+                if (detector.heardSpeech) {
+                    if (rms > manualPeakRms) manualPeakRms = rms
+                    val dropThreshold = (manualPeakRms * 0.30).coerceIn(260.0, 750.0)
+                    if (manualPeakRms >= 550.0 && rms < dropThreshold) {
+                        manualDropSamples += chunk.size
+                        if (manualDropSamples >= rate) break // 1.0s clearly below speaker's voice
+                    } else {
+                        manualDropSamples = 0
+                    }
+                }
             }
         } finally {
             runCatching { recorder.stop() }
@@ -154,9 +169,12 @@ class VoiceRecorder(private val context: Context) {
             recorder.startRecording()
             val buffer = ShortArray(block)
             while (currentCoroutineContext().isActive && shouldContinue()) {
+                val n = recorder.read(buffer, 0, block)
+                if (n <= 0) break
+                val chunk = buffer.copyOf(n)
                 if (finishContinuous) {
                     finishContinuous = false
-                    val flushed = vad.flushNow()
+                    val flushed = vad.flushNow(chunk)
                     onLevel(0f)
                     if (flushed != null &&
                         gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(
@@ -178,9 +196,6 @@ class VoiceRecorder(private val context: Context) {
                     }
                     break
                 }
-                val n = recorder.read(buffer, 0, block)
-                if (n <= 0) break
-                val chunk = buffer.copyOf(n)
                 when (val ev = vad.feed(chunk)) {
                     is gg.neighbor.musedive.tofu.ContinuousVad.Event.Idle -> {
                         if (speechNotified) {

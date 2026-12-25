@@ -55,6 +55,7 @@ class ContinuousVad(
     private var speechSamples = 0
     private var silenceSamples = 0
     private var trailingVoiceStreak = 0
+    private var utteranceVoicePeak = 0.0
     private var utteranceSamples = 0
     private val captured = ArrayList<ShortArray>()
 
@@ -62,12 +63,17 @@ class ContinuousVad(
 
     /**
      * Immediately finalizes and returns any captured speech when the user taps Tofu to send now.
+     * Optionally appends [extraChunk] (the just-read mic frame) before flushing so tap-to-send never races with reset.
      * Returns null if no real speech has been captured yet (so tapping while idle never sends silence/filler).
      */
-    fun flushNow(): Event.UtteranceReady? {
+    fun flushNow(extraChunk: ShortArray? = null): Event.UtteranceReady? {
         if (!inSpeech || captured.isEmpty() || speechSamples < minFlushSpeechSamples) {
             reset()
             return null
+        }
+        if (extraChunk != null && extraChunk.isNotEmpty()) {
+            captured += extraChunk.copyOf()
+            utteranceSamples += extraChunk.size
         }
         val pcm = ShortArray(utteranceSamples)
         var pos = 0
@@ -92,6 +98,7 @@ class ContinuousVad(
         speechSamples = 0
         silenceSamples = 0
         trailingVoiceStreak = 0
+        utteranceVoicePeak = 0.0
         utteranceSamples = 0
         captured.clear()
     }
@@ -161,6 +168,7 @@ class ContinuousVad(
                 speechSamples = chunk.size
                 silenceSamples = 0
                 trailingVoiceStreak = 0
+                utteranceVoicePeak = rms
                 captured.clear()
                 for (pre in preRoll) captured += pre
                 captured += chunk.copyOf()
@@ -211,7 +219,17 @@ class ContinuousVad(
         captured += chunk.copyOf()
         utteranceSamples += chunk.size
 
-        if (isVoiceFrame) {
+        // Once the user has spoken, require frames to stay above a fraction of their own speaking loudness
+        // to keep extending the utterance so moderate room/background noise cannot hold listening open forever.
+        val continueThreshold = if (confirmedSpeech) {
+            maxOf(threshold, (utteranceVoicePeak * 0.32).coerceAtMost(900.0))
+        } else {
+            threshold
+        }
+        val isContinuingVoice = isVoiceFrame && rms >= continueThreshold
+
+        if (isContinuingVoice) {
+            if (rms > utteranceVoicePeak) utteranceVoicePeak = rms
             speechSamples += chunk.size
             if (speechSamples >= minSpeechSamples) confirmedSpeech = true
             if (startedDuringProtectedAudio && !speechNotified && speechSamples >= protectedConfirmSamples) {
@@ -222,7 +240,7 @@ class ContinuousVad(
                 // voice frames or clearly strong voice to reset the end-of-speech timer, so isolated background
                 // clicks/breaths cannot keep listening stuck forever.
                 trailingVoiceStreak++
-                if (trailingVoiceStreak >= 2 || rms >= threshold * 1.35) {
+                if (trailingVoiceStreak >= 2 || rms >= continueThreshold * 1.35) {
                     silenceSamples = 0
                     trailingVoiceStreak = 0
                 } else {
