@@ -54,15 +54,21 @@ object Notifications {
             else -> context.getString(linkText(link))
         }
         val reason = (link as? AppStatus.Link.Retrying)?.reason
-        val firstAction = if (continuous != AppStatus.ContinuousState.OFF && !paused) {
-            val isMuted = continuous == AppStatus.ContinuousState.MUTED
-            action(
+        val firstAction = when {
+            phase == TalkPhase.ANSWERING -> action(
                 context,
-                if (isMuted) R.string.action_unmute else R.string.action_mute,
-                MuseLinkService.pendingAction(context, MuseLinkService.ACTION_TOGGLE_MUTE),
+                R.string.action_interrupt,
+                MuseLinkService.pendingAction(context, MuseLinkService.ACTION_INTERRUPT),
             )
-        } else {
-            action(context, R.string.action_talk, talkIntent(context))
+            continuous != AppStatus.ContinuousState.OFF && !paused -> {
+                val isMuted = continuous == AppStatus.ContinuousState.MUTED
+                action(
+                    context,
+                    if (isMuted) R.string.action_unmute else R.string.action_mute,
+                    MuseLinkService.pendingAction(context, MuseLinkService.ACTION_TOGGLE_MUTE),
+                )
+            }
+            else -> action(context, R.string.action_talk, talkIntent(context))
         }
         return Notification.Builder(context, CHANNEL_LINK)
             .setSmallIcon(R.drawable.ic_talk)

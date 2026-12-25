@@ -20,7 +20,10 @@ import gg.neighbor.musedive.museDive
  * "Muse is working…" while Muse acts on the phone, then a short notice with a sound when it has finished: Muse's
  * own last words, or "Done ✓" / "Stopped ✕" (DESIGN.md 9). In front of MuseDive itself, an in-app banner instead.
  */
-class WorkNotifier(private val context: Context) : CommandListener {
+class WorkNotifier(
+    private val context: Context,
+    private val onJobEvent: (started: Boolean, ok: Boolean) -> Unit = { _, _ -> },
+) : CommandListener {
     private val cue = WorkCue()
     private var atWork = 0
     private val lock = Any()
@@ -40,6 +43,7 @@ class WorkNotifier(private val context: Context) : CommandListener {
         atWork++
         val began = cue.begin(now()) == WorkCue.Event.Began
         status.working.value = true
+        onJobEvent(true, true)
         if (began && canNotify()) {
             manager.cancel(Notifications.ID_RESULT)
             manager.notify(Notifications.ID_WORK, Notifications.working(context))
@@ -50,6 +54,7 @@ class WorkNotifier(private val context: Context) : CommandListener {
         if (!WorkCue.isJob(command)) return
         atWork = (atWork - 1).coerceAtLeast(0)
         cue.end(now(), ok)
+        onJobEvent(false, ok)
     }
 
     fun replied(text: String) = synchronized(lock) { cue.replied(now(), text) }
@@ -73,7 +78,7 @@ class WorkNotifier(private val context: Context) : CommandListener {
         }
         if (status.appInFront.value || !canNotify()) {
             status.banner.value = Finish(event.ok, title, body)
-            Tones.finished()
+            if (!event.ok) Tones.finished()
         } else {
             manager.notify(Notifications.ID_RESULT, Notifications.result(context, title, body))
         }

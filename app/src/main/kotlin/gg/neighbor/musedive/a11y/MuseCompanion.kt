@@ -92,14 +92,19 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
     private var continuousListening = false
     private var continuousMuted = false
     private var wakeStandby = false
+    private var lastResident = true
     private var customPack: gg.neighbor.musedive.tofu.CustomAvatarPack? = null
 
     fun update(allowed: Boolean, resident: Boolean, phase: TalkPhase, working: Boolean) {
         val active = phase != TalkPhase.IDLE
-        if (!resident && tucked) setTucked(false)
-        if (!active || resident) suppressed = false
-        if (!allowed || suppressed || (!resident && !active)) return hide()
-        peeking = tucked && !active
+        if (resident && !lastResident && tucked) setTucked(false)
+        if (!resident && lastResident) {
+            fx = if (fx < .5f) 0f else 1f
+            setTucked(true)
+        }
+        lastResident = resident
+        if (!allowed) return hide()
+        peeking = (!resident || tucked) && !active
         look = MuseLook(when (phase) {
             TalkPhase.IDLE -> if (working) MuseMode.THINKING else MuseMode.IDLE
             TalkPhase.PREPARING -> MuseMode.BOOT
@@ -110,9 +115,10 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
         contentDescription = service.getString(when {
             peeking -> R.string.avatar_show
             phase == TalkPhase.LISTENING -> R.string.home_send
+            phase == TalkPhase.ANSWERING -> R.string.action_interrupt
             else -> R.string.home_talk
         })
-        params.flags = flagsBase or if (working) Params.FLAG_NOT_TOUCHABLE else 0
+        params.flags = flagsBase or if (working && phase != TalkPhase.ANSWERING) Params.FLAG_NOT_TOUCHABLE else 0
         params.width = dp(if (active) 124 else if (peeking) 48 else 84)
         params.height = params.width
         place()
@@ -157,6 +163,12 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
         position.edit().putBoolean("tucked", value).putFloat("x", fx).putFloat("y", fy).apply()
     }
 
+    private fun restoreFromEdge() {
+        setTucked(false)
+        if (!app.prefs.showAvatar.value) app.prefs.setAvatar(true)
+        refresh()
+    }
+
     private fun refresh() {
         update(true, app.prefs.showAvatar.value, app.status.talk.value, app.status.working.value)
     }
@@ -164,16 +176,16 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
     init {
         setOnClickListener {
             if (peeking) {
-                setTucked(false)
-                refresh()
+                restoreFromEdge()
             } else TalkTrigger.press(service)
         }
         setOnLongClickListener {
             held = true
-            suppressed = true
-            setTucked(false)
+            // Tuck Tofu to the nearest left or right edge so a small part still peeks out and can be tapped back.
+            fx = if (fx < .5f) 0f else 1f
+            setTucked(true)
             app.prefs.setAvatar(false)
-            hide()
+            refresh()
             true
         }
     }
@@ -193,10 +205,7 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
                 val dy = event.rawY - y0
                 if (moving || dx * dx + dy * dy > slop * slop) {
                     removeCallbacks(longPress)
-                    if (peeking) {
-                        setTucked(false)
-                        refresh()
-                    }
+                    if (peeking) restoreFromEdge()
                     moving = true
                     place(dx, dy)
                     x0 = event.rawX

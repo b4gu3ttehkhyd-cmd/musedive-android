@@ -10,6 +10,9 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import gg.neighbor.musedive.core.muse.MuseVoiceNote
 import gg.neighbor.musedive.core.muse.VoiceEndDetector
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +23,7 @@ import kotlinx.coroutines.withContext
 /** One spoken note: 16 kHz mono PCM until the speaker goes quiet, the length limit, or [finishNow]. */
 class VoiceRecorder(private val context: Context) {
     class Note(val pcm: ShortArray, val heardSpeech: Boolean)
+    class CapturedUtterance(val pcm: ShortArray, val duringMedia: Boolean)
 
     @Volatile private var finish = false
 
@@ -71,26 +75,38 @@ class VoiceRecorder(private val context: Context) {
         val pcm = ShortArray(kept.sumOf { it.size })
         var at = 0
         kept.forEach { it.copyInto(pcm, at); at += it.size }
-        Note(pcm, detector.heardSpeech || (finish && pcm.isNotEmpty()))
+        val realSpeech = gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(pcm, rate)
+        Note(pcm, realSpeech)
     }
 
     /**
      * Listens continuously with adaptive VAD until a real spoken utterance completes or [shouldContinue] returns false.
      * Immediately stops and releases the microphone when paused, muted, or inside a privacy-excluded app.
+     * Uses VOICE_COMMUNICATION + AcousticEchoCanceler + NoiseSuppressor (with AGC disabled so distant
+     * background voices/media are not boosted) so reel/video audio and Tofu's own TTS do not trigger sends.
      */
     @SuppressLint("MissingPermission")
     suspend fun listenContinuous(
         shouldContinue: () -> Boolean,
         onLevel: (Float) -> Unit,
         onSpeechStarted: () -> Unit,
-    ): ShortArray? = withContext(Dispatchers.IO) {
+        useEchoCancellation: Boolean = true,
+        isAssistantSpeaking: () -> Boolean = { false },
+        isMediaPlaying: () -> Boolean = { false },
+        isChimePlaying: () -> Boolean = { false },
+    ): CapturedUtterance? = withContext(Dispatchers.IO) {
         if (!permitted() || !shouldContinue()) return@withContext null
         val rate = MuseVoiceNote.RATE
         val block = rate / 10 // 100 ms chunks
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val source = if (useEchoCancellation) {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        } else {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        }
         val recorder = runCatching {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                source,
                 rate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
@@ -101,7 +117,28 @@ class VoiceRecorder(private val context: Context) {
             recorder.release()
             return@withContext null
         }
-        val vad = gg.neighbor.musedive.tofu.ContinuousVad(rate)
+        val aec = if (useEchoCancellation && AcousticEchoCanceler.isAvailable()) {
+            runCatching { AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+        } else {
+            null
+        }
+        val ns = if (NoiseSuppressor.isAvailable()) {
+            runCatching { NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+        } else {
+            null
+        }
+        // Explicitly disable AGC when present so distant TV/people aren't amplified into near-field loudness.
+        val agc = if (AutomaticGainControl.isAvailable()) {
+            runCatching { AutomaticGainControl.create(recorder.audioSessionId)?.apply { enabled = false } }.getOrNull()
+        } else {
+            null
+        }
+        val vad = gg.neighbor.musedive.tofu.ContinuousVad(
+            sampleRate = rate,
+            isAssistantSpeaking = isAssistantSpeaking,
+            isMediaPlaying = isMediaPlaying,
+            isChimePlaying = isChimePlaying,
+        )
         var speechNotified = false
         try {
             recorder.startRecording()
@@ -124,20 +161,33 @@ class VoiceRecorder(private val context: Context) {
                     }
                     is gg.neighbor.musedive.tofu.ContinuousVad.Event.UtteranceReady -> {
                         onLevel(0f)
-                        return@withContext ev.pcm
+                        val duringMedia = ev.duringMedia || isMediaPlaying()
+                        if (gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(
+                                pcm = ev.pcm,
+                                sampleRate = rate,
+                                strictBackground = true,
+                                duringMedia = duringMedia,
+                            )
+                        ) {
+                            return@withContext CapturedUtterance(ev.pcm, duringMedia)
+                        }
+                        speechNotified = false
                     }
                 }
             }
         } finally {
             onLevel(0f)
             runCatching { recorder.stop() }
+            runCatching { aec?.release() }
+            runCatching { ns?.release() }
+            runCatching { agc?.release() }
             recorder.release()
         }
         null
     }
 
     private companion object {
-        /** Drops the start tone from the note (the iPhone drops 0.4 s; Android's tone is shorter). */
-        const val SKIP_MS = 300
+        /** Drops the start tone and tap vibration from the note so they cannot trigger ASR. */
+        const val SKIP_MS = 450
     }
 }

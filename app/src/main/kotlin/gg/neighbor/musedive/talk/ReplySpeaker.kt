@@ -10,6 +10,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.PlaybackParams
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -26,32 +27,48 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Speaks Tofu's replies using:
+ * Speaks Tofu's full replies sentence-by-sentence in a serialized queue using:
  * 1. Jeffrey's imported custom voice pack (Supertonic style, Piper/VITS ONNX, or Reference WAV pack), or
  * 2. Built-in open-weight Supertonic-2 on-device neural young female English voice (F1/F2/F3, 44.1 kHz), with
- * 3. Tuned female Android system text-to-speech as automatic fallback when offline/not downloaded or on failure.
+ * 3. Tuned female Android system text-to-speech as automatic per-chunk fallback when offline/not downloaded or on failure.
  */
 class ReplySpeaker(private val context: Context) {
     private val ready = CompletableDeferred<Boolean>()
     private val pending = AtomicInteger(0)
+    private val generation = AtomicInteger(0)
+    private val speakMutex = Mutex()
+    private val ttsWaiters = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+
     private val _speaking = MutableStateFlow(false)
+    /** True from the moment a reply is queued (including synthesis) until all queued sentences finish playing. */
     val speaking: StateFlow<Boolean> = _speaking.asStateFlow()
+
+    private val _playingAudio = MutableStateFlow(false)
+    /** True only while AudioTrack or system TTS is actively outputting audio (used to time AEC barge-in). */
+    val playingAudio: StateFlow<Boolean> = _playingAudio.asStateFlow()
+
     private val audio = context.getSystemService(AudioManager::class.java)
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
         .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).build())
         .build()
 
     @Volatile private var activeTrack: AudioTrack? = null
-    @Volatile private var stopped = false
     private var supertonic: SupertonicEngine? = null
     private var customSupertonic: Pair<String, SupertonicEngine>? = null
     private var customPiper: Pair<String, PiperVitsEngine>? = null
@@ -64,39 +81,128 @@ class ReplySpeaker(private val context: Context) {
     }.apply {
         setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) = Unit
-            override fun onDone(utteranceId: String?) = finished()
+            override fun onDone(utteranceId: String?) = completeUtterance(utteranceId)
             @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) = finished()
-            override fun onStop(utteranceId: String?, interrupted: Boolean) = finished()
+            override fun onError(utteranceId: String?) = completeUtterance(utteranceId)
+            override fun onStop(utteranceId: String?, interrupted: Boolean) = completeUtterance(utteranceId)
         })
     }
 
-    suspend fun speak(reply: String) {
-        val text = FinishNotice.speakable(reply).trim()
-        if (text.isEmpty()) return
-        stopped = false
-        val prefs = context.museDive.prefs
-        val mode = prefs.voiceMode.value
-        val speed = prefs.voiceSpeed.value
-        val pitch = prefs.voicePitch.value
-        val isJapanese = JAPANESE.containsMatchIn(text)
+    private fun completeUtterance(utteranceId: String?) {
+        if (utteranceId != null) ttsWaiters.remove(utteranceId)?.complete(Unit)
+    }
 
-        if (mode != AppPrefs.VOICE_SYSTEM && !isJapanese) {
-            val neural = withContext(Dispatchers.Default) {
-                synthesizeOnDevice(text, mode, prefs.voicePreset.value, speed)
-            }
-            if (neural != null && !stopped) {
-                playPcm(neural.first, pitch, neural.second)
-                return
+    fun currentGeneration(): Int = generation.get()
+
+    /** Cuts off any active TTS playback immediately and discards all queued/in-flight chunks from prior turns. */
+    fun interrupt(): Int {
+        val next = generation.incrementAndGet()
+        val track = activeTrack
+        activeTrack = null
+        runCatching { track?.pause() }
+        runCatching { track?.flush() }
+        runCatching { track?.stop() }
+        runCatching { tts.stop() }
+        val keys = ttsWaiters.keys.toList()
+        for (k in keys) ttsWaiters.remove(k)?.complete(Unit)
+        pending.set(0)
+        idle()
+        return next
+    }
+
+    /**
+     * Synchronously registers [reply] in the speech queue so [speaking] becomes true immediately
+     * (preventing premature turn completion while synthesis runs), then plays every sentence in order.
+     */
+    fun enqueue(scope: CoroutineScope, reply: String, expectedGen: Int) {
+        val text = FinishNotice.speakable(reply).trim()
+        if (text.isEmpty() || generation.get() != expectedGen) return
+        beginQueuedItem()
+        scope.launch {
+            try {
+                speakSerialized(text, expectedGen)
+            } finally {
+                finishQueuedItem(expectedGen)
             }
         }
-        speakSystemFallback(text, isJapanese, speed, pitch)
+    }
+
+    suspend fun speak(reply: String, expectedGen: Int = generation.get()) {
+        val text = FinishNotice.speakable(reply).trim()
+        if (text.isEmpty() || generation.get() != expectedGen) return
+        beginQueuedItem()
+        try {
+            speakSerialized(text, expectedGen)
+        } finally {
+            finishQueuedItem(expectedGen)
+        }
+    }
+
+    /** Suspends until every queued reply for [expectedGen] has played to completion, or until interrupted. */
+    suspend fun awaitIdle(expectedGen: Int) {
+        _speaking.first { !it || generation.get() != expectedGen }
     }
 
     /** Plays a short cheerful sample with the current voice, speed, and pitch settings (used in Details). */
     suspend fun testPlay() {
-        stop()
-        speak("Hi Jeffrey! I'm Tofu, ready whenever you need me.")
+        val gen = interrupt()
+        speak("Hi Jeffrey! I'm Tofu, ready whenever you need me.", gen)
+    }
+
+    private fun beginQueuedItem() {
+        if (pending.getAndIncrement() == 0) {
+            _speaking.value = true
+            audio.requestAudioFocus(focus)
+        }
+    }
+
+    private fun finishQueuedItem(expectedGen: Int) {
+        if (generation.get() != expectedGen) return
+        if (pending.decrementAndGet() <= 0) {
+            pending.set(0)
+            idle()
+        }
+    }
+
+    private suspend fun speakSerialized(fullText: String, expectedGen: Int) {
+        speakMutex.withLock {
+            if (generation.get() != expectedGen) return
+            val prefs = context.museDive.prefs
+            val mode = prefs.voiceMode.value
+            val preset = prefs.voicePreset.value
+            val speed = prefs.voiceSpeed.value.coerceIn(AppPrefs.MIN_SPEED, AppPrefs.MAX_SPEED)
+            val pitch = prefs.voicePitch.value.coerceIn(AppPrefs.MIN_PITCH, AppPrefs.MAX_PITCH)
+
+            // For on-device neural voices, synthesize one sentence at a time (<= 140 chars) so
+            // Supertonic-2 never drops or skips later sentences in multi-sentence replies.
+            val chunks = if (mode != AppPrefs.VOICE_SYSTEM) {
+                SupertonicEngine.splitSentencesForSpeech(fullText, MAX_NEURAL_SENTENCE_CHARS)
+            } else {
+                SupertonicEngine.chunkText(fullText, MAX_CHUNK_CHARS)
+            }
+            val neuralSpeed = speed.coerceIn(SupertonicEngine.NEURAL_MIN_SPEED, SupertonicEngine.NEURAL_MAX_SPEED)
+            val extraPlaybackSpeed = (speed / neuralSpeed).coerceIn(0.70f, 1.40f)
+
+            for (chunk in chunks) {
+                if (generation.get() != expectedGen) return
+                val isJapanese = JAPANESE.containsMatchIn(chunk)
+                var playedNeural = false
+                if (mode != AppPrefs.VOICE_SYSTEM && !isJapanese) {
+                    val neural = withContext(Dispatchers.Default) {
+                        if (generation.get() != expectedGen) return@withContext null
+                        synthesizeOnDevice(chunk, mode, preset, neuralSpeed)
+                    }
+                    if (generation.get() != expectedGen) return
+                    if (neural != null && neural.first.pcm16.isNotEmpty()) {
+                        playPcm(neural.first, pitch, extraPlaybackSpeed, neural.second, expectedGen)
+                        playedNeural = true
+                    }
+                }
+                if (!playedNeural && generation.get() == expectedGen) {
+                    speakSystemChunkAndWait(chunk, isJapanese, speed, pitch, expectedGen)
+                }
+            }
+        }
     }
 
     private fun synthesizeOnDevice(
@@ -149,7 +255,6 @@ class ReplySpeaker(private val context: Context) {
                                 return it to "Custom clip (${meta.name})"
                             }
                         }
-                        // Synthesize with built-in Supertonic using the reference pack's calibrated pitch
                         val engine = builtInSupertonic()
                         val style = SupertonicDownloader.styleFile(context, preset)
                         if (engine.isReady() && style.isFile) {
@@ -161,7 +266,6 @@ class ReplySpeaker(private val context: Context) {
             }
         }
 
-        // Built-in on-device Supertonic-2 natural young female voice
         val engine = builtInSupertonic()
         val style = SupertonicDownloader.styleFile(context, preset)
         if (engine.isReady() && style.isFile) {
@@ -177,19 +281,26 @@ class ReplySpeaker(private val context: Context) {
         return SupertonicEngine(SupertonicDownloader.modelDir(context)).also { supertonic = it }
     }
 
-    private suspend fun playPcm(audioData: SynthesizedAudio, pitch: Float, engineLabel: String) = withContext(Dispatchers.IO) {
-        if (stopped || audioData.pcm16.isEmpty()) return@withContext
+    private suspend fun playPcm(
+        audioData: SynthesizedAudio,
+        pitch: Float,
+        playbackSpeed: Float,
+        engineLabel: String,
+        expectedGen: Int,
+    ) = withContext(Dispatchers.IO) {
+        if (generation.get() != expectedGen || audioData.pcm16.isEmpty()) return@withContext
         context.museDive.status.activeVoiceEngine.value = engineLabel
-        if (pending.getAndIncrement() == 0) {
-            _speaking.value = true
-            audio.requestAudioFocus(focus)
-        }
-        val bytes = audioData.pcm16.size * 2
+        val speechFrames = audioData.pcm16.size
+        // Append 400ms trailing silence and wait for ALL frames (speech + tail) to play out so Android's
+        // AudioTrack ring buffer, Sonic pitch/speed resampler, and speaker/Bluetooth DSP never clip the last words.
+        val tailSilence = ShortArray((audioData.sampleRate * 2 / 5).coerceAtLeast(2048))
+        val totalFrames = speechFrames + tailSilence.size
         val minBuf = AudioTrack.getMinBufferSize(
             audioData.sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(4096)
+        val bufferBytes = maxOf(minBuf * 2, minOf(totalFrames * 2, audioData.sampleRate))
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -204,46 +315,72 @@ class ReplySpeaker(private val context: Context) {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build(),
             )
-            .setBufferSizeInBytes(maxOf(minBuf, minOf(bytes, audioData.sampleRate * 2)))
+            .setBufferSizeInBytes(bufferBytes)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         activeTrack = track
         try {
             val safePitch = pitch.coerceIn(AppPrefs.MIN_PITCH, AppPrefs.MAX_PITCH)
-            runCatching {
-                track.playbackParams = PlaybackParams().setPitch(safePitch).setSpeed(1.0f)
+            val safeSpeed = playbackSpeed.coerceIn(0.70f, 1.40f)
+            val needsResampler = kotlin.math.abs(safePitch - 1.0f) > 0.01f || kotlin.math.abs(safeSpeed - 1.0f) > 0.01f
+            if (needsResampler) {
+                runCatching {
+                    track.playbackParams = PlaybackParams().setPitch(safePitch).setSpeed(safeSpeed)
+                }
             }
+            if (generation.get() != expectedGen) return@withContext
+            val playStartMs = SystemClock.uptimeMillis()
             track.play()
-            var offset = 0
-            val chunk = 4096
-            while (!stopped && offset < audioData.pcm16.size) {
-                val count = minOf(chunk, audioData.pcm16.size - offset)
-                val written = track.write(audioData.pcm16, offset, count)
+            _playingAudio.value = true
+
+            var writtenSpeech = 0
+            val chunk = 2048
+            while (generation.get() == expectedGen && writtenSpeech < speechFrames) {
+                val count = minOf(chunk, speechFrames - writtenSpeech)
+                val written = track.write(audioData.pcm16, writtenSpeech, count)
                 if (written <= 0) break
-                offset += written
+                writtenSpeech += written
             }
-            if (!stopped) {
-                // Allow AudioTrack buffer to drain cleanly.
-                val drainMs = ((minBuf.toLong() * 1000L) / (audioData.sampleRate * 2L)).coerceIn(80L, 450L)
-                Thread.sleep(drainMs)
+            var writtenTail = 0
+            while (generation.get() == expectedGen && writtenTail < tailSilence.size) {
+                val count = minOf(chunk, tailSilence.size - writtenTail)
+                val written = track.write(tailSilence, writtenTail, count)
+                if (written <= 0) break
+                writtenTail += written
+            }
+
+            // Wait until BOTH playbackHeadPosition reaches the end of speech+tail AND wall-clock total duration has elapsed.
+            val totalWritten = writtenSpeech + writtenTail
+            if (generation.get() == expectedGen && totalWritten > 0) {
+                val expectedTotalMs = ((totalWritten.toDouble() * 1000.0) / (audioData.sampleRate * safeSpeed)).toLong().coerceAtLeast(150L)
+                val deadline = playStartMs + expectedTotalMs + 2500L
+                while (generation.get() == expectedGen && SystemClock.uptimeMillis() < deadline) {
+                    val elapsedMs = SystemClock.uptimeMillis() - playStartMs
+                    val playedFrames = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    if (playedFrames >= totalWritten.toLong() && elapsedMs >= expectedTotalMs) break
+                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) break
+                    Thread.sleep(25L)
+                }
             }
         } catch (_: Throwable) {
             // Stop or interrupted during playback.
         } finally {
+            _playingAudio.value = false
             if (activeTrack === track) activeTrack = null
             runCatching { track.stop() }
             runCatching { track.release() }
-            finished()
         }
     }
 
-    private suspend fun speakSystemFallback(text: String, isJapanese: Boolean, speed: Float, pitch: Float) {
-        if (!ready.await() || stopped) return
+    private suspend fun speakSystemChunkAndWait(
+        text: String,
+        isJapanese: Boolean,
+        speed: Float,
+        pitch: Float,
+        expectedGen: Int,
+    ) {
+        if (!ready.await() || generation.get() != expectedGen) return
         context.museDive.status.activeVoiceEngine.value = "System TTS fallback"
-        if (pending.getAndIncrement() == 0) {
-            _speaking.value = true
-            audio.requestAudioFocus(focus)
-        }
         if (isJapanese) {
             tts.language = Locale.JAPANESE
         } else {
@@ -251,20 +388,30 @@ class ReplySpeaker(private val context: Context) {
             val female = preferredFemaleVoice ?: pickNaturalFemaleEnglishVoice(tts)?.also { preferredFemaleVoice = it }
             if (female != null) runCatching { tts.voice = female }
         }
-        tts.setSpeechRate(speed.coerceIn(AppPrefs.MIN_SPEED, AppPrefs.MAX_SPEED))
+        val safeSpeed = speed.coerceIn(AppPrefs.MIN_SPEED, AppPrefs.MAX_SPEED)
+        tts.setSpeechRate(safeSpeed)
         tts.setPitch(pitch.coerceIn(AppPrefs.MIN_PITCH, AppPrefs.MAX_PITCH))
         tts.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).build())
-        tts.speak(text, TextToSpeech.QUEUE_ADD, null, "reply-${System.nanoTime()}")
+        if (generation.get() != expectedGen) return
+
+        val utteranceId = "reply-$expectedGen-${System.nanoTime()}"
+        val done = CompletableDeferred<Unit>()
+        ttsWaiters[utteranceId] = done
+        _playingAudio.value = true
+        try {
+            val queued = tts.speak(text, TextToSpeech.QUEUE_ADD, null, utteranceId)
+            if (queued == TextToSpeech.SUCCESS) {
+                val timeoutMs = ((text.length * 160L / safeSpeed).toLong() + 5000L).coerceIn(6000L, 45_000L)
+                withTimeoutOrNull(timeoutMs) { done.await() }
+            }
+        } finally {
+            ttsWaiters.remove(utteranceId)
+            _playingAudio.value = false
+        }
     }
 
     fun stop() {
-        stopped = true
-        runCatching { activeTrack?.pause() }
-        runCatching { activeTrack?.flush() }
-        runCatching { activeTrack?.stop() }
-        tts.stop()
-        pending.set(0)
-        idle()
+        interrupt()
     }
 
     fun shutdown() {
@@ -275,14 +422,8 @@ class ReplySpeaker(private val context: Context) {
         tts.shutdown()
     }
 
-    private fun finished() {
-        if (pending.decrementAndGet() <= 0) {
-            pending.set(0)
-            idle()
-        }
-    }
-
     private fun idle() {
+        _playingAudio.value = false
         _speaking.value = false
         audio.abandonAudioFocusRequest(focus)
     }
@@ -321,6 +462,11 @@ class ReplySpeaker(private val context: Context) {
     }
 
     companion object {
+        /** One sentence per pass (capped at 140 chars) for on-device neural synthesis stability. */
+        private const val MAX_NEURAL_SENTENCE_CHARS = 140
+        /** Sentence chunk ceiling for Android system TTS fallback. */
+        private const val MAX_CHUNK_CHARS = 240
+
         /** Kana or kanji: the reply is Japanese whatever the phone's language. */
         private val JAPANESE = Regex("[\\u3040-\\u30ff\\u4e00-\\u9fff]")
 

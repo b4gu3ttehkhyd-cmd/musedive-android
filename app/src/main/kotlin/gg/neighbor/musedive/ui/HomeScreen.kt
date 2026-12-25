@@ -85,7 +85,12 @@ fun HomeScreen(setup: SetupState, onDetails: () -> Unit, onSetup: () -> Unit, on
         avatarLegend = avatarLabel.lowercase().take(12).ifBlank { "tofu" },
         press = {
             when (home.primary) {
-                Primary.TALK, Primary.SEND -> TalkTrigger.press(context)
+                Primary.TALK -> if (phase == gg.neighbor.musedive.core.cue.TalkPhase.ANSWERING) {
+                    TalkTrigger.interrupt(context)
+                } else {
+                    TalkTrigger.press(context)
+                }
+                Primary.SEND -> TalkTrigger.press(context)
                 Primary.STOP -> context.startService(Intent(context, MuseLinkService::class.java).setAction(MuseLinkService.ACTION_STOP_WORK))
                 Primary.RESUME -> app.prefs.setPaused(false)
                 Primary.START -> MuseLinkService.start(context, withMicrophone = setup.microphone)
@@ -116,9 +121,10 @@ internal fun HomePanel(
     avatarLegend: String = "tofu",
 ) {
     val waiting = home.primary == Primary.TALK && !home.talking
+    val interrupting = home.look.mode == gg.neighbor.musedive.avatar.MuseMode.SPEAKING && home.primary == Primary.TALK
     val palette = LocalPalette.current
     val ink = palette.ink
-    val label = stringResource(home.primary.label)
+    val label = stringResource(if (interrupting) R.string.action_interrupt else home.primary.label)
     val continuousListening = continuousState == AppStatus.ContinuousState.LISTENING
     val wakeStandby = continuousState == AppStatus.ContinuousState.WAKE_STANDBY
     val accent = if (home.problem) Signal.stop else tofuAccent(home.look, continuousListening, continuousMuted, wakeStandby)
@@ -212,7 +218,7 @@ internal fun HomePanel(
                 if (waiting) stringResource(R.string.action_stop) else label,
                 if (waiting) quit else press,
                 Modifier.fillMaxWidth().heightIn(min = 72.dp),
-                fill = if (waiting || home.primary == Primary.STOP) Signal.stop else Signal.hero,
+                fill = if (waiting || interrupting || home.primary == Primary.STOP) Signal.stop else Signal.hero,
                 style = MuseType.phase,
             )
         }

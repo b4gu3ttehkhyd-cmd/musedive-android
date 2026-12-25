@@ -21,8 +21,11 @@ import gg.neighbor.musedive.core.link.VoiceTurn
 import gg.neighbor.musedive.cue.Tones
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
+import gg.neighbor.musedive.tofu.ControlSpeechPolicy
+import gg.neighbor.musedive.tofu.SpeechGate
 import gg.neighbor.musedive.tofu.WakePhraseListener
 import gg.neighbor.musedive.tofu.WakeSensitivity
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -38,8 +41,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  * - Optional continuous hands-free conversation mode:
  *   - With wake phrase ON: waits in WAKE_STANDBY for "hey Tofu", then enters active hands-free conversation
  *     where Jeffrey can speak follow-ups without repeating "hey Tofu" until paused/muted/stopped or 45s of quiet.
- *   - With wake phrase OFF: listens directly with VAD.
- *   - Never listens while paused, muted, speaking, or while a privacy-excluded app is on screen.
+ *   - With wake phrase OFF: listens directly with AEC, media-aware VAD, and on-device SpeechGate verification.
+ *   - Barge-in: while Tofu is speaking in hands-free mode, keeps listening with hardware AEC; as soon as Jeffrey
+ *     speaks, cuts TTS off immediately, discards the rest of that reply, and sends what he said without repeating.
+ *   - Tapping Tofu or Stop/Interrupt while she is speaking cuts her off instantly and goes right back to listening.
+ *   - Never listens while paused, muted, or while a privacy-excluded app is on screen.
  */
 class TalkController(
     private val context: Context,
@@ -54,6 +60,7 @@ class TalkController(
     private val phone = AccessibilityPhone(context)
     private val recorder = VoiceRecorder(context)
     private val wakeListener = WakePhraseListener(context)
+    private val speechGate = SpeechGate(context)
     val speaker = ReplySpeaker(context)
     private val audio = context.getSystemService(AudioManager::class.java)
     private val listenFocus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
@@ -61,28 +68,119 @@ class TalkController(
         .build()
     private val turns = AtomicInteger(0)
     private var turn: Job? = null
+    @Volatile private var activeTurnJob: Job? = null
     private var continuousJob: Job? = null
     @Volatile private var manualTurnActive = false
     @Volatile private var conversationActive = false
     @Volatile private var lastConversationActivityMs = 0L
+    @Volatile private var interruptedToListen = false
+    @Volatile private var turnActedOnTablet = false
+    @Volatile private var turnCommandFailed = false
+    @Volatile private var currentTurnSpeakGen = 0
+    @Volatile private var manualListenStartedMs = 0L
+    @Volatile private var lastPressMs = 0L
+    @Volatile private var wakeUnavailableNotified = false
+    @Volatile private var lastReplySpokenMs = 0L
 
     init {
         startContinuousWatcher()
     }
 
+    /** Called by WorkNotifier whenever a tablet-control phone.* job starts or finishes. */
+    fun onTabletCommandEvent(started: Boolean, ok: Boolean) {
+        turnActedOnTablet = true
+        if (!ok) {
+            turnCommandFailed = true
+        } else if (started && isSpeaking()) {
+            // If Muse started speaking a brief confirmation right before executing a non-question control action, cut it off silently.
+            val shouldSpeak = ControlSpeechPolicy.shouldSpeakReply(
+                heardText = status.heard.value,
+                replyText = status.reply.value,
+                actedOnTablet = true,
+                commandFailedOrBlocked = turnCommandFailed,
+            )
+            if (!shouldSpeak) {
+                currentTurnSpeakGen = speaker.interrupt()
+                if (status.talk.value == TalkPhase.ANSWERING) status.talk.value = TalkPhase.THINKING
+            }
+        }
+    }
+
+    fun isSpeaking(): Boolean = status.talk.value == TalkPhase.ANSWERING || speaker.speaking.value
+
     fun press() {
+        val now = SystemClock.uptimeMillis()
+        if (isSpeaking()) {
+            lastPressMs = now
+            interruptAndListen()
+            return
+        }
+        // Ignore rapid bounce taps so a single tap on Tofu never immediately stops recording and sends silence.
+        if (now - lastPressMs < PRESS_DEBOUNCE_MS) return
+        lastPressMs = now
+
         when (TalkPress.action(status.talk.value)) {
-            TalkPress.Action.SEND_NOW -> recorder.finishNow()
+            TalkPress.Action.SEND_NOW -> {
+                // Only finish an active manual recording if it has actually been listening for >500ms;
+                // never treat a tap during PREPARING or background continuous listening as "send now".
+                if (manualTurnActive &&
+                    status.talk.value == TalkPhase.LISTENING &&
+                    manualListenStartedMs > 0L &&
+                    now - manualListenStartedMs >= MIN_MANUAL_SEND_MS
+                ) {
+                    recorder.finishNow()
+                } else if (!manualTurnActive) {
+                    startTurn()
+                }
+            }
             TalkPress.Action.START_LISTENING, TalkPress.Action.NEW_TURN -> startTurn()
+        }
+    }
+
+    /**
+     * Cuts Tofu's voice off instantly, throws away the rest of the current reply,
+     * and goes right back to listening (hands-free if continuous mode is active, else press-Talk).
+     */
+    fun interruptAndListen() {
+        turns.incrementAndGet()
+        speaker.interrupt()
+        activeTurnJob?.cancel()
+        activeTurnJob = null
+        turn?.cancel()
+        turn = null
+        manualTurnActive = false
+        audio.abandonAudioFocusRequest(listenFocus)
+
+        val policy = prefs.policy.value
+        val canResumeContinuous = prefs.continuousMode.value &&
+            prefs.agreed.value &&
+            !policy.paused &&
+            !prefs.continuousMuted.value &&
+            !isBlockedAppVisible(policy.blockedPackages)
+
+        if (canResumeContinuous) {
+            interruptedToListen = true
+            conversationActive = true
+            lastConversationActivityMs = SystemClock.uptimeMillis()
+            status.talk.value = TalkPhase.IDLE
+            status.micLevel.value = 0f
+        } else {
+            status.talk.value = TalkPhase.IDLE
+            startTurn()
         }
     }
 
     /** Stops any active spoken turn, ends an active wake conversation, and silences TTS immediately. */
     fun stopSpeakingAndTurn() {
         conversationActive = false
+        interruptedToListen = false
+        turns.incrementAndGet()
         recorder.finishNow()
-        speaker.stop()
+        speaker.interrupt()
+        activeTurnJob?.cancel()
+        activeTurnJob = null
         turn?.cancel()
+        turn = null
         manualTurnActive = false
         status.talk.value = TalkPhase.IDLE
         status.micLevel.value = 0f
@@ -90,7 +188,9 @@ class TalkController(
 
     fun shutdown() {
         conversationActive = false
+        interruptedToListen = false
         continuousJob?.cancel()
+        activeTurnJob?.cancel()
         turn?.cancel()
         speaker.shutdown()
         status.continuousState.value = ContinuousState.OFF
@@ -98,7 +198,10 @@ class TalkController(
     }
 
     private fun startTurn() {
-        speaker.stop()
+        turns.incrementAndGet()
+        speaker.interrupt()
+        activeTurnJob?.cancel()
+        activeTurnJob = null
         turn?.cancel()
         val id = turns.incrementAndGet()
         manualTurnActive = true
@@ -119,6 +222,8 @@ class TalkController(
 
     private suspend fun runManualTurn(id: Int) {
         status.talk.value = TalkPhase.PREPARING
+        status.heard.value = ""
+        manualListenStartedMs = 0L
         if (!recorder.permitted()) return tell(R.string.talk_no_mic)
         val live = withTimeoutOrNull(CONNECT_WAIT_MS) {
             while (session()?.isRegistered != true) delay(POLL_MS)
@@ -130,118 +235,251 @@ class TalkController(
         audio.requestAudioFocus(listenFocus)
         Tones.listen()
         status.talk.value = TalkPhase.LISTENING
-        val note = recorder.record() ?: return tell(R.string.talk_no_mic)
+        manualListenStartedMs = SystemClock.uptimeMillis()
+        val note = try {
+            recorder.record()
+        } finally {
+            manualListenStartedMs = 0L
+        } ?: return tell(R.string.talk_no_mic)
         audio.abandonAudioFocusRequest(listenFocus)
         if (!note.heardSpeech) return tell(R.string.talk_nothing_heard)
-        sendAndSpeak(id, live, node, chat, note.pcm)
+        val speakGen = speaker.interrupt()
+        sendAndSpeak(id, speakGen, live, node, chat, note.pcm)
     }
 
     private fun startContinuousWatcher() {
         continuousJob?.cancel()
         continuousJob = scope.launch {
+            var pendingUtterance: VoiceRecorder.CapturedUtterance? = null
+            var pendingSkipGate = false
             while (isActive) {
-                val gate = evaluateContinuousGate()
-                status.continuousState.value = gate
-                when (gate) {
-                    ContinuousState.WAKE_STANDBY -> {
-                        val wake = wakeListener.awaitWakePhrase(
-                            sensitivity = { WakeSensitivity.fromPref(prefs.wakeSensitivity.value) },
-                            shouldContinue = { evaluateContinuousGate() == ContinuousState.WAKE_STANDBY },
-                            recentReply = { status.reply.value },
-                            onLevel = { level -> status.micLevel.value = level },
-                        )
-                        when (wake) {
-                            WakePhraseListener.Result.DETECTED -> {
-                                Tones.listen()
-                                conversationActive = true
-                                lastConversationActivityMs = SystemClock.uptimeMillis()
-                                // Short beat so the wake chime does not bleed into the first utterance.
-                                delay(WAKE_CHIME_SETTLE_MS)
-                            }
-                            WakePhraseListener.Result.UNAVAILABLE -> {
-                                // Device has no speech recognizer; fall back to direct VAD hands-free.
-                                conversationActive = true
-                                lastConversationActivityMs = SystemClock.uptimeMillis()
-                            }
-                            WakePhraseListener.Result.CANCELLED -> {
-                                delay(CONTINUOUS_POLL_MS)
-                            }
-                        }
-                    }
-                    ContinuousState.LISTENING -> {
-                        var speechDetected = false
-                        var timedOutQuietly = false
-                        val pcm = recorder.listenContinuous(
-                            shouldContinue = {
-                                if (evaluateContinuousGate() != ContinuousState.LISTENING) return@listenContinuous false
-                                if (prefs.wakePhraseEnabled.value && !speechDetected) {
-                                    val idleMs = SystemClock.uptimeMillis() - lastConversationActivityMs
-                                    if (idleMs >= CONVERSATION_IDLE_TIMEOUT_MS) {
-                                        timedOutQuietly = true
-                                        return@listenContinuous false
+                var skipGate = false
+                val utteranceToSend: VoiceRecorder.CapturedUtterance? = if (pendingUtterance != null) {
+                    val queued = pendingUtterance
+                    skipGate = pendingSkipGate
+                    pendingUtterance = null
+                    pendingSkipGate = false
+                    queued
+                } else {
+                    val gate = evaluateContinuousGate()
+                    status.continuousState.value = gate
+                    when (gate) {
+                        ContinuousState.WAKE_STANDBY -> {
+                            val wake = wakeListener.awaitWakePhrase(
+                                sensitivity = { WakeSensitivity.fromPref(prefs.wakeSensitivity.value) },
+                                shouldContinue = { evaluateContinuousGate() == ContinuousState.WAKE_STANDBY },
+                                recentReply = { recentReplyForEchoCheck() },
+                                onLevel = { level -> status.micLevel.value = level },
+                            )
+                            when (wake) {
+                                is WakePhraseListener.Result.Detected -> {
+                                    wakeUnavailableNotified = false
+                                    conversationActive = true
+                                    lastConversationActivityMs = SystemClock.uptimeMillis()
+                                    status.continuousState.value = ContinuousState.LISTENING
+                                    Tones.listen()
+                                    if (wake.followUpPcm != null) {
+                                        skipGate = true
+                                        VoiceRecorder.CapturedUtterance(wake.followUpPcm, duringMedia = false)
+                                    } else {
+                                        // Let the single wake chime finish completely before opening active listening.
+                                        delay(WAKE_CHIME_SETTLE_MS)
+                                        null
                                     }
                                 }
-                                true
-                            },
-                            onLevel = { level -> status.micLevel.value = level },
-                            onSpeechStarted = {
-                                speechDetected = true
-                                lastConversationActivityMs = SystemClock.uptimeMillis()
-                                if (!manualTurnActive && status.talk.value == TalkPhase.IDLE) {
-                                    status.talk.value = TalkPhase.LISTENING
+                                WakePhraseListener.Result.Unavailable -> {
+                                    // Fail quietly once instead of looping chimes: switch to direct hands-free listening.
+                                    conversationActive = true
+                                    lastConversationActivityMs = SystemClock.uptimeMillis()
+                                    status.continuousState.value = ContinuousState.LISTENING
+                                    if (!wakeUnavailableNotified) {
+                                        wakeUnavailableNotified = true
+                                        tell(R.string.wake_unavailable_fallback)
+                                    }
+                                    null
                                 }
-                            },
-                        )
-                        if (timedOutQuietly) {
-                            // Quietly return to "hey Tofu" standby after inactivity.
-                            conversationActive = false
-                            if (!manualTurnActive && status.talk.value == TalkPhase.LISTENING) {
-                                status.talk.value = TalkPhase.IDLE
+                                WakePhraseListener.Result.Cancelled -> {
+                                    delay(CONTINUOUS_POLL_MS)
+                                    null
+                                }
                             }
-                            continue
                         }
-                        if (pcm == null || pcm.isEmpty()) {
-                            if (!manualTurnActive && status.talk.value == TalkPhase.LISTENING) {
-                                status.talk.value = TalkPhase.IDLE
+                        ContinuousState.LISTENING -> {
+                            interruptedToListen = false
+                            var speechDetected = false
+                            var timedOutQuietly = false
+                            val captured = recorder.listenContinuous(
+                                useEchoCancellation = true,
+                                isAssistantSpeaking = { speaker.playingAudio.value || isSpeaking() },
+                                isMediaPlaying = { isMediaPlaybackActive() },
+                                isChimePlaying = { Tones.isRecentlyPlaying() },
+                                shouldContinue = {
+                                    if (evaluateContinuousGate() != ContinuousState.LISTENING) return@listenContinuous false
+                                    if (prefs.wakePhraseEnabled.value && !wakeUnavailableNotified && !speechDetected) {
+                                        val idleMs = SystemClock.uptimeMillis() - lastConversationActivityMs
+                                        if (idleMs >= CONVERSATION_IDLE_TIMEOUT_MS) {
+                                            timedOutQuietly = true
+                                            return@listenContinuous false
+                                        }
+                                    }
+                                    true
+                                },
+                                onLevel = { level -> status.micLevel.value = level },
+                                onSpeechStarted = {
+                                    speechDetected = true
+                                    lastConversationActivityMs = SystemClock.uptimeMillis()
+                                    if (!manualTurnActive && status.talk.value == TalkPhase.IDLE) {
+                                        status.talk.value = TalkPhase.LISTENING
+                                    }
+                                },
+                            )
+                            if (timedOutQuietly) {
+                                conversationActive = false
+                                if (!manualTurnActive && status.talk.value == TalkPhase.LISTENING) {
+                                    status.talk.value = TalkPhase.IDLE
+                                }
+                                continue
                             }
+                            if (captured == null || captured.pcm.isEmpty()) {
+                                if (!manualTurnActive && status.talk.value == TalkPhase.LISTENING) {
+                                    status.talk.value = TalkPhase.IDLE
+                                }
+                                delay(CONTINUOUS_POLL_MS)
+                                continue
+                            }
+                            captured
+                        }
+                        else -> {
+                            status.micLevel.value = 0f
                             delay(CONTINUOUS_POLL_MS)
-                            continue
+                            null
                         }
-                        if (evaluateContinuousGate() != ContinuousState.LISTENING) {
-                            if (!manualTurnActive) status.talk.value = TalkPhase.IDLE
-                            continue
+                    }
+                }
+
+                if (utteranceToSend == null || utteranceToSend.pcm.isEmpty()) continue
+                if (!canListenForBargeIn()) {
+                    if (!manualTurnActive) status.talk.value = TalkPhase.IDLE
+                    continue
+                }
+
+                if (!skipGate) {
+                    val mediaNow = utteranceToSend.duringMedia || isMediaPlaybackActive()
+                    val accepted = speechGate.shouldSend(
+                        pcm = utteranceToSend.pcm,
+                        mediaPlaying = mediaNow,
+                        recentReply = recentReplyForEchoCheck(),
+                    )
+                    if (!accepted) {
+                        if (!manualTurnActive && status.talk.value == TalkPhase.LISTENING) {
+                            status.talk.value = TalkPhase.IDLE
                         }
-                        val live = session()?.takeIf { it.isRegistered }
-                        val node = nodeId()
-                        val chat = prefs.voiceChat()
-                        if (live != null && node != null && chat != null) {
-                            val id = turns.incrementAndGet()
-                            try {
-                                sendAndSpeak(id, live, node, chat, pcm)
-                            } finally {
-                                if (turns.get() == id) status.talk.value = TalkPhase.IDLE
-                            }
-                            // Keep conversation active after Tofu finishes replying; refresh quiet timer.
+                        continue
+                    }
+                }
+
+                val live = session()?.takeIf { it.isRegistered }
+                val node = nodeId()
+                val chat = prefs.voiceChat()
+                if (live == null || node == null || chat == null) {
+                    if (!manualTurnActive) status.talk.value = TalkPhase.IDLE
+                    delay(CONTINUOUS_POLL_MS)
+                    continue
+                }
+
+                val id = turns.incrementAndGet()
+                val speakGen = speaker.interrupt()
+                activeTurnJob?.cancel()
+                val replyJob = scope.launch {
+                    try {
+                        sendAndSpeak(id, speakGen, live, node, chat, utteranceToSend.pcm)
+                    } finally {
+                        if (turns.get() == id) {
+                            status.talk.value = TalkPhase.IDLE
                             lastConversationActivityMs = SystemClock.uptimeMillis()
-                            // Post-speech cooldown so Tofu's reply tail echo cannot wake or trigger VAD.
-                            delay(POST_SPEECH_COOLDOWN_MS)
-                        } else {
-                            if (!manualTurnActive) status.talk.value = TalkPhase.IDLE
-                            delay(CONTINUOUS_POLL_MS)
                         }
                     }
-                    else -> {
-                        status.micLevel.value = 0f
-                        delay(CONTINUOUS_POLL_MS)
+                }
+                activeTurnJob = replyJob
+
+                // Monitor the turn: wait until audio is actually playing (plus brief AEC settle) before listening for barge-in,
+                // so AEC calibrates against live playback instead of pre-synthesis silence.
+                var bargeInTriggered = false
+                while (isActive && replyJob.isActive) {
+                    if (!canListenForBargeIn()) {
+                        status.continuousState.value = evaluateContinuousGate()
+                        delay(BARGE_IN_POLL_MS)
+                        continue
                     }
+                    if (!speaker.playingAudio.value) {
+                        delay(BARGE_IN_POLL_MS)
+                        continue
+                    }
+                    delay(BARGE_IN_AUDIO_SETTLE_MS)
+                    if (!replyJob.isActive || !speaker.playingAudio.value || !canListenForBargeIn()) continue
+                    status.continuousState.value = ContinuousState.LISTENING
+                    val bargeCaptured = recorder.listenContinuous(
+                        useEchoCancellation = true,
+                        isAssistantSpeaking = { speaker.playingAudio.value || isSpeaking() },
+                        isMediaPlaying = { isMediaPlaybackActive() },
+                        isChimePlaying = { Tones.isRecentlyPlaying() },
+                        shouldContinue = {
+                            canListenForBargeIn() && (replyJob.isActive || bargeInTriggered)
+                        },
+                        onLevel = { level -> status.micLevel.value = level },
+                        onSpeechStarted = {
+                            if (!bargeInTriggered) {
+                                bargeInTriggered = true
+                                cancelActiveReplyForBargeIn(replyJob)
+                            }
+                        },
+                    )
+                    if (bargeInTriggered && bargeCaptured != null && bargeCaptured.pcm.isNotEmpty() && canListenForBargeIn()) {
+                        pendingUtterance = bargeCaptured
+                        pendingSkipGate = false
+                        break
+                    }
+                    if (bargeInTriggered) {
+                        // Barge-in cut her off, but no usable utterance completed (e.g. muted/paused mid-sentence).
+                        if (!manualTurnActive && status.talk.value == TalkPhase.LISTENING) {
+                            status.talk.value = TalkPhase.IDLE
+                        }
+                        break
+                    }
+                }
+
+                if (activeTurnJob === replyJob) activeTurnJob = null
+                if (pendingUtterance == null && !interruptedToListen && !bargeInTriggered) {
+                    lastConversationActivityMs = SystemClock.uptimeMillis()
+                    delay(POST_SPEECH_COOLDOWN_MS)
                 }
             }
         }
     }
 
+    private fun cancelActiveReplyForBargeIn(replyJob: Job) {
+        turns.incrementAndGet()
+        speaker.interrupt()
+        replyJob.cancel()
+        lastConversationActivityMs = SystemClock.uptimeMillis()
+        if (!manualTurnActive) status.talk.value = TalkPhase.LISTENING
+    }
+
+    private fun canListenForBargeIn(): Boolean {
+        if (!prefs.continuousMode.value) return false
+        val policy = prefs.policy.value
+        if (policy.paused || !prefs.agreed.value) return false
+        if (prefs.continuousMuted.value) return false
+        if (!recorder.permitted() || !MuseLinkService.micReady.value) return false
+        if (isBlockedAppVisible(policy.blockedPackages)) return false
+        if (manualTurnActive || session()?.isRegistered != true) return false
+        return true
+    }
+
     private fun evaluateContinuousGate(): ContinuousState {
         if (!prefs.continuousMode.value) {
             conversationActive = false
+            wakeUnavailableNotified = false
             return ContinuousState.OFF
         }
         val policy = prefs.policy.value
@@ -258,10 +496,10 @@ class TalkController(
             conversationActive = false
             return ContinuousState.BLOCKED_APP
         }
-        if (manualTurnActive || speaker.speaking.value || session()?.isRegistered != true) {
+        if (manualTurnActive || activeTurnJob?.isActive == true || speaker.speaking.value || session()?.isRegistered != true) {
             return ContinuousState.WAITING_MIC
         }
-        if (prefs.wakePhraseEnabled.value && !conversationActive) {
+        if (prefs.wakePhraseEnabled.value && !wakeUnavailableNotified && !conversationActive) {
             return ContinuousState.WAKE_STANDBY
         }
         return ContinuousState.LISTENING
@@ -273,32 +511,69 @@ class TalkController(
         return visible.any { it in blocked }
     }
 
+    /** True when another app is playing reels, video, music, or game audio (excludes Tofu's own USAGE_ASSISTANT TTS). */
+    private fun isMediaPlaybackActive(): Boolean {
+        val externalConfig = runCatching {
+            audio.activePlaybackConfigurations.any { cfg ->
+                val usage = cfg.audioAttributes.usage
+                usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_GAME
+            }
+        }.getOrDefault(false)
+        if (externalConfig) return true
+        return !speaker.playingAudio.value && !isSpeaking() && audio.isMusicActive
+    }
+
+    private fun recentReplyForEchoCheck(): String {
+        val last = lastReplySpokenMs
+        if (last <= 0L || SystemClock.uptimeMillis() - last > ECHO_REPLY_WINDOW_MS) return ""
+        return status.reply.value
+    }
+
     private suspend fun sendAndSpeak(
         id: Int,
+        speakGen: Int,
         live: GadgetSession,
         node: String,
-        chat: java.util.UUID,
+        chat: UUID,
         pcm: ShortArray,
     ) {
+        turnActedOnTablet = false
+        turnCommandFailed = false
+        currentTurnSpeakGen = speakGen
+        var spokeAnyReply = false
         status.talk.value = TalkPhase.SENDING
         status.heard.value = ""
         val outcome = VoiceTurn(
             session = live,
             onHeard = { heard ->
+                if (turns.get() != id) return@VoiceTurn
                 status.heard.value = heard
-                if (turns.get() == id && status.talk.value == TalkPhase.SENDING) status.talk.value = TalkPhase.THINKING
+                if (status.talk.value == TalkPhase.SENDING) status.talk.value = TalkPhase.THINKING
             },
             onReply = { text ->
+                if (turns.get() != id) return@VoiceTurn
                 status.reply.value = text
                 onReply(text)
-                if (turns.get() == id) status.talk.value = TalkPhase.ANSWERING
-                scope.launch { speaker.speak(text) }
+                val shouldSpeak = ControlSpeechPolicy.shouldSpeakReply(
+                    heardText = status.heard.value,
+                    replyText = text,
+                    actedOnTablet = turnActedOnTablet || status.working.value,
+                    commandFailedOrBlocked = turnCommandFailed,
+                )
+                if (shouldSpeak) {
+                    spokeAnyReply = true
+                    lastReplySpokenMs = SystemClock.uptimeMillis()
+                    status.talk.value = TalkPhase.ANSWERING
+                    speaker.enqueue(scope, text, currentTurnSpeakGen)
+                }
             },
         ).run(chat, node, pcm)
+        if (turns.get() != id) return
         if (outcome is VoiceTurn.Outcome.Failed) tell(R.string.talk_failed)
-        // Let the last reply be heard to the end before the turn is over.
-        delay(SPEECH_START_MS)
-        speaker.speaking.first { !it }
+        if (!spokeAnyReply) return
+        // Wait accurately until every queued sentence finishes playing (or until interrupted).
+        speaker.awaitIdle(currentTurnSpeakGen)
+        lastReplySpokenMs = SystemClock.uptimeMillis()
     }
 
     private fun tell(message: Int) {
@@ -310,11 +585,14 @@ class TalkController(
         const val CONNECT_WAIT_MS = 10_000L
         const val POLL_MS = 200L
         const val CONTINUOUS_POLL_MS = 250L
-        const val WAKE_CHIME_SETTLE_MS = 320L
-        const val POST_SPEECH_COOLDOWN_MS = 700L
+        const val BARGE_IN_POLL_MS = 100L
+        const val BARGE_IN_AUDIO_SETTLE_MS = 300L
+        const val PRESS_DEBOUNCE_MS = 450L
+        const val MIN_MANUAL_SEND_MS = 600L
+        const val WAKE_CHIME_SETTLE_MS = 450L
+        const val POST_SPEECH_COOLDOWN_MS = 650L
+        const val ECHO_REPLY_WINDOW_MS = 20_000L
         /** Quiet inactivity timeout before returning from active hands-free chat to "hey Tofu" standby. */
         const val CONVERSATION_IDLE_TIMEOUT_MS = 45_000L
-        /** Text-to-speech takes a moment to report that it started speaking. */
-        const val SPEECH_START_MS = 500L
     }
 }

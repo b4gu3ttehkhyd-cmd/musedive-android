@@ -22,5 +22,14 @@ object TalkTrigger {
         }
     }
 
+    fun interrupt(context: Context) {
+        val service = MuseLinkService.instance
+        if (service != null && MuseLinkService.micReady.value) {
+            service.talk.interruptAndListen()
+        } else {
+            press(context)
+        }
+    }
+
     fun intent(context: Context): Intent = Intent(context, TalkActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 }
