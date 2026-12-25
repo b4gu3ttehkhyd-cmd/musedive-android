@@ -66,11 +66,14 @@ class VoiceRecorder(private val context: Context) {
         val kept = ArrayList<ShortArray>()
         var skip = rate * SKIP_MS / 1000
         var totalSamples = 0
+        var manualIdleFloor: Double? = null
         var manualSpeakerRms = 0.0
         var manualDropSamples = 0
+        var manualNoStrongSamples = 0
         var manualVoiceStreak = 0
         var lastSpeakerEnd = 0
-        var endedByRelativeDrop = false
+        var lastStrongEnd = 0
+        var trimTargetEnd: Int? = null
         try {
             recorder.startRecording()
             val buffer = ShortArray(block)
@@ -87,35 +90,52 @@ class VoiceRecorder(private val context: Context) {
                 kept += chunk
                 totalSamples += chunk.size
                 if (detector.feed(chunk)) break
-                // Lock end-of-speech onto the user's own near-field speaking volume so background noise
-                // and other people talking further away cannot keep press-Talk listening stuck open.
                 val rms = gg.neighbor.musedive.tofu.ContinuousVad.rms(chunk)
-                if (detector.heardSpeech) {
-                    if (manualSpeakerRms == 0.0 || rms >= manualSpeakerRms) {
-                        manualSpeakerRms = if (manualSpeakerRms == 0.0) rms else manualSpeakerRms * 0.65 + rms * 0.35
-                    } else if (rms >= manualSpeakerRms * 0.70) {
-                        manualSpeakerRms = manualSpeakerRms * 0.85 + rms * 0.15
+                if (!detector.heardSpeech) {
+                    val capped = rms.coerceAtMost(350.0)
+                    manualIdleFloor = manualIdleFloor?.let { it * 0.8 + capped * 0.2 } ?: capped
+                    continue
+                }
+                // Two-tier speaker-locked endpointing matching ContinuousVad:
+                // 1) 1250ms below 36% of speaker level ends cleanly after brief natural pauses.
+                // 2) 2200ms below 55% of speaker level escapes background noise / other people talking.
+                if (manualSpeakerRms == 0.0) {
+                    manualSpeakerRms = rms
+                    lastSpeakerEnd = totalSamples
+                    lastStrongEnd = totalSamples
+                }
+                val dropThreshold = (manualSpeakerRms * 0.36).coerceIn(240.0, 1400.0)
+                val strongThreshold = (manualSpeakerRms * 0.55).coerceIn(320.0, 2000.0)
+                val isStrong = rms >= strongThreshold
+                if (isStrong) {
+                    manualNoStrongSamples = 0
+                    lastStrongEnd = totalSamples
+                } else if (manualSpeakerRms >= 500.0) {
+                    manualNoStrongSamples += chunk.size
+                    if (manualNoStrongSamples >= (rate * 22) / 10) {
+                        trimTargetEnd = lastStrongEnd
+                        break
                     }
-                    val dropThreshold = (manualSpeakerRms * 0.52).coerceIn(280.0, 2200.0)
-                    if (manualSpeakerRms >= 500.0 && rms < dropThreshold) {
-                        manualVoiceStreak = 0
-                        manualDropSamples += chunk.size
-                        if (manualDropSamples >= (rate * 85) / 100) {
-                            endedByRelativeDrop = true
-                            break // 850ms clearly below speaker's voice
-                        }
-                    } else if (manualDropSamples > 0) {
+                }
+                if (manualSpeakerRms >= 450.0 && rms < dropThreshold) {
+                    manualVoiceStreak = 0
+                    manualDropSamples += chunk.size
+                    if (manualDropSamples >= (rate * 125) / 100) {
+                        trimTargetEnd = lastSpeakerEnd
+                        break
+                    }
+                } else {
+                    manualSpeakerRms = if (rms >= manualSpeakerRms) {
+                        manualSpeakerRms * 0.82 + rms * 0.18
+                    } else {
+                        manualSpeakerRms * 0.90 + rms * 0.10
+                    }
+                    if (manualDropSamples > 0) {
                         manualVoiceStreak++
-                        if (manualVoiceStreak >= 2 || rms >= dropThreshold * 1.30) {
+                        if (manualVoiceStreak >= 2 || isStrong) {
                             manualDropSamples = 0
                             manualVoiceStreak = 0
                             lastSpeakerEnd = totalSamples
-                        } else {
-                            manualDropSamples += chunk.size
-                            if (manualDropSamples >= (rate * 85) / 100) {
-                                endedByRelativeDrop = true
-                                break
-                            }
                         }
                     } else {
                         lastSpeakerEnd = totalSamples
@@ -126,8 +146,8 @@ class VoiceRecorder(private val context: Context) {
             runCatching { recorder.stop() }
             recorder.release()
         }
-        val keepSamples = if (endedByRelativeDrop && lastSpeakerEnd > 0) {
-            (lastSpeakerEnd + (rate * 3) / 10).coerceAtMost(totalSamples)
+        val keepSamples = if (trimTargetEnd != null && trimTargetEnd > 0) {
+            (trimTargetEnd + (rate * 35) / 100).coerceAtMost(totalSamples)
         } else {
             totalSamples
         }
@@ -139,7 +159,11 @@ class VoiceRecorder(private val context: Context) {
             part.copyInto(pcm, at, 0, len)
             at += len
         }
-        val realSpeech = gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(pcm, rate)
+        val realSpeech = gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(
+            pcm = pcm,
+            sampleRate = rate,
+            knownNoiseFloor = manualIdleFloor,
+        )
         Note(pcm, realSpeech)
     }
 
@@ -218,6 +242,7 @@ class VoiceRecorder(private val context: Context) {
                             sampleRate = rate,
                             strictBackground = false,
                             duringMedia = false,
+                            knownNoiseFloor = flushed.noiseFloor,
                         )
                     ) {
                         return@withContext CapturedUtterance(
@@ -257,6 +282,7 @@ class VoiceRecorder(private val context: Context) {
                                 sampleRate = rate,
                                 strictBackground = !tappedSend,
                                 duringMedia = if (tappedSend) false else duringMedia,
+                                knownNoiseFloor = ev.noiseFloor,
                             )
                         ) {
                             return@withContext CapturedUtterance(
