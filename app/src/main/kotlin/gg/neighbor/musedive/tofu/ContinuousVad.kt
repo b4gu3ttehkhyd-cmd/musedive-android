@@ -1,0 +1,165 @@
+// Copyright 2026 notef
+// SPDX-License-Identifier: Apache-2.0
+
+package gg.neighbor.musedive.tofu
+
+import kotlin.math.sqrt
+
+/**
+ * Pure Voice Activity Detector for continuous hands-free listening.
+ * Uses adaptive ambient noise floor + RMS energy + speech-band zero-crossing rate (ZCR)
+ * with a pre-speech ring buffer so first words are not clipped and silence/taps/background hum
+ * are never sent as voice notes.
+ */
+class ContinuousVad(private val sampleRate: Int = 16000) {
+    sealed class Event {
+        data class Idle(val level: Float) : Event()
+        data class SpeechActive(val level: Float) : Event()
+        data class UtteranceReady(val pcm: ShortArray) : Event()
+    }
+
+    private val preRollLimit = (sampleRate * PRE_ROLL_MS / 1000).coerceAtLeast(1)
+    private val minSpeechSamples = (sampleRate * MIN_SPEECH_MS / 1000).coerceAtLeast(1)
+    private val endSilenceSamples = (sampleRate * END_SILENCE_MS / 1000).coerceAtLeast(1)
+    private val maxUtteranceSamples = (sampleRate * MAX_UTTERANCE_MS / 1000).coerceAtLeast(1)
+    private val warmupSamples = (sampleRate * WARMUP_MS / 1000).coerceAtLeast(1)
+
+    private var noiseFloor = INITIAL_NOISE_RMS
+    private var seenSamples = 0
+    private val preRoll = ArrayDeque<ShortArray>()
+    private var preRollCount = 0
+
+    private var inSpeech = false
+    private var confirmedSpeech = false
+    private var speechSamples = 0
+    private var silenceSamples = 0
+    private var utteranceSamples = 0
+    private val captured = ArrayList<ShortArray>()
+
+    fun reset() {
+        preRoll.clear()
+        preRollCount = 0
+        inSpeech = false
+        confirmedSpeech = false
+        speechSamples = 0
+        silenceSamples = 0
+        utteranceSamples = 0
+        captured.clear()
+    }
+
+    fun feed(chunk: ShortArray): Event {
+        if (chunk.isEmpty()) return Event.Idle(0f)
+        seenSamples += chunk.size
+        val rms = rms(chunk)
+        val zcr = zcr(chunk)
+        val level = ((rms - noiseFloor) / (MAX_LEVEL_RMS - noiseFloor).coerceAtLeast(400.0))
+            .toFloat()
+            .coerceIn(0f, 1f)
+
+        val threshold = (noiseFloor * SPEECH_RATIO).coerceIn(MIN_SPEECH_RMS, MAX_SPEECH_RMS)
+        val isVoiceFrame = seenSamples >= warmupSamples &&
+            rms >= threshold &&
+            zcr in MIN_SPEECH_ZCR..MAX_SPEECH_ZCR
+
+        if (!inSpeech) {
+            if (isVoiceFrame) {
+                inSpeech = true
+                confirmedSpeech = false
+                speechSamples = chunk.size
+                silenceSamples = 0
+                captured.clear()
+                for (pre in preRoll) captured += pre
+                captured += chunk.copyOf()
+                utteranceSamples = preRollCount + chunk.size
+                if (speechSamples >= minSpeechSamples) confirmedSpeech = true
+                return Event.SpeechActive(level)
+            } else {
+                // Adapt noise floor smoothly from non-speech frames.
+                val alpha = if (seenSamples < warmupSamples) 0.25 else 0.06
+                noiseFloor = (noiseFloor * (1.0 - alpha) + rms * alpha).coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
+                pushPreRoll(chunk.copyOf())
+                return Event.Idle(level * 0.4f)
+            }
+        }
+
+        // Currently capturing a candidate utterance.
+        captured += chunk.copyOf()
+        utteranceSamples += chunk.size
+
+        if (isVoiceFrame) {
+            speechSamples += chunk.size
+            silenceSamples = 0
+            if (speechSamples >= minSpeechSamples) confirmedSpeech = true
+        } else {
+            silenceSamples += chunk.size
+        }
+
+        val hitSilence = silenceSamples >= endSilenceSamples
+        val hitMax = utteranceSamples >= maxUtteranceSamples
+        if (hitSilence || hitMax) {
+            if (!confirmedSpeech) {
+                // Short tap, knock, or brief noise burst: drop silently.
+                reset()
+                return Event.Idle(0f)
+            }
+            val pcm = ShortArray(utteranceSamples)
+            var pos = 0
+            for (part in captured) {
+                part.copyInto(pcm, pos)
+                pos += part.size
+            }
+            reset()
+            return Event.UtteranceReady(pcm)
+        }
+        return Event.SpeechActive(level)
+    }
+
+    private fun pushPreRoll(chunk: ShortArray) {
+        preRoll.addLast(chunk)
+        preRollCount += chunk.size
+        while (preRollCount > preRollLimit && preRoll.size > 1) {
+            preRollCount -= preRoll.removeFirst().size
+        }
+    }
+
+    companion object {
+        private const val INITIAL_NOISE_RMS = 180.0
+        private const val MIN_NOISE_FLOOR = 80.0
+        private const val MAX_NOISE_FLOOR = 900.0
+        private const val MIN_SPEECH_RMS = 380.0
+        private const val MAX_SPEECH_RMS = 1800.0
+        private const val MAX_LEVEL_RMS = 3500.0
+        private const val SPEECH_RATIO = 2.6
+        private const val MIN_SPEECH_ZCR = 0.015
+        private const val MAX_SPEECH_ZCR = 0.36
+        private const val WARMUP_MS = 250
+        private const val PRE_ROLL_MS = 500
+        private const val MIN_SPEECH_MS = 350
+        private const val END_SILENCE_MS = 1100
+        private const val MAX_UTTERANCE_MS = 18_000
+
+        fun rms(samples: ShortArray): Double {
+            if (samples.isEmpty()) return 0.0
+            var sum = 0.0
+            for (s in samples) {
+                val d = s.toDouble()
+                sum += d * d
+            }
+            return sqrt(sum / samples.size)
+        }
+
+        fun zcr(samples: ShortArray): Double {
+            if (samples.size < 2) return 0.0
+            var crossings = 0
+            var prev = samples[0] >= 0
+            for (i in 1 until samples.size) {
+                val cur = samples[i] >= 0
+                if (cur != prev) {
+                    crossings++
+                    prev = cur
+                }
+            }
+            return crossings.toDouble() / (samples.size - 1)
+        }
+    }
+}

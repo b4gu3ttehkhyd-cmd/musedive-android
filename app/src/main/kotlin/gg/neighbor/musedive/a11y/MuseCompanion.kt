@@ -53,8 +53,25 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
             agreed && paired && running && !front && !policy.paused
         }
         scope.launch {
-            combine(allowed, screen, app.prefs.showAvatar, app.status.talk, app.status.working) {
-                ok, awake, resident, phase, working -> update(ok && awake, resident, phase, working)
+            combine<Any, Unit>(
+                allowed,
+                screen,
+                app.prefs.showAvatar,
+                app.status.talk,
+                app.status.working,
+                app.status.continuousState,
+                app.prefs.avatarRevision,
+            ) { values ->
+                val ok = values[0] as Boolean
+                val awake = values[1] as Boolean
+                val resident = values[2] as Boolean
+                val phase = values[3] as TalkPhase
+                val working = values[4] as Boolean
+                val cont = values[5] as gg.neighbor.musedive.AppStatus.ContinuousState
+                continuousListening = cont == gg.neighbor.musedive.AppStatus.ContinuousState.LISTENING
+                continuousMuted = cont == gg.neighbor.musedive.AppStatus.ContinuousState.MUTED
+                customPack = gg.neighbor.musedive.tofu.TofuAvatarStore.activePack(service)
+                update(ok && awake, resident, phase, working)
             }.collect()
         }
     }
@@ -71,11 +88,15 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
     }
 
     private var look = MuseLook(MuseMode.IDLE)
+    private var continuousListening = false
+    private var continuousMuted = false
+    private var customPack: gg.neighbor.musedive.tofu.CustomAvatarPack? = null
+
     fun update(allowed: Boolean, resident: Boolean, phase: TalkPhase, working: Boolean) {
         val active = phase != TalkPhase.IDLE
         if (!resident && tucked) setTucked(false)
         if (!active || resident) suppressed = false
-        if (!allowed || suppressed || (!resident && !active) || !MusePixel.available) return hide()
+        if (!allowed || suppressed || (!resident && !active)) return hide()
         peeking = tucked && !active
         look = MuseLook(when (phase) {
             TalkPhase.IDLE -> if (working) MuseMode.THINKING else MuseMode.IDLE
@@ -196,30 +217,26 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
         return true
     }
 
-    private val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
-    private val pixels = IntArray(4096)
+    private val renderer = gg.neighbor.musedive.tofu.TofuAvatarRenderer()
     private val clock = MuseClock()
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { isFilterBitmap = false }
-    private val lamp = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val dest = Rect()
     override fun onDraw(canvas: Canvas) {
-        val side = width.toFloat()
-        val pose = clock.pose(look, SystemClock.uptimeMillis() / 1000.0)
-        if (MusePixel.render(MusePixel.Renderer.OVERLAY, pose, pixels)) {
-            bitmap.setPixels(pixels, 0, 64, 0, 0, 64, 64)
-            val inset = width / 12
-            dest.set(inset, inset, width - inset, width - inset)
-            if (peeking) {
-                val left = if (fx < .5f) -width * 2 / 3 else 0
-                dest.set(left, -width / 4, left + width * 5 / 3, width * 17 / 12)
-            }
-            canvas.drawBitmap(bitmap, null, dest, paint)
-        }
-        // The SDK supplies RGB only. Keep lamp alpha independent of subsequent bitmap frames.
-        lamp.color = Color.BLACK or (MusePixel.accent(look.mode, look.working) ?: Color.WHITE)
-        if (!peeking) canvas.drawCircle(side / 2, side * .93f, side * .025f, lamp)
+        val level = if (look.mode == MuseMode.LISTENING) app.status.micLevel.value.takeIf { it > 0.01f } else null
+        val pose = clock.pose(look.copy(level = level), SystemClock.uptimeMillis() / 1000.0)
+        renderer.draw(
+            canvas = canvas,
+            width = width.toFloat(),
+            height = height.toFloat(),
+            pose = pose,
+            peeking = peeking,
+            peekLeft = fx < .5f,
+            continuousListening = continuousListening,
+            continuousMuted = continuousMuted,
+            customPack = customPack,
+            panelBackdrop = false,
+        )
         if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
-            postInvalidateDelayed(if (look.mode == MuseMode.IDLE) 150L else 40L)
+            val interval = if (look.mode == MuseMode.IDLE && !continuousListening) 120L else 40L
+            postInvalidateDelayed(interval)
         }
     }
 }

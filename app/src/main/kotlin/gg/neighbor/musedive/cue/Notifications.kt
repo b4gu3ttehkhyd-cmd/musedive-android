@@ -36,14 +36,33 @@ object Notifications {
         ))
     }
 
-    /** The foreground-service notification: link state, with Talk, Pause/Resume and Quit. */
-    fun link(context: Context, link: AppStatus.Link, paused: Boolean, phase: TalkPhase): Notification {
+    /** The foreground-service notification: link state, hands-free status, Talk/Mute, Pause/Resume and Quit. */
+    fun link(
+        context: Context,
+        link: AppStatus.Link,
+        paused: Boolean,
+        phase: TalkPhase,
+        continuous: AppStatus.ContinuousState = AppStatus.ContinuousState.OFF,
+    ): Notification {
         val title = when {
             phase != TalkPhase.IDLE -> context.getString(talkText(phase))
             paused -> context.getString(R.string.link_paused)
+            continuous == AppStatus.ContinuousState.LISTENING -> context.getString(R.string.continuous_listening)
+            continuous == AppStatus.ContinuousState.MUTED -> context.getString(R.string.continuous_muted)
+            continuous == AppStatus.ContinuousState.BLOCKED_APP -> context.getString(R.string.continuous_blocked_app)
             else -> context.getString(linkText(link))
         }
         val reason = (link as? AppStatus.Link.Retrying)?.reason
+        val firstAction = if (continuous != AppStatus.ContinuousState.OFF && !paused) {
+            val isMuted = continuous == AppStatus.ContinuousState.MUTED
+            action(
+                context,
+                if (isMuted) R.string.action_unmute else R.string.action_mute,
+                MuseLinkService.pendingAction(context, MuseLinkService.ACTION_TOGGLE_MUTE),
+            )
+        } else {
+            action(context, R.string.action_talk, talkIntent(context))
+        }
         return Notification.Builder(context, CHANNEL_LINK)
             .setSmallIcon(R.drawable.ic_talk)
             .setContentTitle(title)
@@ -51,7 +70,7 @@ object Notifications {
             .setContentIntent(openApp(context))
             .setOngoing(true)
             .setShowWhen(false)
-            .addAction(action(context, R.string.action_talk, talkIntent(context)))
+            .addAction(firstAction)
             .addAction(action(context, if (paused) R.string.action_resume else R.string.action_pause,
                 MuseLinkService.pendingAction(context, if (paused) MuseLinkService.ACTION_RESUME else MuseLinkService.ACTION_PAUSE)))
             .addAction(action(context, R.string.action_quit, MuseLinkService.pendingAction(context, MuseLinkService.ACTION_QUIT)))

@@ -1,43 +1,102 @@
-# MuseDive for Android
+# MuseDive for Android — Tofu Edition
 
 [日本語](README.ja.md)
 
-Talk to Muse and let it use your Android phone. MuseDive registers the phone with your own Muse as a gadget
-("MuseDive Android") and carries out Muse's `phone.*` commands through an Android accessibility service: it reads
-the on-screen text, taps, swipes, types (Japanese and emoji included) and opens apps.
+Talk to **Tofu** and let Muse use your Android tablet or phone. This fork keeps pairing, voice input, accessibility control, Instagram Reels scrolling, privacy app exclusions, Talk/Stop, and all `phone.*` commands unchanged, while adding:
 
-**[Get MuseDive for Android on GitHub Releases](https://github.com/notef-neighbor/musedive-android/releases)** · [Design](docs/DESIGN.md) · [Tools](docs/API-REFERENCE.md)
+1. **Tofu Avatar (built-in + importable)** — Replaces the pixel avatar with **Tofu**, a cute cheerful girl character in a normal outfit with animated idle blinking, breathing, listening halo, thinking dots, and talking mouth states. Keeps the exact same tap-to-talk, hold-to-hide, drag, edge-tuck/peek, and size behavior. You can also import your own image or ZIP sprite pack in **Details › Tofu avatar**.
+2. **Natural Young Female Voice (built-in + importable)** — Uses a free, open-weight on-device neural voice (**Supertonic-2** via ONNX Runtime, female presets `F1`–`F3`, downloaded once on demand in **Details › Tofu voice**, 100% offline after download, no paid API and no secret keys). Automatically falls back to the best local female Android text-to-speech voice when offline or before download. **Note:** This is an open-weight Supertonic neural voice, **not** Muse's app voice. You can also import your own custom voice pack in **Details › Tofu voice**.
+3. **Hands-Free Continuous Conversation Mode** — Toggle **Hands-free** on Home or in Details to talk to Tofu naturally in the background while using other apps (she replies by voice). Includes a pulsing green listening indicator on Tofu and in the notification, quick **Mute mic** / **Pause** / **Stop**, adaptive Voice Activity Detection (VAD) so silence and short background taps are not sent, and automatic mic shutoff when paused, muted, or while any excluded privacy app is on screen. Existing press-to-Talk mode continues to work the same way.
 
-This independent community project requires your own Muse. No ESP32 board is needed. Our tested same-phone setup uses a Mac and USB once. See below for a community report about pairing without a Mac. See [Pair with Muse](#pair-with-muse). The app is under development. Check the active screen before asking Muse to perform sensitive actions.
+---
+
+## Signing Key & Installing on Tab S11 (Important)
+
+> **Different signing key:** This fork's debug APK uses a different signing key from upstream / GitHub Release APKs. If you already have MuseDive installed, **uninstall the previous version first**, install this APK fresh, and **pair with Muse again**.
+
+### Download from GitHub Actions
+1. Open this fork's **Actions** tab → **Build Tofu Debug APK** → open the latest green run.
+2. Download the **`musedive-tofu-debug-apk`** artifact and unzip `app-debug.apk`.
+
+### Install on Samsung Galaxy Tab S11
+- **On the tablet directly:** Copy `app-debug.apk` to Downloads and tap it (allow *Install unknown apps* for My Files / Chrome when prompted).
+- **Or via USB / ADB:** `adb install app-debug.apk` (after uninstalling any differently signed build).
+- **Android 13+ Accessibility step:** After installing, open **Settings › Apps › MuseDive › ⋮ (top right) › Allow restricted settings**, then enable MuseDive in **Settings › Accessibility › Installed apps**.
+
+---
+
+## Importing Your Own Avatar (Details › Tofu avatar)
+
+In **Details › Tofu avatar**, tap **Import image or ZIP**, preview Idle/Talking, or tap **Use Tofu** anytime to switch back. Your choice persists across restarts.
+
+- **Single image (`.png`, `.jpg`, `.webp`)**: Automatically cropped/fitted into the avatar frame with gentle breathing bob and talking-bounce animation.
+- **Animated sprite pack (`.zip`)**: Put PNG/JPG/WebP frames in a `.zip` (max 16 MB, 40 files). Either name files by state (`idle.png`, `blink.png`, `talk_1.png`, `talk_2.png`, `listen.png`, `think.png`, `sleep.png`, `error.png`) **or** include an `avatar.json` manifest:
+
+```json
+{
+  "name": "My Tofu",
+  "fps": 8,
+  "idle": ["idle_1.png", "idle_2.png"],
+  "blink": ["blink.png"],
+  "talk": ["talk_1.png", "talk_2.png", "talk_3.png"],
+  "listen": ["listen.png"],
+  "think": ["think.png"],
+  "off": ["sleep.png"],
+  "error": ["error.png"]
+}
+```
+
+---
+
+## Importing Your Own Voice (Details › Tofu voice)
+
+There is no downloadable Muse voice file, and this repository ships **no voice samples, no third-party voice models, and no API keys**. In **Details › Tofu voice**, tap **Import voice pack**, adjust **Speed** and **Pitch**, tap **Test voice**, or tap **Reset to built-in** anytime. Your selection persists across restarts.
+
+Three free, on-device formats are supported:
+
+1. **Piper / VITS ONNX Voice Pack (`.zip`, recommended for custom trained voices)**
+   - Fine-tune a Piper VITS model for free on Google Colab using ~10–30 minutes of clean 22.05 kHz WAV reference audio clips + transcripts, then export `model.onnx` and `model.onnx.json`.
+   - Zip `model.onnx`, `model.onnx.json`, and an optional `voice.json` (`{"name": "My Tofu Voice", "speed": 1.0, "pitch": 1.0}`) and import the `.zip` in Details. Runs 100% offline on the tablet via ONNX Runtime.
+2. **Supertonic Voice Style (`.json` or `.zip`)**
+   - Import a Supertonic style JSON containing `style_ttl` and `style_dp` tensors (either a standalone `.json` using the downloaded Supertonic-2 engine, or a `.zip` containing `style.json` + optional custom Supertonic ONNX files and `voice.json`).
+3. **Reference-Audio WAV Pack (`.zip` or single `.wav`)**
+   - Zip clean 16-bit PCM reference sample(s) (`reference.wav` or `samples/*.wav`), optional exact phrase replies (`phrases/hi_jeffrey.wav`), and an optional `voice.json`:
+   ```json
+   {
+     "name": "Tofu Reference",
+     "pitch": 1.08,
+     "speed": 1.05,
+     "phrases": {
+       "hi jeffrey": "phrases/hi_jeffrey.wav"
+     }
+   }
+   ```
+   - On import, MuseDive measures the reference audio's fundamental pitch (F0) to calibrate the built-in on-device neural voice automatically and plays any matching phrase clips directly.
+
+---
+
+## Continuous Hands-Free Mode — Battery & Android Background Mic Limits
+
+- **Foreground service:** Uses Android's `FOREGROUND_SERVICE_MICROPHONE` (`specialUse|microphone`) on `MuseLinkService` with a persistent status notification showing **Hands-free listening…** (or **Hands-free muted** / **Mic paused (excluded app)**).
+- **Android 14+ background-mic rule:** Android only allows a foreground service to start using the microphone from a visible app screen or user-initiated trigger. Toggle **Hands-free** on from Home or Details (or tap the floating Tofu avatar once after a reboot) so the service acquires microphone access cleanly.
+- **Battery use:** Continuous listening keeps the microphone and on-device VAD running while enabled, which noticeably increases battery drain compared to press-to-Talk. Mute or turn off **Hands-free** when you don't need it, and set Battery to **Unrestricted** in Android App info so Samsung One UI doesn't kill the service mid-session.
+- **Privacy:** The microphone is immediately stopped and released whenever MuseDive is **Paused**, **Muted**, or while any app checked under **Details › Blocked apps** is on screen.
+
+---
+
+## Original MuseDive Overview & Build from source
+
+This independent community project requires your own Muse. No ESP32 board is needed. Our tested same-phone setup uses a Mac and USB once. See [Pair with Muse](#pair-with-muse). The app is under development. Check the active screen before asking Muse to perform sensitive actions.
 
 **Privacy.** When requested, screen content, screenshots and voice input can be sent to your Muse on Meta's servers. The latest uploaded screen image stays in your Muse until replaced. Exclude sensitive apps in Details. Pause in the notification or disable MuseDive in Android accessibility settings to stop control. Keep pairing files and SDK tokens private.
 
-## Build from source
-
-For the animated avatar, install Android NDK 27.2.12479018 and see [avatar](avatar/README.md). The debug APK and the published APK have different signing keys. Switching between them requires a fresh install and pairing.
-
-Requirements: JDK 17 or newer (`JAVA_HOME` set, or `java` on `PATH`), Android SDK with platform android-36
-(`local.properties` with `sdk.dir=…`, or `ANDROID_HOME`).
+Requirements: JDK 17 or newer (`JAVA_HOME` set, or `java` on `PATH`), Android SDK with platform android-36 (`local.properties` with `sdk.dir=…`, or `ANDROID_HOME`). NDK is optional (Tofu's built-in avatar renders in pure Kotlin/Canvas).
 
 ```sh
 ./gradlew test assembleDebug
 ```
 
-The APK is `app/build/outputs/apk/debug/app-debug.apk`. The wrapper downloads its pinned Gradle version; dependency
-versions are pinned in `gradle/libs.versions.toml`.
-
-## Install
-
-For the signed build, download the APK from Releases, compare its SHA-256 against the release checksum, then open the APK on your phone. The following debug instructions are for developers.
-
-Android 8.0 (API 26) or later. Screenshots for Muse need Android 11, the keyboard-independent typing method
-Android 13.
-
-- With a USB cable and developer options on: `adb install -r app/build/outputs/apk/debug/app-debug.apk`.
-- Or copy the APK to the phone and open it (allow "Install unknown apps" for the file manager when asked).
-
-On Android 13 and later, an app installed outside Google Play cannot turn on its accessibility service until you
-allow it: Settings › Apps › MuseDive › ⋮ › **Allow restricted settings**. The setup screen says so at that step.
+The APK is `app/build/outputs/apk/debug/app-debug.apk`. The wrapper downloads its pinned Gradle version; dependency versions are pinned in `gradle/libs.versions.toml`.
 
 ## Set up (in the app)
 
