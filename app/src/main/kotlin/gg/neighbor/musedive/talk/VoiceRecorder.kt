@@ -73,7 +73,8 @@ class VoiceRecorder(private val context: Context) {
         val pcm = ShortArray(kept.sumOf { it.size })
         var at = 0
         kept.forEach { it.copyInto(pcm, at); at += it.size }
-        Note(pcm, detector.heardSpeech || (finish && pcm.isNotEmpty()))
+        val realSpeech = gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(pcm, rate)
+        Note(pcm, realSpeech)
     }
 
     /**
@@ -145,7 +146,10 @@ class VoiceRecorder(private val context: Context) {
                     }
                     is gg.neighbor.musedive.tofu.ContinuousVad.Event.UtteranceReady -> {
                         onLevel(0f)
-                        return@withContext ev.pcm
+                        if (gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(ev.pcm, rate)) {
+                            return@withContext ev.pcm
+                        }
+                        speechNotified = false
                     }
                 }
             }
@@ -160,7 +164,7 @@ class VoiceRecorder(private val context: Context) {
     }
 
     private companion object {
-        /** Drops the start tone from the note (the iPhone drops 0.4 s; Android's tone is shorter). */
-        const val SKIP_MS = 300
+        /** Drops the start tone and tap vibration from the note so they cannot trigger ASR. */
+        const val SKIP_MS = 450
     }
 }

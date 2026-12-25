@@ -75,6 +75,8 @@ class TalkController(
     @Volatile private var turnActedOnTablet = false
     @Volatile private var turnCommandFailed = false
     @Volatile private var currentTurnSpeakGen = 0
+    @Volatile private var manualListenStartedMs = 0L
+    @Volatile private var lastPressMs = 0L
 
     init {
         startContinuousWatcher()
@@ -103,12 +105,30 @@ class TalkController(
     fun isSpeaking(): Boolean = status.talk.value == TalkPhase.ANSWERING || speaker.speaking.value
 
     fun press() {
+        val now = SystemClock.uptimeMillis()
         if (isSpeaking()) {
+            lastPressMs = now
             interruptAndListen()
             return
         }
+        // Ignore rapid bounce taps so a single tap on Tofu never immediately stops recording and sends silence.
+        if (now - lastPressMs < PRESS_DEBOUNCE_MS) return
+        lastPressMs = now
+
         when (TalkPress.action(status.talk.value)) {
-            TalkPress.Action.SEND_NOW -> recorder.finishNow()
+            TalkPress.Action.SEND_NOW -> {
+                // Only finish an active manual recording if it has actually been listening for >500ms;
+                // never treat a tap during PREPARING or background continuous listening as "send now".
+                if (manualTurnActive &&
+                    status.talk.value == TalkPhase.LISTENING &&
+                    manualListenStartedMs > 0L &&
+                    now - manualListenStartedMs >= MIN_MANUAL_SEND_MS
+                ) {
+                    recorder.finishNow()
+                } else if (!manualTurnActive) {
+                    startTurn()
+                }
+            }
             TalkPress.Action.START_LISTENING, TalkPress.Action.NEW_TURN -> startTurn()
         }
     }
@@ -198,6 +218,8 @@ class TalkController(
 
     private suspend fun runManualTurn(id: Int) {
         status.talk.value = TalkPhase.PREPARING
+        status.heard.value = ""
+        manualListenStartedMs = 0L
         if (!recorder.permitted()) return tell(R.string.talk_no_mic)
         val live = withTimeoutOrNull(CONNECT_WAIT_MS) {
             while (session()?.isRegistered != true) delay(POLL_MS)
@@ -209,7 +231,12 @@ class TalkController(
         audio.requestAudioFocus(listenFocus)
         Tones.listen()
         status.talk.value = TalkPhase.LISTENING
-        val note = recorder.record() ?: return tell(R.string.talk_no_mic)
+        manualListenStartedMs = SystemClock.uptimeMillis()
+        val note = try {
+            recorder.record()
+        } finally {
+            manualListenStartedMs = 0L
+        } ?: return tell(R.string.talk_no_mic)
         audio.abandonAudioFocusRequest(listenFocus)
         if (!note.heardSpeech) return tell(R.string.talk_nothing_heard)
         val speakGen = speaker.interrupt()
@@ -493,6 +520,8 @@ class TalkController(
         const val CONTINUOUS_POLL_MS = 250L
         const val BARGE_IN_POLL_MS = 100L
         const val BARGE_IN_AUDIO_SETTLE_MS = 300L
+        const val PRESS_DEBOUNCE_MS = 450L
+        const val MIN_MANUAL_SEND_MS = 600L
         const val WAKE_CHIME_SETTLE_MS = 320L
         const val POST_SPEECH_COOLDOWN_MS = 500L
         /** Quiet inactivity timeout before returning from active hands-free chat to "hey Tofu" standby. */

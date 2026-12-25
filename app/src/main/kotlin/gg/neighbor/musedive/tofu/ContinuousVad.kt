@@ -208,5 +208,38 @@ class ContinuousVad(
             }
             return crossings.toDouble() / (samples.size - 1)
         }
+
+        /**
+         * Verifies a captured 16-bit PCM clip actually contains sustained human speech
+         * rather than silence, tap thuds, chime bleed, or steady background hum (which cause ASR
+         * to hallucinate filler phrases like "Thank you.").
+         */
+        fun containsRealSpeech(pcm: ShortArray, sampleRate: Int = 16000): Boolean {
+            val frameSize = (sampleRate / 10).coerceAtLeast(160) // 100 ms frames
+            if (pcm.size < frameSize * 3) return false
+            val frameCount = pcm.size / frameSize
+            val frameRms = DoubleArray(frameCount)
+            val frameZcr = DoubleArray(frameCount)
+            val slice = ShortArray(frameSize)
+            for (i in 0 until frameCount) {
+                pcm.copyInto(slice, 0, i * frameSize, (i + 1) * frameSize)
+                frameRms[i] = rms(slice)
+                frameZcr[i] = zcr(slice)
+            }
+            val sortedRms = frameRms.copyOf().apply { sort() }
+            val baseline = sortedRms[(frameCount * 2) / 10].coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
+            val threshold = (baseline * 2.5).coerceIn(420.0, 1800.0)
+
+            var voiceFrames = 0
+            var peakRms = 0.0
+            for (i in 0 until frameCount) {
+                val r = frameRms[i]
+                if (r > peakRms) peakRms = r
+                if (r >= threshold && frameZcr[i] in MIN_SPEECH_ZCR..MAX_SPEECH_ZCR) {
+                    voiceFrames++
+                }
+            }
+            return voiceFrames >= 3 && peakRms >= 650.0
+        }
     }
 }
