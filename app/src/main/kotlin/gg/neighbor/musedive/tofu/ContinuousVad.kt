@@ -25,7 +25,11 @@ class ContinuousVad(
     sealed class Event {
         data class Idle(val level: Float) : Event()
         data class SpeechActive(val level: Float) : Event()
-        data class UtteranceReady(val pcm: ShortArray, val duringMedia: Boolean = false) : Event()
+        data class UtteranceReady(
+            val pcm: ShortArray,
+            val duringMedia: Boolean = false,
+            val noiseFloor: Double = INITIAL_NOISE_RMS,
+        ) : Event()
     }
 
     private val preRollLimit = (sampleRate * PRE_ROLL_MS / 1000).coerceAtLeast(1)
@@ -34,6 +38,7 @@ class ContinuousVad(
     private val bargeInConfirmSamples = (sampleRate * BARGE_IN_CONFIRM_MS / 1000).coerceAtLeast(1)
     private val mediaConfirmSamples = (sampleRate * MEDIA_CONFIRM_MS / 1000).coerceAtLeast(1)
     private val endSilenceSamples = (sampleRate * END_SILENCE_MS / 1000).coerceAtLeast(1)
+    private val noSpeakerSamplesLimit = (sampleRate * NO_SPEAKER_TIMEOUT_MS / 1000).coerceAtLeast(1)
     private val maxUtteranceSamples = (sampleRate * MAX_UTTERANCE_MS / 1000).coerceAtLeast(1)
     private val warmupSamples = (sampleRate * WARMUP_MS / 1000).coerceAtLeast(1)
     private val bargeInWarmupSamples = (sampleRate * BARGE_IN_WARMUP_MS / 1000).coerceAtLeast(1)
@@ -54,9 +59,11 @@ class ContinuousVad(
     private var speechNotified = false
     private var speechSamples = 0
     private var silenceSamples = 0
+    private var sinceStrongVoiceSamples = 0
     private var trailingVoiceStreak = 0
     private var speakerRms = 0.0
     private var lastVoiceSampleEnd = 0
+    private var lastStrongVoiceEnd = 0
     private var utteranceSamples = 0
     private val captured = ArrayList<ShortArray>()
 
@@ -76,10 +83,11 @@ class ContinuousVad(
             captured += extraChunk.copyOf()
             utteranceSamples += extraChunk.size
         }
-        val pcm = assembleCaptured(trimTrailing = false)
+        val pcm = assembleCaptured(trimToEnd = null)
         val hadMedia = utteranceSawMedia
+        val floor = noiseFloor
         reset()
-        return Event.UtteranceReady(pcm, duringMedia = hadMedia)
+        return Event.UtteranceReady(pcm, duringMedia = hadMedia, noiseFloor = floor)
     }
 
     fun reset() {
@@ -93,9 +101,11 @@ class ContinuousVad(
         speechNotified = false
         speechSamples = 0
         silenceSamples = 0
+        sinceStrongVoiceSamples = 0
         trailingVoiceStreak = 0
         speakerRms = 0.0
         lastVoiceSampleEnd = 0
+        lastStrongVoiceEnd = 0
         utteranceSamples = 0
         captured.clear()
     }
@@ -164,6 +174,7 @@ class ContinuousVad(
                 confirmedSpeech = false
                 speechSamples = chunk.size
                 silenceSamples = 0
+                sinceStrongVoiceSamples = 0
                 trailingVoiceStreak = 0
                 speakerRms = rms
                 captured.clear()
@@ -171,6 +182,7 @@ class ContinuousVad(
                 captured += chunk.copyOf()
                 utteranceSamples = preRollCount + chunk.size
                 lastVoiceSampleEnd = utteranceSamples
+                lastStrongVoiceEnd = utteranceSamples
                 if (speechSamples >= minSpeechSamples) confirmedSpeech = true
                 if (startedDuringProtectedAudio) {
                     if (speechSamples >= protectedConfirmSamples) {
@@ -217,21 +229,37 @@ class ContinuousVad(
         captured += chunk.copyOf()
         utteranceSamples += chunk.size
 
-        // Lock continuation to the active near-field speaker's own loudness (speakerRms * 0.52, up to 2400 RMS),
-        // so once the user stops talking, background noise or other people talking further away fall below
-        // continueThreshold and finalize the utterance promptly instead of keeping listening open.
+        // Two-tier speaker-locked endpointing:
+        // 1. continueThreshold (36% of smoothed speakerRms, max 1400) keeps normal unstressed syllables &
+        //    softer words alive while filtering distant noise; 1250ms below it ends cleanly on quiet pauses.
+        // 2. strongSpeakerThreshold (55% of smoothed speakerRms, max 2200) detects when near-field speech
+        //    has truly stopped even if louder background chatter/other people stay above continueThreshold;
+        //    2200ms without near-field speaker energy ends and trims back to the user's last strong word.
         val continueThreshold = if (confirmedSpeech) {
             maxOf(threshold, (speakerRms * SPEAKER_CONTINUE_RATIO).coerceAtMost(MAX_CONTINUE_RMS))
         } else {
             threshold
         }
+        val strongSpeakerThreshold = maxOf(
+            threshold * 1.20,
+            (speakerRms * SPEAKER_STRONG_RATIO).coerceAtMost(MAX_STRONG_SPEAKER_RMS),
+        )
         val isContinuingVoice = isVoiceFrame && rms >= continueThreshold
+        val isStrongSpeakerVoice = isVoiceFrame && rms >= strongSpeakerThreshold
+
+        if (isStrongSpeakerVoice) {
+            sinceStrongVoiceSamples = 0
+            lastStrongVoiceEnd = utteranceSamples
+        } else if (confirmedSpeech) {
+            sinceStrongVoiceSamples += chunk.size
+        }
 
         if (isContinuingVoice) {
-            if (rms >= speakerRms) {
-                speakerRms = speakerRms * 0.65 + rms * 0.35
-            } else if (rms >= speakerRms * 0.70) {
-                speakerRms = speakerRms * 0.85 + rms * 0.15
+            // Smoothly track typical speaking level (avoid letting a single loud plosive spike ratchet it too high).
+            speakerRms = if (rms >= speakerRms) {
+                speakerRms * 0.82 + rms * 0.18
+            } else {
+                speakerRms * 0.90 + rms * 0.10
             }
             speechSamples += chunk.size
             if (speechSamples >= minSpeechSamples) confirmedSpeech = true
@@ -239,16 +267,13 @@ class ContinuousVad(
                 speechNotified = true
             }
             if (confirmedSpeech && silenceSamples > 0) {
-                // Once speech is already confirmed and we are in trailing silence, require either 2 consecutive
-                // speaker-level frames or clearly strong voice to reset the end-of-speech timer, so isolated
-                // background noise or distant voices cannot keep listening stuck open.
+                // Require 2 consecutive voice frames or clearly strong voice to reset trailing silence,
+                // holding silenceSamples steady on frame 1 so resuming speech never triggers hitSilence on frame 1.
                 trailingVoiceStreak++
-                if (trailingVoiceStreak >= 2 || rms >= continueThreshold * 1.35) {
+                if (trailingVoiceStreak >= 2 || isStrongSpeakerVoice) {
                     silenceSamples = 0
                     trailingVoiceStreak = 0
                     lastVoiceSampleEnd = utteranceSamples
-                } else {
-                    silenceSamples += chunk.size
                 }
             } else {
                 silenceSamples = 0
@@ -267,25 +292,32 @@ class ContinuousVad(
         }
 
         val hitSilence = silenceSamples >= endSilenceSamples
+        val hitNoSpeaker = confirmedSpeech && sinceStrongVoiceSamples >= noSpeakerSamplesLimit
         val hitMax = utteranceSamples >= maxUtteranceSamples
-        if (hitSilence || hitMax) {
+        if (hitSilence || hitNoSpeaker || hitMax) {
             if (!confirmedSpeech || (startedDuringProtectedAudio && !speechNotified)) {
                 // Short tap, knock, or brief noise/media burst: drop silently.
                 reset()
                 return Event.Idle(0f)
             }
-            val pcm = assembleCaptured(trimTrailing = hitSilence)
+            val trimEnd = when {
+                hitNoSpeaker && !hitSilence -> lastStrongVoiceEnd
+                hitSilence -> lastVoiceSampleEnd
+                else -> null
+            }
+            val pcm = assembleCaptured(trimToEnd = trimEnd)
             val hadMedia = utteranceSawMedia
+            val floor = noiseFloor
             reset()
-            return Event.UtteranceReady(pcm, duringMedia = hadMedia)
+            return Event.UtteranceReady(pcm, duringMedia = hadMedia, noiseFloor = floor)
         }
         return if (speechNotified) Event.SpeechActive(level) else Event.Idle(level * 0.5f)
     }
 
-    private fun assembleCaptured(trimTrailing: Boolean): ShortArray {
+    private fun assembleCaptured(trimToEnd: Int?): ShortArray {
         val tailPad = (sampleRate * TRAILING_PAD_MS / 1000).coerceAtLeast(1)
-        val keepSamples = if (trimTrailing && lastVoiceSampleEnd > 0) {
-            (lastVoiceSampleEnd + tailPad).coerceAtMost(utteranceSamples)
+        val keepSamples = if (trimToEnd != null && trimToEnd > 0) {
+            (trimToEnd + tailPad).coerceAtMost(utteranceSamples)
         } else {
             utteranceSamples
         }
@@ -313,13 +345,15 @@ class ContinuousVad(
         private const val INITIAL_ASSISTANT_ECHO_RMS = 900.0
         private const val MIN_NOISE_FLOOR = 70.0
         private const val WARMUP_MAX_NOISE_FLOOR = 280.0
-        private const val MAX_NOISE_FLOOR = 1100.0
+        private const val MAX_NOISE_FLOOR = 850.0
         private const val PROTECTED_MAX_NOISE_FLOOR = 1600.0
         private const val MAX_ASSISTANT_ECHO_FLOOR = 12_000.0
         private const val MIN_SPEECH_RMS = 320.0
-        private const val MAX_SPEECH_RMS = 2200.0
-        private const val SPEAKER_CONTINUE_RATIO = 0.52
-        private const val MAX_CONTINUE_RMS = 2400.0
+        private const val MAX_SPEECH_RMS = 1600.0
+        private const val SPEAKER_CONTINUE_RATIO = 0.36
+        private const val MAX_CONTINUE_RMS = 1400.0
+        private const val SPEAKER_STRONG_RATIO = 0.55
+        private const val MAX_STRONG_SPEAKER_RMS = 2200.0
         private const val MEDIA_MIN_RMS = 700.0
         private const val MEDIA_MAX_RMS = 2200.0
         private const val BARGE_IN_MIN_RMS = 2200.0
@@ -334,13 +368,14 @@ class ContinuousVad(
         private const val WARMUP_MS = 150
         private const val BARGE_IN_WARMUP_MS = 450
         private const val PRE_ROLL_MS = 300
-        private const val TRAILING_PAD_MS = 300
+        private const val TRAILING_PAD_MS = 350
         private const val MIN_SPEECH_MS = 250
         private const val MIN_FLUSH_SPEECH_MS = 150
         private const val MEDIA_CONFIRM_MS = 300
         private const val BARGE_IN_CONFIRM_MS = 400
         private const val PROTECTED_DROP_SILENCE_MS = 220
-        private const val END_SILENCE_MS = 850
+        private const val END_SILENCE_MS = 1250
+        private const val NO_SPEAKER_TIMEOUT_MS = 2200
         private const val MAX_UTTERANCE_MS = 12_000
 
         fun rms(samples: ShortArray): Double {
@@ -370,12 +405,15 @@ class ContinuousVad(
         /**
          * Verifies a captured 16-bit PCM clip actually contains sustained near-field human speech
          * rather than silence, tap thuds, chime bleed, media bleed, or distant background chatter.
+         * Uses [knownNoiseFloor] (when provided) + the quietest frames so long trimmed utterances
+         * never mistake the speaker's own voice for the noise floor.
          */
         fun containsRealSpeech(
             pcm: ShortArray,
             sampleRate: Int = 16000,
             strictBackground: Boolean = false,
             duringMedia: Boolean = false,
+            knownNoiseFloor: Double? = null,
         ): Boolean {
             val frameSize = (sampleRate / 10).coerceAtLeast(160) // 100 ms frames
             if (pcm.size < frameSize * 2) return false
@@ -390,11 +428,16 @@ class ContinuousVad(
             }
             val sortedRms = frameRms.copyOf().apply { sort() }
             val maxFloor = if (duringMedia) PROTECTED_MAX_NOISE_FLOOR else MAX_NOISE_FLOOR
-            val baseline = sortedRms[(frameCount * 2) / 10].coerceIn(MIN_NOISE_FLOOR, maxFloor)
+            // Use at most the 3rd quietest frame (not 20% of a trimmed clip!) and combine with knownNoiseFloor
+            // so multi-second speech with short pre/post padding never computes an inflated baseline.
+            val quietIdx = minOf((frameCount / 10), 2).coerceIn(0, frameCount - 1)
+            val clipBaseline = sortedRms[quietIdx]
+            val rawBaseline = if (knownNoiseFloor != null) minOf(knownNoiseFloor, clipBaseline) else clipBaseline
+            val baseline = rawBaseline.coerceIn(MIN_NOISE_FLOOR, maxFloor)
 
             val ratio = when {
                 duringMedia -> 2.7
-                strictBackground -> 2.2
+                strictBackground -> 2.1
                 else -> 1.9
             }
             val minThresh = when {
@@ -434,7 +477,7 @@ class ContinuousVad(
             }
             val minPeakRatio = when {
                 duringMedia -> 2.5
-                strictBackground -> 2.1
+                strictBackground -> 2.0
                 else -> 1.8
             }
             return voiceFrames >= minFrames &&
