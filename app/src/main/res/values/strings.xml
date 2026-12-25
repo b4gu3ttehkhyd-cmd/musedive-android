@@ -41,6 +41,7 @@
     <string name="wake_sensitivity_low">Low</string>
     <string name="wake_sensitivity_medium">Medium</string>
     <string name="wake_sensitivity_high">High</string>
+    <string name="wake_unavailable_fallback">Wake phrase unavailable here — hands-free listening is active</string>
 
     <string name="talk_idle">Talk</string>
     <string name="talk_preparing">Getting ready</string>

@@ -77,6 +77,7 @@ class TalkController(
     @Volatile private var currentTurnSpeakGen = 0
     @Volatile private var manualListenStartedMs = 0L
     @Volatile private var lastPressMs = 0L
+    @Volatile private var wakeUnavailableNotified = false
 
     init {
         startContinuousWatcher()
@@ -264,21 +265,36 @@ class TalkController(
                                 onLevel = { level -> status.micLevel.value = level },
                             )
                             when (wake) {
-                                WakePhraseListener.Result.DETECTED -> {
+                                is WakePhraseListener.Result.Detected -> {
+                                    wakeUnavailableNotified = false
+                                    conversationActive = true
+                                    lastConversationActivityMs = SystemClock.uptimeMillis()
+                                    status.continuousState.value = ContinuousState.LISTENING
                                     Tones.listen()
+                                    if (wake.followUpPcm != null) {
+                                        wake.followUpPcm
+                                    } else {
+                                        // Let the single wake chime finish completely before opening active listening.
+                                        delay(WAKE_CHIME_SETTLE_MS)
+                                        null
+                                    }
+                                }
+                                WakePhraseListener.Result.Unavailable -> {
+                                    // Fail quietly once instead of looping chimes: switch to direct hands-free listening.
                                     conversationActive = true
                                     lastConversationActivityMs = SystemClock.uptimeMillis()
-                                    delay(WAKE_CHIME_SETTLE_MS)
+                                    status.continuousState.value = ContinuousState.LISTENING
+                                    if (!wakeUnavailableNotified) {
+                                        wakeUnavailableNotified = true
+                                        tell(R.string.wake_unavailable_fallback)
+                                    }
+                                    null
                                 }
-                                WakePhraseListener.Result.UNAVAILABLE -> {
-                                    conversationActive = true
-                                    lastConversationActivityMs = SystemClock.uptimeMillis()
-                                }
-                                WakePhraseListener.Result.CANCELLED -> {
+                                WakePhraseListener.Result.Cancelled -> {
                                     delay(CONTINUOUS_POLL_MS)
+                                    null
                                 }
                             }
-                            null
                         }
                         ContinuousState.LISTENING -> {
                             interruptedToListen = false
@@ -287,7 +303,7 @@ class TalkController(
                             val pcm = recorder.listenContinuous(
                                 shouldContinue = {
                                     if (evaluateContinuousGate() != ContinuousState.LISTENING) return@listenContinuous false
-                                    if (prefs.wakePhraseEnabled.value && !speechDetected) {
+                                    if (prefs.wakePhraseEnabled.value && !wakeUnavailableNotified && !speechDetected) {
                                         val idleMs = SystemClock.uptimeMillis() - lastConversationActivityMs
                                         if (idleMs >= CONVERSATION_IDLE_TIMEOUT_MS) {
                                             timedOutQuietly = true
@@ -433,6 +449,7 @@ class TalkController(
     private fun evaluateContinuousGate(): ContinuousState {
         if (!prefs.continuousMode.value) {
             conversationActive = false
+            wakeUnavailableNotified = false
             return ContinuousState.OFF
         }
         val policy = prefs.policy.value
@@ -452,7 +469,7 @@ class TalkController(
         if (manualTurnActive || activeTurnJob?.isActive == true || speaker.speaking.value || session()?.isRegistered != true) {
             return ContinuousState.WAITING_MIC
         }
-        if (prefs.wakePhraseEnabled.value && !conversationActive) {
+        if (prefs.wakePhraseEnabled.value && !wakeUnavailableNotified && !conversationActive) {
             return ContinuousState.WAKE_STANDBY
         }
         return ContinuousState.LISTENING
@@ -522,7 +539,7 @@ class TalkController(
         const val BARGE_IN_AUDIO_SETTLE_MS = 300L
         const val PRESS_DEBOUNCE_MS = 450L
         const val MIN_MANUAL_SEND_MS = 600L
-        const val WAKE_CHIME_SETTLE_MS = 320L
+        const val WAKE_CHIME_SETTLE_MS = 450L
         const val POST_SPEECH_COOLDOWN_MS = 500L
         /** Quiet inactivity timeout before returning from active hands-free chat to "hey Tofu" standby. */
         const val CONVERSATION_IDLE_TIMEOUT_MS = 45_000L

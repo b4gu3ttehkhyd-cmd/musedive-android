@@ -31,16 +31,19 @@ object WakePhraseMatcher {
         "hey tophu",
         "hey to foo",
         "hey toe foo",
+        "hey to full",
         "hay tofu",
         "hey tofuu",
         "hey tofu's",
+        "hey toofoo",
     )
     private val HIGH_VARIANTS = MEDIUM_VARIANTS + listOf(
         "hi tofu",
         "ok tofu",
         "okay tofu",
         "hey toefu",
-        "hey toofoo",
+        "hey tough",
+        "a tofu",
     )
 
     fun matches(
@@ -74,6 +77,21 @@ object WakePhraseMatcher {
         return false
     }
 
+    /** Returns any trailing command spoken in the same breath after "hey Tofu", or empty if only the wake phrase was said. */
+    fun trailingCommand(hypotheses: List<String>): String {
+        for (raw in hypotheses) {
+            val text = normalize(raw)
+            for (phrase in HIGH_VARIANTS) {
+                val idx = text.indexOf(phrase)
+                if (idx >= 0) {
+                    val after = text.substring(idx + phrase.length).trim()
+                    if (after.split(' ').count { it.isNotEmpty() } >= 2) return after
+                }
+            }
+        }
+        return ""
+    }
+
     private fun matchesSingle(
         text: String,
         words: List<String>,
@@ -97,7 +115,8 @@ object WakePhraseMatcher {
             WakeSensitivity.MEDIUM -> if (mediaPlaying) 0.65f else 0.50f
             WakeSensitivity.HIGH -> 0.30f
         }
-        if (confidence >= 0f && confidence < minConfidence) return false
+        // Android/Samsung on-device recognizers often report 0.0f when confidence is unavailable; only reject strictly positive low scores.
+        if (confidence > 0f && confidence < minConfidence) return false
 
         // Reject wake phrase buried deep inside long continuous Reel/video narration.
         val maxWords = when (effective) {
