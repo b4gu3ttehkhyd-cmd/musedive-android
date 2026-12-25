@@ -75,7 +75,7 @@ class SupertonicEngine(private val modelDir: File) {
 
     fun isReady(): Boolean = REQUIRED_ONNX_FILES.all { File(modelDir, it).isFile }
 
-    fun synthesize(text: String, styleFile: File, speed: Float = 1.0f, lang: String = "en", steps: Int = 5): SynthesizedAudio? {
+    fun synthesize(text: String, styleFile: File, speed: Float = 1.0f, lang: String = "en", steps: Int = 6): SynthesizedAudio? {
         if (!isReady() || !styleFile.isFile) return null
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return null
@@ -86,15 +86,17 @@ class SupertonicEngine(private val modelDir: File) {
             val idx = indexer ?: return null
             val style = loadStyle(styleFile) ?: return null
 
-            val chunks = chunkText(cleaned, 280)
+            val chunks = splitSentencesForSpeech(cleaned, 140)
+            if (chunks.isEmpty()) return null
             val allSamples = ArrayList<ShortArray>(chunks.size)
-            val silenceGap = ShortArray((cfg.sampleRate * 0.12f).toInt())
+            val silenceGap = ShortArray((cfg.sampleRate * 0.10f).toInt())
+            val neuralSpeed = speed.coerceIn(NEURAL_MIN_SPEED, NEURAL_MAX_SPEED)
 
             val ttlTensor = OnnxTensor.createTensor(e, FloatBuffer.wrap(style.ttlData), style.ttlShape)
             val dpTensor = OnnxTensor.createTensor(e, FloatBuffer.wrap(style.dpData), style.dpShape)
             try {
                 for ((i, chunk) in chunks.withIndex()) {
-                    val wav = inferChunk(e, cfg, idx, chunk, lang, ttlTensor, dpTensor, steps, speed.coerceIn(0.6f, 1.6f))
+                    val wav = inferChunk(e, cfg, idx, chunk, lang, ttlTensor, dpTensor, steps, neuralSpeed)
                     if (wav.isNotEmpty()) {
                         if (i > 0 && allSamples.isNotEmpty()) allSamples += silenceGap
                         allSamples += floatToPcm16(wav)
@@ -184,17 +186,23 @@ class SupertonicEngine(private val modelDir: File) {
         speed: Float,
     ): FloatArray {
         val processed = preprocessText(rawText, lang)
+        if (processed.isEmpty()) return FloatArray(0)
         val cps = processed.codePoints().toArray()
         if (cps.isEmpty()) return FloatArray(0)
-        val textIds = LongArray(cps.size) { i ->
-            val cp = cps[i]
-            val mapped = if (cp in indexer.indices) indexer[cp] else 0L
-            if (mapped >= 0L) mapped else 0L
+        // Skip out-of-vocab characters instead of injecting 0 (PAD) tokens mid-sentence.
+        val mappedList = ArrayList<Long>(cps.size)
+        for (cp in cps) {
+            if (cp in indexer.indices) {
+                val mapped = indexer[cp]
+                if (mapped >= 0L) mappedList += mapped
+            }
         }
-        val textMask = FloatArray(cps.size) { 1.0f }
+        if (mappedList.isEmpty()) return FloatArray(0)
+        val textIds = mappedList.toLongArray()
+        val textMask = FloatArray(textIds.size) { 1.0f }
 
-        val textIdsTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(textIds), longArrayOf(1L, cps.size.toLong()))
-        val textMaskTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(textMask), longArrayOf(1L, 1L, cps.size.toLong()))
+        val textIdsTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(textIds), longArrayOf(1L, textIds.size.toLong()))
+        val textMaskTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(textMask), longArrayOf(1L, 1L, textIds.size.toLong()))
         var dpResult: OrtSession.Result? = null
         var textEncResult: OrtSession.Result? = null
         var totalStepTensor: OnnxTensor? = null
@@ -279,8 +287,8 @@ class SupertonicEngine(private val modelDir: File) {
             vocoderResult = vocoderSession!!.run(mapOf("latent" to finalLatentTensor))
             val wavBatch = vocoderResult[0].value as Array<FloatArray>
             val rawWav = wavBatch[0]
-            // Keep a small 100ms tail cushion so final consonants/syllables are never clipped.
-            val targetLen = min(rawWav.size, (wavLen + cfg.sampleRate / 10).toInt().coerceAtLeast(1))
+            // Preserve the full vocoder tail (up to +250ms beyond predicted duration) so final words never clip.
+            val targetLen = min(rawWav.size, (wavLen + cfg.sampleRate / 4).toInt().coerceAtLeast(1))
             return rawWav.copyOf(targetLen)
         } finally {
             textIdsTensor.close()
@@ -294,6 +302,9 @@ class SupertonicEngine(private val modelDir: File) {
     }
 
     companion object {
+        const val NEURAL_MIN_SPEED = 0.85f
+        const val NEURAL_MAX_SPEED = 1.20f
+
         val PRESETS = listOf(
             "F1" to "Tofu Bright (F1)",
             "F2" to "Tofu Warm (F2)",
@@ -337,8 +348,9 @@ class SupertonicEngine(private val modelDir: File) {
                 if (!emoji) noEmoji.appendCodePoint(cp)
             }
             text = noEmoji.toString()
+                .replace("…", "...")
                 .replace("–", "-").replace("‑", "-").replace("—", "-")
-                .replace("_", " ")
+                .replace("_", " ").replace("*", " ").replace("~", " ").replace("•", " ")
                 .replace("\u201C", "\"").replace("\u201D", "\"")
                 .replace("\u2018", "'").replace("\u2019", "'")
                 .replace("´", "'").replace("`", "'")
@@ -355,6 +367,32 @@ class SupertonicEngine(private val modelDir: File) {
             if (!text.last().let { it in ".!?;:,'\")]}…。」』】" }) text += "."
             val safeLang = if (lang in setOf("en", "ko", "es", "pt", "fr")) lang else "en"
             return "<$safeLang>$text</$safeLang>"
+        }
+
+        /**
+         * Splits text into individual sentences (one sentence per neural synthesis pass, capped at [maxLen])
+         * so Supertonic-2 never drops or skips later sentences in multi-sentence replies.
+         */
+        fun splitSentencesForSpeech(text: String, maxLen: Int = 140): List<String> {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val result = ArrayList<String>()
+            val paragraphs = trimmed.split(Regex("\\r?\\n+"))
+            for (para in paragraphs) {
+                val cleanPara = para.trim()
+                if (cleanPara.isEmpty()) continue
+                val sentences = cleanPara.split(Regex("(?<=[.!?。！？;])\\s+|(?<=[。！？])"))
+                for (raw in sentences) {
+                    val piece = raw.trim()
+                    if (piece.isEmpty()) continue
+                    if (piece.length <= maxLen) {
+                        result += piece
+                    } else {
+                        splitLongSentence(piece, maxLen, result)
+                    }
+                }
+            }
+            return result
         }
 
         fun chunkText(text: String, maxLen: Int): List<String> {

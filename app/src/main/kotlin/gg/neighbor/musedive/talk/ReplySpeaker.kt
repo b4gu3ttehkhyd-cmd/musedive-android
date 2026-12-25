@@ -170,11 +170,19 @@ class ReplySpeaker(private val context: Context) {
             val prefs = context.museDive.prefs
             val mode = prefs.voiceMode.value
             val preset = prefs.voicePreset.value
-            val speed = prefs.voiceSpeed.value
-            val pitch = prefs.voicePitch.value
+            val speed = prefs.voiceSpeed.value.coerceIn(AppPrefs.MIN_SPEED, AppPrefs.MAX_SPEED)
+            val pitch = prefs.voicePitch.value.coerceIn(AppPrefs.MIN_PITCH, AppPrefs.MAX_PITCH)
 
-            // Split long multi-sentence replies into clean chunks and speak EVERY chunk in order.
-            val chunks = SupertonicEngine.chunkText(fullText, MAX_CHUNK_CHARS)
+            // For on-device neural voices, synthesize one sentence at a time (<= 140 chars) so
+            // Supertonic-2 never drops or skips later sentences in multi-sentence replies.
+            val chunks = if (mode != AppPrefs.VOICE_SYSTEM) {
+                SupertonicEngine.splitSentencesForSpeech(fullText, MAX_NEURAL_SENTENCE_CHARS)
+            } else {
+                SupertonicEngine.chunkText(fullText, MAX_CHUNK_CHARS)
+            }
+            val neuralSpeed = speed.coerceIn(SupertonicEngine.NEURAL_MIN_SPEED, SupertonicEngine.NEURAL_MAX_SPEED)
+            val extraPlaybackSpeed = (speed / neuralSpeed).coerceIn(0.70f, 1.40f)
+
             for (chunk in chunks) {
                 if (generation.get() != expectedGen) return
                 val isJapanese = JAPANESE.containsMatchIn(chunk)
@@ -182,11 +190,11 @@ class ReplySpeaker(private val context: Context) {
                 if (mode != AppPrefs.VOICE_SYSTEM && !isJapanese) {
                     val neural = withContext(Dispatchers.Default) {
                         if (generation.get() != expectedGen) return@withContext null
-                        synthesizeOnDevice(chunk, mode, preset, speed)
+                        synthesizeOnDevice(chunk, mode, preset, neuralSpeed)
                     }
                     if (generation.get() != expectedGen) return
                     if (neural != null && neural.first.pcm16.isNotEmpty()) {
-                        playPcm(neural.first, pitch, neural.second, expectedGen)
+                        playPcm(neural.first, pitch, extraPlaybackSpeed, neural.second, expectedGen)
                         playedNeural = true
                     }
                 }
@@ -276,19 +284,22 @@ class ReplySpeaker(private val context: Context) {
     private suspend fun playPcm(
         audioData: SynthesizedAudio,
         pitch: Float,
+        playbackSpeed: Float,
         engineLabel: String,
         expectedGen: Int,
     ) = withContext(Dispatchers.IO) {
         if (generation.get() != expectedGen || audioData.pcm16.isEmpty()) return@withContext
         context.museDive.status.activeVoiceEngine.value = engineLabel
-        val totalFrames = audioData.pcm16.size
-        val bytes = totalFrames * 2
+        val speechFrames = audioData.pcm16.size
+        // Append 200ms silence tail so Android's Sonic pitch/speed resampler and audio HAL flush completely.
+        val tailSilence = ShortArray((audioData.sampleRate / 5).coerceAtLeast(1024))
+        val totalFrames = speechFrames + tailSilence.size
         val minBuf = AudioTrack.getMinBufferSize(
             audioData.sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(4096)
-        val bufferBytes = maxOf(minBuf, minOf(bytes, audioData.sampleRate * 2))
+        val bufferBytes = maxOf(minBuf * 2, minOf(totalFrames * 2, audioData.sampleRate * 2))
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -309,27 +320,43 @@ class ReplySpeaker(private val context: Context) {
         activeTrack = track
         try {
             val safePitch = pitch.coerceIn(AppPrefs.MIN_PITCH, AppPrefs.MAX_PITCH)
-            runCatching {
-                track.playbackParams = PlaybackParams().setPitch(safePitch).setSpeed(1.0f)
+            val safeSpeed = playbackSpeed.coerceIn(0.70f, 1.40f)
+            val needsResampler = kotlin.math.abs(safePitch - 1.0f) > 0.01f || kotlin.math.abs(safeSpeed - 1.0f) > 0.01f
+            if (needsResampler) {
+                runCatching {
+                    track.playbackParams = PlaybackParams().setPitch(safePitch).setSpeed(safeSpeed)
+                }
             }
             if (generation.get() != expectedGen) return@withContext
+            val playStartMs = SystemClock.uptimeMillis()
             track.play()
             _playingAudio.value = true
-            var offset = 0
+
+            var writtenSpeech = 0
             val chunk = 2048
-            while (generation.get() == expectedGen && offset < totalFrames) {
-                val count = minOf(chunk, totalFrames - offset)
-                val written = track.write(audioData.pcm16, offset, count)
+            while (generation.get() == expectedGen && writtenSpeech < speechFrames) {
+                val count = minOf(chunk, speechFrames - writtenSpeech)
+                val written = track.write(audioData.pcm16, writtenSpeech, count)
                 if (written <= 0) break
-                offset += written
+                writtenSpeech += written
             }
-            // Wait until the AudioTrack has actually played through every written frame (not just minBuf!).
-            if (generation.get() == expectedGen && offset > 0) {
-                val expectedDurationMs = (offset.toLong() * 1000L / audioData.sampleRate).coerceAtLeast(100L)
-                val deadline = SystemClock.uptimeMillis() + expectedDurationMs + 1500L
+            var writtenTail = 0
+            while (generation.get() == expectedGen && writtenTail < tailSilence.size) {
+                val count = minOf(chunk, tailSilence.size - writtenTail)
+                val written = track.write(tailSilence, writtenTail, count)
+                if (written <= 0) break
+                writtenTail += written
+            }
+
+            // Wait until BOTH playbackHeadPosition reaches the speech end AND wall-clock speech duration has elapsed.
+            // (Some Samsung HALs advance playbackHeadPosition scaled by PlaybackParams pitch; wall-clock prevents early stop.)
+            if (generation.get() == expectedGen && writtenSpeech > 0) {
+                val expectedSpeechMs = ((writtenSpeech.toDouble() * 1000.0) / (audioData.sampleRate * safeSpeed)).toLong().coerceAtLeast(100L)
+                val deadline = playStartMs + expectedSpeechMs + 2500L
                 while (generation.get() == expectedGen && SystemClock.uptimeMillis() < deadline) {
+                    val elapsedMs = SystemClock.uptimeMillis() - playStartMs
                     val playedFrames = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                    if (playedFrames >= offset.toLong()) break
+                    if (playedFrames >= writtenSpeech.toLong() && elapsedMs >= expectedSpeechMs) break
                     if (track.playState != AudioTrack.PLAYSTATE_PLAYING) break
                     Thread.sleep(25L)
                 }
@@ -434,7 +461,9 @@ class ReplySpeaker(private val context: Context) {
     }
 
     companion object {
-        /** Sentence chunk ceiling so both Supertonic and Android TTS play full multi-sentence replies reliably. */
+        /** One sentence per pass (capped at 140 chars) for on-device neural synthesis stability. */
+        private const val MAX_NEURAL_SENTENCE_CHARS = 140
+        /** Sentence chunk ceiling for Android system TTS fallback. */
         private const val MAX_CHUNK_CHARS = 240
 
         /** Kana or kanji: the reply is Japanese whatever the phone's language. */
