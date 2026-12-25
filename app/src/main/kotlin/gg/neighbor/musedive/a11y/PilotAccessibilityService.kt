@@ -3,48 +3,31 @@
 
 package gg.neighbor.musedive.a11y
 
-import android.accessibilityservice.AccessibilityButtonController
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
-import gg.neighbor.musedive.talk.TalkActivity
-import gg.neighbor.musedive.talk.TalkTrigger
 
 /**
- * MuseDive's hands and eyes on Android. It watches for payment windows, times the settle wait and answers the
- * accessibility button; reading and acting happen in [AccessibilityPhone] when a Muse command asks for it.
+ * MuseDive's hands and eyes on Android. It watches for payment windows and times the settle wait;
+ * reading and acting happen in [AccessibilityPhone] when a Muse command asks for it.
  */
 class PilotAccessibilityService : AccessibilityService() {
     val cursor = MuseCursor(this)
-    private var companionFace: MuseCompanion? = null
     @Volatile var lastEventMs: Long = 0
         private set
-
-    private val buttonCallback = object : AccessibilityButtonController.AccessibilityButtonCallback() {
-        override fun onClicked(controller: AccessibilityButtonController) {
-            TalkTrigger.press(this@PilotAccessibilityService)
-        }
-    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         PaymentStop.dismiss(this)
         current = this
-        companionFace?.stop()
-        companionFace = MuseCompanion(this).also { it.start() }
         lastEventMs = SystemClock.uptimeMillis()
-        accessibilityButtonController.registerAccessibilityButtonCallback(buttonCallback)
         // Accessibility services are started by the system after a reboot and may start the link from the background.
         val prefs = museDive.prefs
-        if (prefs.agreed.value && prefs.shouldRun && !MuseLinkService.running.value && !MuseLinkService.start(this, withMicrophone = false)) {
-            // Android refused the background start: an accessibility service may open an activity, and the
-            // invisible TalkActivity starts the link from the foreground.
-            runCatching {
-                startActivity(TalkTrigger.intent(this).putExtra(TalkActivity.EXTRA_START_ONLY, true))
-            }
+        if (prefs.agreed.value && prefs.shouldRun && !MuseLinkService.running.value) {
+            MuseLinkService.start(this)
         }
     }
 
@@ -71,10 +54,7 @@ class PilotAccessibilityService : AccessibilityService() {
     }
 
     private fun clear() {
-        companionFace?.stop()
-        companionFace = null
         cursor.clear()
-        runCatching { accessibilityButtonController.unregisterAccessibilityButtonCallback(buttonCallback) }
         if (current === this) current = null
     }
 

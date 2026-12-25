@@ -1,11 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="home_phase_ready">Ready to talk</string>
-    <string name="home_phase_setup">Set up MuseDive</string>
-    <string name="home_phase_off">Link is off</string>
-    <string name="home_phase_paused">Access paused</string>
-    <string name="home_phase_working">Muse is working</string>
-    <string name="home_send">Send</string>
-    <string name="home_start">Prepare and wait</string>
-    <string name="avatar_show">Show the avatar</string>
-    <string name="avatar_hide">Put the avatar away</string>
+    <string name="controller_running">Running</string>
+    <string name="controller_stopped">Stopped</string>
+    <string name="controller_start">Start</string>
+    <string name="controller_stop">Stop</string>
+    <string name="controller_stopped_hint">Background controller is stopped</string>
+    <string name="controller_setup_hint">Complete setup below to start</string>
+    <string name="controller_connected">Connected to Muse</string>
+    <string name="controller_connecting">Connecting to Muse…</string>
+    <string name="controller_reconnecting">Reconnecting to Muse…</string>
+    <string name="controller_working">Muse is controlling this device…</string>
+    <string name="controller_status_connection">Muse connection</string>
+    <string name="controller_status_accessibility">Accessibility</string>
+    <string name="controller_status_paired">Paired</string>
+    <string name="controller_status_not_paired">Not paired</string>
+    <string name="controller_status_connected">Connected</string>
+    <string name="controller_status_connecting">Connecting</string>
+    <string name="controller_status_reconnecting">Reconnecting</string>
+    <string name="controller_open_a11y">Open Accessibility settings</string>
+    <string name="controller_restricted_help">Switch greyed out? Open App info</string>
+    <string name="controller_pair_action">Pair with Muse</string>
+    <string name="controller_disclosure_summary">MuseDive uses Android Accessibility to read the screen and perform taps, swipes, typing, and app launches requested by your Muse.</string>
 </resources>

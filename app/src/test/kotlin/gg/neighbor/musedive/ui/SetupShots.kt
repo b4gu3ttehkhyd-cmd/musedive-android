@@ -4,10 +4,14 @@
 package gg.neighbor.musedive.ui
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import gg.neighbor.musedive.AppStatus
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -20,51 +24,69 @@ import org.robolectric.annotation.GraphicsMode
 @Config(qualifiers = Shots.PHONE, sdk = [35])
 class SetupShots {
     @get:Rule val compose = createComposeRule()
-    private val initial = SetupState(false, false, false, false, false, false)
 
-    @Test fun welcome() {
-        compose.shoot("setup_welcome") { SetupPage(Step.WELCOME, initial) {} }
-        compose.onNodeWithText("English").assertIsDisplayed()
-    }
-
-    @Test fun consentBeforeSettings() {
-        var action: SetupAction? = null
-        compose.shoot("setup_disclosure") { SetupPage(Step.DISCLOSURE, initial) { action = it } }
-        compose.onNodeWithText("Open settings").assertDoesNotExist()
-        compose.onNodeWithText("Not now").performClick()
-        assertEquals(SetupAction.DECLINE, action)
-    }
-
-    @Test fun restoredStepStillNeedsConsent() {
-        compose.shoot("setup_guard") { SetupPage(Step.ACCESSIBILITY, initial) {} }
-        compose.onNodeWithText("Open settings").assertDoesNotExist()
-        compose.onNodeWithText("Agree").assertExists()
-    }
-
-    @Config(qualifiers = "+ja")
-    @Test fun restricted() {
-        compose.shoot("setup_accessibility_ja") { SetupPage(Step.ACCESSIBILITY, initial.copy(agreed = true)) {} }
-        compose.onNodeWithText("制限付き設定", substring = true).assertIsDisplayed()
-    }
-
-    @Test fun microphoneGranted() {
-        compose.shoot("setup_mic") { SetupPage(Step.MICROPHONE, initial.copy(agreed = true, microphone = true)) {} }
-        compose.onNodeWithText("Allow").assertDoesNotExist()
-        compose.onNodeWithText("Next").assertIsDisplayed()
-    }
-
-    @Config(qualifiers = "+ja-night")
-    @Test fun shortcut() = compose.shoot("setup_shortcut_ja") {
-        SetupPage(Step.BUTTON, initial.copy(agreed = true)) {}
-    }
-
-    @Test fun blockedNotificationsHaveSettingsFallback() {
-        var action: SetupAction? = null
-        compose.shoot("setup_notifications") {
-            SetupPage(Step.NOTIFICATIONS, initial.copy(agreed = true)) { action = it }
+    @Test fun controllerStoppedReadyToStart() {
+        var toggled = 0
+        compose.shoot("controller_stopped") {
+            ControllerHome(
+                setup = SetupState(agreed = true, accessibility = true, paired = true),
+                running = false,
+                link = AppStatus.Link.Off,
+                working = false,
+                onToggle = { toggled++ },
+                onPair = {},
+                onOpenAccessibility = {},
+                onOpenAppInfo = {},
+                onAgree = {},
+            )
         }
-        compose.onNodeWithText("Open App info").performClick()
-        assertEquals(SetupAction.APP_INFO, action)
+        compose.onNodeWithText("Stopped").assertIsDisplayed()
+        compose.onNodeWithText("Start").assertIsDisplayed().assertIsEnabled().performClick()
+        assertEquals(1, toggled)
+    }
+
+    @Test fun controllerRunningConnected() {
+        var toggled = 0
+        compose.shoot("controller_running") {
+            ControllerHome(
+                setup = SetupState(agreed = true, accessibility = true, paired = true),
+                running = true,
+                link = AppStatus.Link.Ready,
+                working = false,
+                onToggle = { toggled++ },
+                onPair = {},
+                onOpenAccessibility = {},
+                onOpenAppInfo = {},
+                onAgree = {},
+            )
+        }
+        compose.onNodeWithText("Running").assertIsDisplayed()
+        compose.onNodeWithText("Connected to Muse").assertIsDisplayed()
+        compose.onNodeWithText("Stop").assertIsDisplayed().assertIsEnabled().performClick()
+        assertEquals(1, toggled)
+    }
+
+    @Test fun controllerNeedsSetupDisablesStart() {
+        var openedA11y = false
+        var openedPair = false
+        compose.shoot("controller_setup_needed") {
+            ControllerHome(
+                setup = SetupState(agreed = true, accessibility = false, paired = false),
+                running = false,
+                link = AppStatus.Link.Off,
+                working = false,
+                onToggle = {},
+                onPair = { openedPair = true },
+                onOpenAccessibility = { openedA11y = true },
+                onOpenAppInfo = {},
+                onAgree = {},
+            )
+        }
+        compose.onNodeWithText("Start").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("Pair with Muse").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Open Accessibility settings").assertIsDisplayed().performClick()
+        assertTrue(openedPair)
+        assertTrue(openedA11y)
     }
 
     @Test fun windowsPairingWalkthrough() {
@@ -105,10 +127,5 @@ class SetupShots {
         compose.onNodeWithText(cleanup, substring = true).assertExists()
         help.performClick()
         details.assertDoesNotExist()
-    }
-
-    @Test fun skippedEssentials() {
-        compose.shoot("setup_skipped") { SetupPage(Step.START, initial.copy(agreed = true)) {} }
-        compose.onNodeWithText("Start").assertDoesNotExist()
     }
 }
