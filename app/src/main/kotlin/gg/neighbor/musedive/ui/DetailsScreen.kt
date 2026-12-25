@@ -84,6 +84,8 @@ fun DetailsScreen(setup: SetupState, onBack: () -> Unit, onPair: () -> Unit, onS
     val running by MuseLinkService.running.collectAsState()
     val continuousEnabled by app.prefs.continuousMode.collectAsState()
     val continuousMuted by app.prefs.continuousMuted.collectAsState()
+    val wakeEnabled by app.prefs.wakePhraseEnabled.collectAsState()
+    val wakeSensitivity by app.prefs.wakeSensitivity.collectAsState()
 
     val avatarMode by app.prefs.avatarMode.collectAsState()
     val avatarLabel by app.prefs.avatarLabel.collectAsState()
@@ -183,6 +185,25 @@ fun DetailsScreen(setup: SetupState, onBack: () -> Unit, onPair: () -> Unit, onS
                         Toggle(stringResource(R.string.continuous_mute_mic), continuousMuted) { muted ->
                             app.prefs.setContinuousMuted(muted)
                             if (muted) MuseLinkService.instance?.talk?.stopSpeakingAndTurn()
+                        }
+                        Toggle(stringResource(R.string.wake_phrase_toggle), wakeEnabled, app.prefs::setWakePhraseEnabled)
+                        if (wakeEnabled) {
+                            Text(stringResource(R.string.wake_sensitivity_label), style = MuseType.small)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                                val levels = listOf(
+                                    AppPrefs.WAKE_LOW to R.string.wake_sensitivity_low,
+                                    AppPrefs.WAKE_MEDIUM to R.string.wake_sensitivity_medium,
+                                    AppPrefs.WAKE_HIGH to R.string.wake_sensitivity_high,
+                                )
+                                for ((id, labelRes) in levels) {
+                                    Key(
+                                        stringResource(labelRes),
+                                        { app.prefs.setWakeSensitivity(id) },
+                                        Modifier.weight(1f),
+                                        fill = if (wakeSensitivity == id) Signal.done else null,
+                                    )
+                                }
+                            }
                         }
                     }
                 }

@@ -70,6 +70,7 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
                 val cont = values[5] as gg.neighbor.musedive.AppStatus.ContinuousState
                 continuousListening = cont == gg.neighbor.musedive.AppStatus.ContinuousState.LISTENING
                 continuousMuted = cont == gg.neighbor.musedive.AppStatus.ContinuousState.MUTED
+                wakeStandby = cont == gg.neighbor.musedive.AppStatus.ContinuousState.WAKE_STANDBY
                 customPack = gg.neighbor.musedive.tofu.TofuAvatarStore.activePack(service)
                 update(ok && awake, resident, phase, working)
             }.collect()
@@ -90,6 +91,7 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
     private var look = MuseLook(MuseMode.IDLE)
     private var continuousListening = false
     private var continuousMuted = false
+    private var wakeStandby = false
     private var customPack: gg.neighbor.musedive.tofu.CustomAvatarPack? = null
 
     fun update(allowed: Boolean, resident: Boolean, phase: TalkPhase, working: Boolean) {
@@ -231,6 +233,7 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
             peekLeft = fx < .5f,
             continuousListening = continuousListening,
             continuousMuted = continuousMuted,
+            wakeStandby = wakeStandby,
             customPack = customPack,
             panelBackdrop = false,
         )

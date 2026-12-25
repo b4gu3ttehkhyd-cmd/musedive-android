@@ -33,9 +33,15 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /** Warm, expressive accent colour for Tofu's current look (never null). */
-fun tofuAccent(look: MuseLook, continuousListening: Boolean = false, continuousMuted: Boolean = false): Color = when {
+fun tofuAccent(
+    look: MuseLook,
+    continuousListening: Boolean = false,
+    continuousMuted: Boolean = false,
+    wakeStandby: Boolean = false,
+): Color = when {
     continuousMuted && look.mode == MuseMode.IDLE -> Color(0xFFE0A458)
     continuousListening && look.mode == MuseMode.IDLE -> Color(0xFF4CD4A0)
+    wakeStandby && look.mode == MuseMode.IDLE -> Color(0xFF69B8F7)
     look.working && look.mode == MuseMode.THINKING -> Color(0xFFFFB54D)
     else -> when (look.mode) {
         MuseMode.IDLE -> Color(0xFFFFA896)
@@ -48,8 +54,13 @@ fun tofuAccent(look: MuseLook, continuousListening: Boolean = false, continuousM
     }
 }
 
-fun tofuAccentArgb(look: MuseLook, continuousListening: Boolean = false, continuousMuted: Boolean = false): Int {
-    val c = tofuAccent(look, continuousListening, continuousMuted)
+fun tofuAccentArgb(
+    look: MuseLook,
+    continuousListening: Boolean = false,
+    continuousMuted: Boolean = false,
+    wakeStandby: Boolean = false,
+): Int {
+    val c = tofuAccent(look, continuousListening, continuousMuted, wakeStandby)
     return AndroidColor.argb(255, (c.red * 255).toInt(), (c.green * 255).toInt(), (c.blue * 255).toInt())
 }
 
@@ -64,6 +75,7 @@ fun TofuAvatar(
     cheers: Int = 0,
     continuousListening: Boolean = false,
     continuousMuted: Boolean = false,
+    wakeStandby: Boolean = false,
     customPack: CustomAvatarPack? = null,
     showPanelBackdrop: Boolean = true,
 ) {
@@ -103,6 +115,7 @@ fun TofuAvatar(
                 peekLeft = false,
                 continuousListening = continuousListening,
                 continuousMuted = continuousMuted,
+                wakeStandby = wakeStandby,
                 customPack = customPack,
                 panelBackdrop = showPanelBackdrop,
             )
@@ -137,6 +150,7 @@ class TofuAvatarRenderer {
         peekLeft: Boolean = false,
         continuousListening: Boolean = false,
         continuousMuted: Boolean = false,
+        wakeStandby: Boolean = false,
         customPack: CustomAvatarPack? = null,
         panelBackdrop: Boolean = false,
     ) {
@@ -153,12 +167,14 @@ class TofuAvatarRenderer {
         }
 
         val activeListening = pose.mode == MuseMode.LISTENING || (continuousListening && pose.mode == MuseMode.IDLE && !continuousMuted)
+        val inWakeStandby = wakeStandby && pose.mode == MuseMode.IDLE && !activeListening && !continuousMuted
         val t = pose.time.toDouble()
 
-        // Outer soft status halo (listening / speaking / thinking / continuous hands-free)
-        if (!peeking && (activeListening || pose.mode == MuseMode.SPEAKING || pose.mode == MuseMode.THINKING || continuousMuted)) {
+        // Outer soft status halo (listening / wake standby / speaking / thinking / muted)
+        if (!peeking && (activeListening || inWakeStandby || pose.mode == MuseMode.SPEAKING || pose.mode == MuseMode.THINKING || continuousMuted)) {
             val haloPulse = when {
                 activeListening -> (0.55f + 0.45f * sin(t * 2.0 * PI * 1.15).toFloat()).coerceIn(0f, 1f)
+                inWakeStandby -> (0.28f + 0.25f * sin(t * 2.0 * PI * 0.55).toFloat()).coerceIn(0f, 1f)
                 pose.mode == MuseMode.SPEAKING -> (0.35f + 0.65f * pose.level).coerceIn(0f, 1f)
                 else -> (0.4f + 0.3f * sin(t * 2.0 * PI * 0.8).toFloat()).coerceIn(0f, 1f)
             }
@@ -166,9 +182,10 @@ class TofuAvatarRenderer {
                 MuseLook(pose.mode, pose.working, pose.level),
                 continuousListening = continuousListening,
                 continuousMuted = continuousMuted,
+                wakeStandby = inWakeStandby,
             )
             paint.style = Paint.Style.FILL
-            paint.color = withAlpha(accent, (48 + 56 * haloPulse).toInt())
+            paint.color = withAlpha(accent, (40 + 56 * haloPulse).toInt())
             canvas.drawCircle(cx, cy, r * (1.03f + 0.08f * haloPulse), paint)
         }
 
@@ -188,6 +205,7 @@ class TofuAvatarRenderer {
         // Subtle inner rim
         stroke.strokeWidth = (side * 0.025f).coerceAtLeast(1.5f)
         stroke.color = if (activeListening) AndroidColor.argb(225, 76, 212, 160)
+        else if (inWakeStandby) AndroidColor.argb(215, 105, 184, 247)
         else if (continuousMuted && pose.mode == MuseMode.IDLE) AndroidColor.argb(220, 224, 164, 88)
         else if (pose.mode == MuseMode.SPEAKING) AndroidColor.argb(230, 255, 125, 163)
         else AndroidColor.argb(190, 240, 218, 206)
@@ -227,18 +245,18 @@ class TofuAvatarRenderer {
             }
         }
 
-        // Clear hands-free continuous listening / muted badge at bottom-right
-        if (!peeking && (activeListening || continuousMuted)) {
+        // Clear hands-free listening / wake-standby / muted badge at bottom-right
+        if (!peeking && (activeListening || inWakeStandby || continuousMuted)) {
             val badgeR = r * 0.24f
             val bx = cx + r * 0.68f
             val by = cy + r * 0.66f
             paint.style = Paint.Style.FILL
             paint.color = AndroidColor.rgb(24, 26, 34)
             canvas.drawCircle(bx, by, badgeR * 1.15f, paint)
-            paint.color = if (continuousMuted && pose.mode == MuseMode.IDLE) {
-                AndroidColor.rgb(224, 164, 88)
-            } else {
-                AndroidColor.rgb(76, 212, 160)
+            paint.color = when {
+                continuousMuted && pose.mode == MuseMode.IDLE -> AndroidColor.rgb(224, 164, 88)
+                inWakeStandby -> AndroidColor.rgb(105, 184, 247)
+                else -> AndroidColor.rgb(76, 212, 160)
             }
             canvas.drawCircle(bx, by, badgeR * 0.92f, paint)
 

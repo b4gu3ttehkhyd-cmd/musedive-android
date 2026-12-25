@@ -135,6 +135,61 @@ class TofuEditionTest {
         assertTrue(ids.first() == 1L && ids.last() == 2L && ids.contains(10L) && ids.contains(11L))
     }
 
+    @Test
+    fun wakePhraseMatcherHandlesSensitivityMediaAndReplyEcho() {
+        // Basic exact match across sensitivities
+        assertTrue(WakePhraseMatcher.matches(listOf("hey tofu"), floatArrayOf(0.85f), WakeSensitivity.LOW))
+        assertTrue(WakePhraseMatcher.matches(listOf("Hey, Tofu!"), floatArrayOf(0.82f), WakeSensitivity.MEDIUM))
+
+        // Close phonetic variant accepted on Medium, rejected on Low
+        assertTrue(WakePhraseMatcher.matches(listOf("hey tofo"), floatArrayOf(0.80f), WakeSensitivity.MEDIUM))
+        assertFalse(WakePhraseMatcher.matches(listOf("hey tofo"), floatArrayOf(0.80f), WakeSensitivity.LOW))
+
+        // Long Reel/video narration containing "hey tofu" is rejected
+        val longReel = "welcome back everyone today we are cooking hey tofu stir fry in ten minutes flat"
+        assertFalse(WakePhraseMatcher.matches(listOf(longReel), floatArrayOf(0.95f), WakeSensitivity.LOW))
+        assertFalse(WakePhraseMatcher.matches(listOf(longReel), floatArrayOf(0.95f), WakeSensitivity.MEDIUM))
+
+        // Media playing tightens matching: partial & low-confidence rejected, clear final exact match accepted
+        assertFalse(
+            WakePhraseMatcher.matches(
+                listOf("hey tofu"),
+                floatArrayOf(0.65f),
+                WakeSensitivity.MEDIUM,
+                mediaPlaying = true,
+                isPartial = false,
+            ),
+        )
+        assertFalse(
+            WakePhraseMatcher.matches(
+                listOf("hey tofu"),
+                floatArrayOf(0.90f),
+                WakeSensitivity.MEDIUM,
+                mediaPlaying = true,
+                isPartial = true,
+            ),
+        )
+        assertTrue(
+            WakePhraseMatcher.matches(
+                listOf("hey tofu"),
+                floatArrayOf(0.90f),
+                WakeSensitivity.MEDIUM,
+                mediaPlaying = true,
+                isPartial = false,
+            ),
+        )
+
+        // Tofu's own recent reply echo is ignored
+        assertFalse(
+            WakePhraseMatcher.matches(
+                listOf("hey tofu here"),
+                floatArrayOf(0.92f),
+                WakeSensitivity.HIGH,
+                recentReplyText = "Sure thing, hey tofu here to help you with that!",
+            ),
+        )
+    }
+
     private fun toneChunk(samples: Int, freqHz: Double, amp: Double, rate: Int = 16000): ShortArray =
         ShortArray(samples) { i -> (sin(2.0 * PI * freqHz * i / rate) * amp).toInt().toShort() }
 

@@ -36,7 +36,7 @@ class AppStatus {
         data object PairAgain : Link()
     }
 
-    enum class ContinuousState { OFF, LISTENING, MUTED, PAUSED, BLOCKED_APP, WAITING_MIC }
+    enum class ContinuousState { OFF, WAKE_STANDBY, LISTENING, MUTED, PAUSED, BLOCKED_APP, WAITING_MIC }
 
     val link = MutableStateFlow<Link>(Link.Off)
     val talk = MutableStateFlow(TalkPhase.IDLE)

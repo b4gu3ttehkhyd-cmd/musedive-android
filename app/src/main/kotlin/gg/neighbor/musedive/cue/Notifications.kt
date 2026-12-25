@@ -47,6 +47,7 @@ object Notifications {
         val title = when {
             phase != TalkPhase.IDLE -> context.getString(talkText(phase))
             paused -> context.getString(R.string.link_paused)
+            continuous == AppStatus.ContinuousState.WAKE_STANDBY -> context.getString(R.string.continuous_wake_standby)
             continuous == AppStatus.ContinuousState.LISTENING -> context.getString(R.string.continuous_listening)
             continuous == AppStatus.ContinuousState.MUTED -> context.getString(R.string.continuous_muted)
             continuous == AppStatus.ContinuousState.BLOCKED_APP -> context.getString(R.string.continuous_blocked_app)

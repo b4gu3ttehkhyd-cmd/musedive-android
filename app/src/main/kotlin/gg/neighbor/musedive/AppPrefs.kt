@@ -148,6 +148,12 @@ class AppPrefs(context: Context) {
     private val _continuousMuted = MutableStateFlow(prefs.getBoolean(CONTINUOUS_MUTED, false))
     val continuousMuted: StateFlow<Boolean> = _continuousMuted.asStateFlow()
 
+    private val _wakePhraseEnabled = MutableStateFlow(prefs.getBoolean(WAKE_PHRASE_ENABLED, true))
+    val wakePhraseEnabled: StateFlow<Boolean> = _wakePhraseEnabled.asStateFlow()
+
+    private val _wakeSensitivity = MutableStateFlow(prefs.getString(WAKE_SENSITIVITY, WAKE_MEDIUM) ?: WAKE_MEDIUM)
+    val wakeSensitivity: StateFlow<String> = _wakeSensitivity.asStateFlow()
+
     fun setContinuousMode(enabled: Boolean) {
         prefs.edit().putBoolean(CONTINUOUS_MODE, enabled).apply()
         _continuousMode.value = enabled
@@ -157,6 +163,17 @@ class AppPrefs(context: Context) {
     fun setContinuousMuted(muted: Boolean) {
         prefs.edit().putBoolean(CONTINUOUS_MUTED, muted).apply()
         _continuousMuted.value = muted
+    }
+
+    fun setWakePhraseEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(WAKE_PHRASE_ENABLED, enabled).apply()
+        _wakePhraseEnabled.value = enabled
+    }
+
+    fun setWakeSensitivity(level: String) {
+        val safe = if (level in setOf(WAKE_LOW, WAKE_MEDIUM, WAKE_HIGH)) level else WAKE_MEDIUM
+        prefs.edit().putString(WAKE_SENSITIVITY, safe).apply()
+        _wakeSensitivity.value = safe
     }
 
     companion object {
@@ -172,6 +189,9 @@ class AppPrefs(context: Context) {
         const val MAX_SPEED = 1.6f
         const val MIN_PITCH = 0.6f
         const val MAX_PITCH = 1.6f
+        const val WAKE_LOW = "low"
+        const val WAKE_MEDIUM = "medium"
+        const val WAKE_HIGH = "high"
 
         private const val PAUSED = "paused"
         private const val BLOCKED = "blocked_packages"
@@ -186,5 +206,7 @@ class AppPrefs(context: Context) {
         private const val VOICE_PITCH = "tofu_voice_pitch"
         private const val CONTINUOUS_MODE = "tofu_continuous_mode"
         private const val CONTINUOUS_MUTED = "tofu_continuous_muted"
+        private const val WAKE_PHRASE_ENABLED = "tofu_wake_phrase_enabled"
+        private const val WAKE_SENSITIVITY = "tofu_wake_sensitivity"
     }
 }

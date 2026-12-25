@@ -120,8 +120,10 @@ internal fun HomePanel(
     val ink = palette.ink
     val label = stringResource(home.primary.label)
     val continuousListening = continuousState == AppStatus.ContinuousState.LISTENING
-    val accent = if (home.problem) Signal.stop else tofuAccent(home.look, continuousListening, continuousMuted)
+    val wakeStandby = continuousState == AppStatus.ContinuousState.WAKE_STANDBY
+    val accent = if (home.problem) Signal.stop else tofuAccent(home.look, continuousListening, continuousMuted, wakeStandby)
     val phaseText = when {
+        !home.talking && wakeStandby -> stringResource(R.string.continuous_wake_standby)
         !home.talking && continuousState == AppStatus.ContinuousState.LISTENING -> stringResource(R.string.continuous_listening)
         !home.talking && continuousState == AppStatus.ContinuousState.MUTED -> stringResource(R.string.continuous_muted)
         !home.talking && continuousState == AppStatus.ContinuousState.BLOCKED_APP -> stringResource(R.string.continuous_blocked_app)
@@ -146,6 +148,7 @@ internal fun HomePanel(
                             modifier = Modifier.padding(top = Space.l).size(side),
                             continuousListening = continuousListening,
                             continuousMuted = continuousMuted,
+                            wakeStandby = wakeStandby,
                             customPack = customPack,
                             showPanelBackdrop = true,
                         )
