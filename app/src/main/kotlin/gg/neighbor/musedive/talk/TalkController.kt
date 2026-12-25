@@ -21,6 +21,7 @@ import gg.neighbor.musedive.core.link.VoiceTurn
 import gg.neighbor.musedive.cue.Tones
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
+import gg.neighbor.musedive.tofu.ControlSpeechPolicy
 import gg.neighbor.musedive.tofu.WakePhraseListener
 import gg.neighbor.musedive.tofu.WakeSensitivity
 import java.util.UUID
@@ -71,9 +72,32 @@ class TalkController(
     @Volatile private var conversationActive = false
     @Volatile private var lastConversationActivityMs = 0L
     @Volatile private var interruptedToListen = false
+    @Volatile private var turnActedOnTablet = false
+    @Volatile private var turnCommandFailed = false
+    @Volatile private var currentTurnSpeakGen = 0
 
     init {
         startContinuousWatcher()
+    }
+
+    /** Called by WorkNotifier whenever a tablet-control phone.* job starts or finishes. */
+    fun onTabletCommandEvent(started: Boolean, ok: Boolean) {
+        turnActedOnTablet = true
+        if (!ok) {
+            turnCommandFailed = true
+        } else if (started && isSpeaking()) {
+            // If Muse started speaking a brief confirmation right before executing a non-question control action, cut it off silently.
+            val shouldSpeak = ControlSpeechPolicy.shouldSpeakReply(
+                heardText = status.heard.value,
+                replyText = status.reply.value,
+                actedOnTablet = true,
+                commandFailedOrBlocked = turnCommandFailed,
+            )
+            if (!shouldSpeak) {
+                currentTurnSpeakGen = speaker.interrupt()
+                if (status.talk.value == TalkPhase.ANSWERING) status.talk.value = TalkPhase.THINKING
+            }
+        }
     }
 
     fun isSpeaking(): Boolean = status.talk.value == TalkPhase.ANSWERING || speaker.speaking.value
@@ -418,6 +442,10 @@ class TalkController(
         chat: UUID,
         pcm: ShortArray,
     ) {
+        turnActedOnTablet = false
+        turnCommandFailed = false
+        currentTurnSpeakGen = speakGen
+        var spokeAnyReply = false
         status.talk.value = TalkPhase.SENDING
         status.heard.value = ""
         val outcome = VoiceTurn(
@@ -431,12 +459,23 @@ class TalkController(
                 if (turns.get() != id) return@VoiceTurn
                 status.reply.value = text
                 onReply(text)
-                status.talk.value = TalkPhase.ANSWERING
-                scope.launch { speaker.speak(text, speakGen) }
+                val shouldSpeak = ControlSpeechPolicy.shouldSpeakReply(
+                    heardText = status.heard.value,
+                    replyText = text,
+                    actedOnTablet = turnActedOnTablet || status.working.value,
+                    commandFailedOrBlocked = turnCommandFailed,
+                )
+                if (shouldSpeak) {
+                    spokeAnyReply = true
+                    status.talk.value = TalkPhase.ANSWERING
+                    val gen = currentTurnSpeakGen
+                    scope.launch { speaker.speak(text, gen) }
+                }
             },
         ).run(chat, node, pcm)
         if (turns.get() != id) return
         if (outcome is VoiceTurn.Outcome.Failed) tell(R.string.talk_failed)
+        if (!spokeAnyReply) return
         // Let the last reply be heard to the end before the turn is over.
         delay(SPEECH_START_MS)
         if (turns.get() != id) return

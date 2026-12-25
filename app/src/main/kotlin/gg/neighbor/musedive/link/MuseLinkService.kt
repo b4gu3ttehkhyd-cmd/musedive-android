@@ -69,7 +69,9 @@ class MuseLinkService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        work = WorkNotifier(this)
+        work = WorkNotifier(this) { started, ok ->
+            if (::talk.isInitialized) talk.onTabletCommandEvent(started, ok)
+        }
         dispatcher = PhoneDispatcher(
             phone = AccessibilityPhone(this),
             clock = AndroidClock,
