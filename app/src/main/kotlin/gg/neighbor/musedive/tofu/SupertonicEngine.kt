@@ -223,8 +223,7 @@ class SupertonicEngine(private val modelDir: File) {
                 is FloatArray -> dpVal[0]
                 else -> 1.0f
             }
-            // Add a small +120ms cushion (1-2 latent frames) so final syllables never run out of room at faster speeds.
-            val durationSec = (rawDuration / speed) + 0.12f
+            val durationSec = (rawDuration / speed).coerceAtLeast(0.15f)
 
             textEncResult = textEncSession!!.run(
                 mapOf(
@@ -333,8 +332,17 @@ class SupertonicEngine(private val modelDir: File) {
             return out.toFloatArray()
         }
 
-        fun floatToPcm16(wav: FloatArray): ShortArray = ShortArray(wav.size) { i ->
-            (wav[i].coerceIn(-1f, 1f) * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+        fun floatToPcm16(wav: FloatArray): ShortArray {
+            var peak = 0f
+            for (v in wav) {
+                val a = kotlin.math.abs(v)
+                if (a > peak) peak = a
+            }
+            // Gently cap hot neural peaks at 0.72 so output matches normal TTS loudness without blasting tablet mics.
+            val scale = if (peak > 0.72f) (0.72f / peak) else 1f
+            return ShortArray(wav.size) { i ->
+                ((wav[i] * scale).coerceIn(-1f, 1f) * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+            }
         }
 
         internal fun preprocessText(input: String, lang: String): String {

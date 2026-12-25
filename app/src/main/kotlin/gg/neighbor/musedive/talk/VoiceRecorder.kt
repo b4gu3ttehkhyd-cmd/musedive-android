@@ -65,6 +65,12 @@ class VoiceRecorder(private val context: Context) {
         val detector = VoiceEndDetector(rate)
         val kept = ArrayList<ShortArray>()
         var skip = rate * SKIP_MS / 1000
+        var totalSamples = 0
+        var manualSpeakerRms = 0.0
+        var manualDropSamples = 0
+        var manualVoiceStreak = 0
+        var lastSpeakerEnd = 0
+        var endedByRelativeDrop = false
         try {
             recorder.startRecording()
             val buffer = ShortArray(block)
@@ -79,15 +85,60 @@ class VoiceRecorder(private val context: Context) {
                     if (chunk.isEmpty()) continue
                 }
                 kept += chunk
+                totalSamples += chunk.size
                 if (detector.feed(chunk)) break
+                // Lock end-of-speech onto the user's own near-field speaking volume so background noise
+                // and other people talking further away cannot keep press-Talk listening stuck open.
+                val rms = gg.neighbor.musedive.tofu.ContinuousVad.rms(chunk)
+                if (detector.heardSpeech) {
+                    if (manualSpeakerRms == 0.0 || rms >= manualSpeakerRms) {
+                        manualSpeakerRms = if (manualSpeakerRms == 0.0) rms else manualSpeakerRms * 0.65 + rms * 0.35
+                    } else if (rms >= manualSpeakerRms * 0.70) {
+                        manualSpeakerRms = manualSpeakerRms * 0.85 + rms * 0.15
+                    }
+                    val dropThreshold = (manualSpeakerRms * 0.52).coerceIn(280.0, 2200.0)
+                    if (manualSpeakerRms >= 500.0 && rms < dropThreshold) {
+                        manualVoiceStreak = 0
+                        manualDropSamples += chunk.size
+                        if (manualDropSamples >= (rate * 85) / 100) {
+                            endedByRelativeDrop = true
+                            break // 850ms clearly below speaker's voice
+                        }
+                    } else if (manualDropSamples > 0) {
+                        manualVoiceStreak++
+                        if (manualVoiceStreak >= 2 || rms >= dropThreshold * 1.30) {
+                            manualDropSamples = 0
+                            manualVoiceStreak = 0
+                            lastSpeakerEnd = totalSamples
+                        } else {
+                            manualDropSamples += chunk.size
+                            if (manualDropSamples >= (rate * 85) / 100) {
+                                endedByRelativeDrop = true
+                                break
+                            }
+                        }
+                    } else {
+                        lastSpeakerEnd = totalSamples
+                    }
+                }
             }
         } finally {
             runCatching { recorder.stop() }
             recorder.release()
         }
-        val pcm = ShortArray(kept.sumOf { it.size })
+        val keepSamples = if (endedByRelativeDrop && lastSpeakerEnd > 0) {
+            (lastSpeakerEnd + (rate * 3) / 10).coerceAtMost(totalSamples)
+        } else {
+            totalSamples
+        }
+        val pcm = ShortArray(keepSamples)
         var at = 0
-        kept.forEach { it.copyInto(pcm, at); at += it.size }
+        for (part in kept) {
+            if (at >= keepSamples) break
+            val len = minOf(part.size, keepSamples - at)
+            part.copyInto(pcm, at, 0, len)
+            at += len
+        }
         val realSpeech = gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(pcm, rate)
         Note(pcm, realSpeech)
     }
@@ -114,11 +165,10 @@ class VoiceRecorder(private val context: Context) {
         val rate = MuseVoiceNote.RATE
         val block = rate / 10 // 100 ms chunks
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val source = if (useEchoCancellation) {
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION
-        } else {
-            MediaRecorder.AudioSource.VOICE_RECOGNITION
-        }
+        // Use VOICE_RECOGNITION instead of VOICE_COMMUNICATION so opening the mic while Tofu speaks
+        // never triggers Samsung's VoIP/SCO audio route switch (which silences MediaPlayer/AudioTrack mid-reply).
+        // Still attach hardware AcousticEchoCanceler and NoiseSuppressor when the device exposes them.
+        val source = MediaRecorder.AudioSource.VOICE_RECOGNITION
         val recorder = runCatching {
             AudioRecord(
                 source,
@@ -155,9 +205,12 @@ class VoiceRecorder(private val context: Context) {
             recorder.startRecording()
             val buffer = ShortArray(block)
             while (currentCoroutineContext().isActive && shouldContinue()) {
+                val n = recorder.read(buffer, 0, block)
+                if (n <= 0) break
+                val chunk = buffer.copyOf(n)
                 if (finishContinuous) {
                     finishContinuous = false
-                    val flushed = vad.flushNow()
+                    val flushed = vad.flushNow(chunk)
                     onLevel(0f)
                     if (flushed != null &&
                         gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(
@@ -179,9 +232,6 @@ class VoiceRecorder(private val context: Context) {
                     }
                     break
                 }
-                val n = recorder.read(buffer, 0, block)
-                if (n <= 0) break
-                val chunk = buffer.copyOf(n)
                 when (val ev = vad.feed(chunk)) {
                     is gg.neighbor.musedive.tofu.ContinuousVad.Event.Idle -> {
                         if (speechNotified) {
@@ -199,15 +249,21 @@ class VoiceRecorder(private val context: Context) {
                     }
                     is gg.neighbor.musedive.tofu.ContinuousVad.Event.UtteranceReady -> {
                         onLevel(0f)
+                        val tappedSend = finishContinuous
+                        if (tappedSend) finishContinuous = false
                         val duringMedia = ev.duringMedia || isMediaPlaying()
                         if (gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(
                                 pcm = ev.pcm,
                                 sampleRate = rate,
-                                strictBackground = true,
-                                duringMedia = duringMedia,
+                                strictBackground = !tappedSend,
+                                duringMedia = if (tappedSend) false else duringMedia,
                             )
                         ) {
-                            return@withContext CapturedUtterance(ev.pcm, duringMedia)
+                            return@withContext CapturedUtterance(
+                                pcm = ev.pcm,
+                                duringMedia = duringMedia,
+                                userRequestedSend = tappedSend,
+                            )
                         }
                         if (speechNotified) {
                             speechNotified = false

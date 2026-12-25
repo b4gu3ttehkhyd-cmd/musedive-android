@@ -530,16 +530,16 @@ class TalkController(
         return visible.any { it in blocked }
     }
 
-    /** True when another app is playing reels, video, music, or game audio (excludes Tofu's own USAGE_ASSISTANT TTS). */
+    /** True when another app is playing reels, video, music, or game audio (excludes Tofu's own TTS playback). */
     private fun isMediaPlaybackActive(): Boolean {
-        val externalConfig = runCatching {
+        if (speaker.playingAudio.value || isSpeaking()) return false
+        if (audio.isMusicActive) return true
+        return runCatching {
             audio.activePlaybackConfigurations.any { cfg ->
                 val usage = cfg.audioAttributes.usage
                 usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_GAME
             }
         }.getOrDefault(false)
-        if (externalConfig) return true
-        return !speaker.playingAudio.value && !isSpeaking() && audio.isMusicActive
     }
 
     private fun recentReplyForEchoCheck(): String {
@@ -609,7 +609,7 @@ class TalkController(
         const val PRESS_DEBOUNCE_MS = 400L
         const val MIN_MANUAL_SEND_MS = 450L
         const val WAKE_CHIME_SETTLE_MS = 450L
-        const val POST_SPEECH_COOLDOWN_MS = 650L
+        const val POST_SPEECH_COOLDOWN_MS = 300L
         const val ECHO_REPLY_WINDOW_MS = 20_000L
         /** Quiet inactivity timeout before returning from active hands-free chat to "hey Tofu" standby. */
         const val CONVERSATION_IDLE_TIMEOUT_MS = 45_000L
