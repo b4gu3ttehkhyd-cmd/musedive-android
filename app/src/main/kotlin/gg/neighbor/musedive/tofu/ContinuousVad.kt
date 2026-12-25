@@ -20,6 +20,7 @@ class ContinuousVad(
     private val isAssistantSpeaking: () -> Boolean = { false },
     private val isMediaPlaying: () -> Boolean = { false },
     private val isChimePlaying: () -> Boolean = { false },
+    private val isAssistantAudioActive: () -> Boolean = isAssistantSpeaking,
 ) {
     sealed class Event {
         data class Idle(val level: Float) : Event()
@@ -29,6 +30,7 @@ class ContinuousVad(
 
     private val preRollLimit = (sampleRate * PRE_ROLL_MS / 1000).coerceAtLeast(1)
     private val minSpeechSamples = (sampleRate * MIN_SPEECH_MS / 1000).coerceAtLeast(1)
+    private val minFlushSpeechSamples = (sampleRate * MIN_FLUSH_SPEECH_MS / 1000).coerceAtLeast(1)
     private val bargeInConfirmSamples = (sampleRate * BARGE_IN_CONFIRM_MS / 1000).coerceAtLeast(1)
     private val mediaConfirmSamples = (sampleRate * MEDIA_CONFIRM_MS / 1000).coerceAtLeast(1)
     private val endSilenceSamples = (sampleRate * END_SILENCE_MS / 1000).coerceAtLeast(1)
@@ -38,6 +40,8 @@ class ContinuousVad(
 
     private var noiseFloor = INITIAL_NOISE_RMS
     private var seenSamples = 0
+    private var lastAssistantAudioActive = false
+    private var aecSettleRemaining = 0
     private val preRoll = ArrayDeque<ShortArray>()
     private var preRollCount = 0
 
@@ -49,8 +53,31 @@ class ContinuousVad(
     private var speechNotified = false
     private var speechSamples = 0
     private var silenceSamples = 0
+    private var trailingVoiceStreak = 0
     private var utteranceSamples = 0
     private val captured = ArrayList<ShortArray>()
+
+    fun hasActiveSpeech(): Boolean = inSpeech && speechSamples >= minFlushSpeechSamples
+
+    /**
+     * Immediately finalizes and returns any captured speech when the user taps Tofu to send now.
+     * Returns null if no real speech has been captured yet (so tapping while idle never sends silence/filler).
+     */
+    fun flushNow(): Event.UtteranceReady? {
+        if (!inSpeech || captured.isEmpty() || speechSamples < minFlushSpeechSamples) {
+            reset()
+            return null
+        }
+        val pcm = ShortArray(utteranceSamples)
+        var pos = 0
+        for (part in captured) {
+            part.copyInto(pcm, pos)
+            pos += part.size
+        }
+        val hadMedia = utteranceSawMedia
+        reset()
+        return Event.UtteranceReady(pcm, duringMedia = hadMedia)
+    }
 
     fun reset() {
         preRoll.clear()
@@ -63,6 +90,7 @@ class ContinuousVad(
         speechNotified = false
         speechSamples = 0
         silenceSamples = 0
+        trailingVoiceStreak = 0
         utteranceSamples = 0
         captured.clear()
     }
@@ -73,9 +101,19 @@ class ContinuousVad(
         val rms = rms(chunk)
         val zcr = zcr(chunk)
         val assistantTalking = isAssistantSpeaking()
+        val assistantAudioNow = isAssistantAudioActive()
         val mediaPlaying = isMediaPlaying()
         val chimeActive = isChimePlaying()
         val protectedAudio = assistantTalking || mediaPlaying
+
+        // Whenever a new TTS sentence begins playing, re-arm a brief AEC settle hold so speaker onset doesn't self-interrupt.
+        if (assistantAudioNow && !lastAssistantAudioActive) {
+            aecSettleRemaining = bargeInWarmupSamples
+        }
+        lastAssistantAudioActive = assistantAudioNow
+        if (aecSettleRemaining > 0) {
+            aecSettleRemaining = (aecSettleRemaining - chunk.size).coerceAtLeast(0)
+        }
 
         if (chimeActive && !inSpeech) {
             preRoll.clear()
@@ -93,7 +131,9 @@ class ContinuousVad(
             else -> (noiseFloor * SPEECH_RATIO).coerceIn(MIN_SPEECH_RMS, MAX_SPEECH_RMS)
         }
         val effectiveWarmup = if (assistantTalking) bargeInWarmupSamples else warmupSamples
+        val inAecSettle = assistantTalking && aecSettleRemaining > 0
         val isVoiceFrame = !chimeActive &&
+            !inAecSettle &&
             seenSamples >= effectiveWarmup &&
             rms >= threshold &&
             zcr in MIN_SPEECH_ZCR..MAX_SPEECH_ZCR
@@ -108,6 +148,7 @@ class ContinuousVad(
                 confirmedSpeech = false
                 speechSamples = chunk.size
                 silenceSamples = 0
+                trailingVoiceStreak = 0
                 captured.clear()
                 for (pre in preRoll) captured += pre
                 captured += chunk.copyOf()
@@ -123,16 +164,19 @@ class ContinuousVad(
                 }
                 return Event.SpeechActive(level)
             } else {
-                // Adapt noise floor smoothly from non-speech frames.
-                val alpha = when {
-                    seenSamples < warmupSamples -> 0.25
-                    protectedAudio -> 0.14
-                    else -> 0.06
+                // During inter-sentence synthesis silence (assistantTalking && !assistantAudioNow), freeze noiseFloor
+                // so it cannot decay to room quiet right before the next TTS sentence starts playing.
+                if (!assistantTalking || assistantAudioNow) {
+                    val alpha = when {
+                        seenSamples < warmupSamples -> 0.25
+                        protectedAudio -> 0.14
+                        else -> 0.06
+                    }
+                    val maxFloor = if (protectedAudio) PROTECTED_MAX_NOISE_FLOOR else MAX_NOISE_FLOOR
+                    noiseFloor = (noiseFloor * (1.0 - alpha) + rms * alpha).coerceIn(MIN_NOISE_FLOOR, maxFloor)
                 }
-                val maxFloor = if (protectedAudio) PROTECTED_MAX_NOISE_FLOOR else MAX_NOISE_FLOOR
-                noiseFloor = (noiseFloor * (1.0 - alpha) + rms * alpha).coerceIn(MIN_NOISE_FLOOR, maxFloor)
                 // Never stash mic warmup frames in pre-roll so past/startup audio cannot leak into the clip.
-                if (seenSamples >= effectiveWarmup) {
+                if (seenSamples >= effectiveWarmup && !inAecSettle) {
                     pushPreRoll(chunk.copyOf())
                 }
                 return Event.Idle(level * 0.4f)
@@ -146,12 +190,27 @@ class ContinuousVad(
 
         if (isVoiceFrame) {
             speechSamples += chunk.size
-            silenceSamples = 0
             if (speechSamples >= minSpeechSamples) confirmedSpeech = true
             if (startedDuringProtectedAudio && !speechNotified && speechSamples >= protectedConfirmSamples) {
                 speechNotified = true
             }
+            if (confirmedSpeech && silenceSamples > 0) {
+                // Once speech is already confirmed and we are in trailing silence, require either 2 consecutive
+                // voice frames or clearly strong voice to reset the end-of-speech timer, so isolated background
+                // clicks/breaths cannot keep listening stuck forever.
+                trailingVoiceStreak++
+                if (trailingVoiceStreak >= 2 || rms >= threshold * 1.35) {
+                    silenceSamples = 0
+                    trailingVoiceStreak = 0
+                } else {
+                    silenceSamples += chunk.size
+                }
+            } else {
+                silenceSamples = 0
+                trailingVoiceStreak = 0
+            }
         } else {
+            trailingVoiceStreak = 0
             silenceSamples += chunk.size
         }
 
@@ -194,28 +253,29 @@ class ContinuousVad(
         private const val INITIAL_NOISE_RMS = 180.0
         private const val MIN_NOISE_FLOOR = 80.0
         private const val MAX_NOISE_FLOOR = 900.0
-        private const val PROTECTED_MAX_NOISE_FLOOR = 1400.0
-        private const val MIN_SPEECH_RMS = 520.0
-        private const val MAX_SPEECH_RMS = 2000.0
-        private const val MEDIA_MIN_RMS = 1050.0
-        private const val MEDIA_MAX_RMS = 2800.0
-        private const val BARGE_IN_MIN_RMS = 1150.0
-        private const val BARGE_IN_MAX_RMS = 3000.0
+        private const val PROTECTED_MAX_NOISE_FLOOR = 1600.0
+        private const val MIN_SPEECH_RMS = 380.0
+        private const val MAX_SPEECH_RMS = 1800.0
+        private const val MEDIA_MIN_RMS = 750.0
+        private const val MEDIA_MAX_RMS = 2400.0
+        private const val BARGE_IN_MIN_RMS = 1850.0
+        private const val BARGE_IN_MAX_RMS = 4200.0
         private const val MAX_LEVEL_RMS = 3500.0
-        private const val SPEECH_RATIO = 3.0
-        private const val MEDIA_RATIO = 3.5
-        private const val BARGE_IN_RATIO = 3.6
+        private const val SPEECH_RATIO = 2.6
+        private const val MEDIA_RATIO = 3.0
+        private const val BARGE_IN_RATIO = 4.0
         private const val MIN_SPEECH_ZCR = 0.015
         private const val MAX_SPEECH_ZCR = 0.36
         private const val WARMUP_MS = 300
         private const val BARGE_IN_WARMUP_MS = 450
         private const val PRE_ROLL_MS = 300
-        private const val MIN_SPEECH_MS = 350
-        private const val MEDIA_CONFIRM_MS = 400
-        private const val BARGE_IN_CONFIRM_MS = 320
+        private const val MIN_SPEECH_MS = 320
+        private const val MIN_FLUSH_SPEECH_MS = 200
+        private const val MEDIA_CONFIRM_MS = 320
+        private const val BARGE_IN_CONFIRM_MS = 380
         private const val PROTECTED_DROP_SILENCE_MS = 220
-        private const val END_SILENCE_MS = 1100
-        private const val MAX_UTTERANCE_MS = 18_000
+        private const val END_SILENCE_MS = 900
+        private const val MAX_UTTERANCE_MS = 15_000
 
         fun rms(samples: ShortArray): Double {
             if (samples.isEmpty()) return 0.0
@@ -252,7 +312,7 @@ class ContinuousVad(
             duringMedia: Boolean = false,
         ): Boolean {
             val frameSize = (sampleRate / 10).coerceAtLeast(160) // 100 ms frames
-            if (pcm.size < frameSize * 3) return false
+            if (pcm.size < frameSize * 2) return false
             val frameCount = pcm.size / frameSize
             val frameRms = DoubleArray(frameCount)
             val frameZcr = DoubleArray(frameCount)
@@ -267,16 +327,16 @@ class ContinuousVad(
             val baseline = sortedRms[(frameCount * 2) / 10].coerceIn(MIN_NOISE_FLOOR, maxFloor)
 
             val ratio = when {
-                duringMedia -> 3.2
-                strictBackground -> 2.8
-                else -> 2.5
+                duringMedia -> 2.8
+                strictBackground -> 2.4
+                else -> 2.3
             }
             val minThresh = when {
-                duringMedia -> 900.0
-                strictBackground -> 520.0
-                else -> 420.0
+                duringMedia -> 680.0
+                strictBackground -> 380.0
+                else -> 360.0
             }
-            val maxThresh = if (duringMedia) 2600.0 else 1800.0
+            val maxThresh = if (duringMedia) 2400.0 else 1800.0
             val threshold = (baseline * ratio).coerceIn(minThresh, maxThresh)
 
             var voiceFrames = 0
@@ -295,20 +355,20 @@ class ContinuousVad(
                 }
             }
 
-            val minFrames = if (duringMedia) 4 else 3
+            val minFrames = if (duringMedia) 3 else 2
             val minConsecutive = when {
-                duringMedia -> 3
+                duringMedia -> 2
                 strictBackground -> 2
                 else -> 1
             }
             val minPeak = when {
-                duringMedia -> 1350.0
-                strictBackground -> 850.0
-                else -> 650.0
+                duringMedia -> 950.0
+                strictBackground -> 580.0
+                else -> 520.0
             }
             val minPeakRatio = when {
-                duringMedia -> 3.2
-                strictBackground -> 2.8
+                duringMedia -> 2.7
+                strictBackground -> 2.4
                 else -> 2.0
             }
             return voiceFrames >= minFrames &&

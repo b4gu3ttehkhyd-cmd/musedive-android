@@ -11,7 +11,6 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import gg.neighbor.musedive.core.muse.MuseVoiceNote
 import gg.neighbor.musedive.core.muse.VoiceEndDetector
@@ -23,13 +22,27 @@ import kotlinx.coroutines.withContext
 /** One spoken note: 16 kHz mono PCM until the speaker goes quiet, the length limit, or [finishNow]. */
 class VoiceRecorder(private val context: Context) {
     class Note(val pcm: ShortArray, val heardSpeech: Boolean)
-    class CapturedUtterance(val pcm: ShortArray, val duringMedia: Boolean)
+    class CapturedUtterance(
+        val pcm: ShortArray,
+        val duringMedia: Boolean,
+        val userRequestedSend: Boolean = false,
+    )
 
     @Volatile private var finish = false
+    @Volatile private var finishContinuous = false
+    @Volatile private var activeContinuousVad: gg.neighbor.musedive.tofu.ContinuousVad? = null
 
     fun finishNow() {
         finish = true
     }
+
+    /** Immediately finishes the active continuous utterance and sends whatever the user has spoken so far. */
+    fun finishContinuousNow() {
+        finishContinuous = true
+    }
+
+    /** True while continuous listening currently has buffered user speech ready to flush on tap. */
+    fun hasContinuousSpeech(): Boolean = activeContinuousVad?.hasActiveSpeech() == true
 
     fun permitted() = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
@@ -80,22 +93,24 @@ class VoiceRecorder(private val context: Context) {
     }
 
     /**
-     * Listens continuously with adaptive VAD until a real spoken utterance completes or [shouldContinue] returns false.
+     * Listens continuously with adaptive VAD until a real spoken utterance completes, [finishContinuousNow]
+     * is called while speaking, or [shouldContinue] returns false.
      * Immediately stops and releases the microphone when paused, muted, or inside a privacy-excluded app.
-     * Uses VOICE_COMMUNICATION + AcousticEchoCanceler + NoiseSuppressor (with AGC disabled so distant
-     * background voices/media are not boosted) so reel/video audio and Tofu's own TTS do not trigger sends.
      */
     @SuppressLint("MissingPermission")
     suspend fun listenContinuous(
         shouldContinue: () -> Boolean,
         onLevel: (Float) -> Unit,
         onSpeechStarted: () -> Unit,
+        onSpeechCleared: () -> Unit = {},
         useEchoCancellation: Boolean = true,
         isAssistantSpeaking: () -> Boolean = { false },
+        isAssistantAudioActive: () -> Boolean = isAssistantSpeaking,
         isMediaPlaying: () -> Boolean = { false },
         isChimePlaying: () -> Boolean = { false },
     ): CapturedUtterance? = withContext(Dispatchers.IO) {
         if (!permitted() || !shouldContinue()) return@withContext null
+        finishContinuous = false
         val rate = MuseVoiceNote.RATE
         val block = rate / 10 // 100 ms chunks
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -127,29 +142,52 @@ class VoiceRecorder(private val context: Context) {
         } else {
             null
         }
-        // Explicitly disable AGC when present so distant TV/people aren't amplified into near-field loudness.
-        val agc = if (AutomaticGainControl.isAvailable()) {
-            runCatching { AutomaticGainControl.create(recorder.audioSessionId)?.apply { enabled = false } }.getOrNull()
-        } else {
-            null
-        }
         val vad = gg.neighbor.musedive.tofu.ContinuousVad(
             sampleRate = rate,
             isAssistantSpeaking = isAssistantSpeaking,
             isMediaPlaying = isMediaPlaying,
             isChimePlaying = isChimePlaying,
+            isAssistantAudioActive = isAssistantAudioActive,
         )
+        activeContinuousVad = vad
         var speechNotified = false
         try {
             recorder.startRecording()
             val buffer = ShortArray(block)
             while (currentCoroutineContext().isActive && shouldContinue()) {
+                if (finishContinuous) {
+                    finishContinuous = false
+                    val flushed = vad.flushNow()
+                    onLevel(0f)
+                    if (flushed != null &&
+                        gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(
+                            pcm = flushed.pcm,
+                            sampleRate = rate,
+                            strictBackground = false,
+                            duringMedia = false,
+                        )
+                    ) {
+                        return@withContext CapturedUtterance(
+                            pcm = flushed.pcm,
+                            duringMedia = flushed.duringMedia,
+                            userRequestedSend = true,
+                        )
+                    }
+                    if (speechNotified) {
+                        speechNotified = false
+                        onSpeechCleared()
+                    }
+                    break
+                }
                 val n = recorder.read(buffer, 0, block)
                 if (n <= 0) break
                 val chunk = buffer.copyOf(n)
                 when (val ev = vad.feed(chunk)) {
                     is gg.neighbor.musedive.tofu.ContinuousVad.Event.Idle -> {
-                        speechNotified = false
+                        if (speechNotified) {
+                            speechNotified = false
+                            onSpeechCleared()
+                        }
                         onLevel(ev.level)
                     }
                     is gg.neighbor.musedive.tofu.ContinuousVad.Event.SpeechActive -> {
@@ -171,16 +209,19 @@ class VoiceRecorder(private val context: Context) {
                         ) {
                             return@withContext CapturedUtterance(ev.pcm, duringMedia)
                         }
-                        speechNotified = false
+                        if (speechNotified) {
+                            speechNotified = false
+                            onSpeechCleared()
+                        }
                     }
                 }
             }
         } finally {
+            if (activeContinuousVad === vad) activeContinuousVad = null
             onLevel(0f)
             runCatching { recorder.stop() }
             runCatching { aec?.release() }
             runCatching { ns?.release() }
-            runCatching { agc?.release() }
             recorder.release()
         }
         null

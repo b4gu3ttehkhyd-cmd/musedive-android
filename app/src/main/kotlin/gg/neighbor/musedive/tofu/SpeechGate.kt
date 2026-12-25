@@ -37,6 +37,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class SpeechGate(private val context: Context) {
     private enum class PipeVerdict { ALLOW, DROP, UNAVAILABLE }
 
+    @Volatile private var everGotResult = false
     @Volatile private var unsupportedStreak = 0
     @Volatile private var backoffUntilMs = 0L
 
@@ -53,8 +54,10 @@ class SpeechGate(private val context: Context) {
         if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) return true
         if (SystemClock.uptimeMillis() < backoffUntilMs) return true
 
-        return when (verifySilentlyOnDevice(pcm, mediaPlaying, recentReply)) {
+        val trimmed = trimSilenceForAsr(pcm)
+        return when (verifySilentlyOnDevice(trimmed, mediaPlaying, recentReply)) {
             PipeVerdict.ALLOW -> {
+                everGotResult = true
                 unsupportedStreak = 0
                 true
             }
@@ -93,10 +96,10 @@ class SpeechGate(private val context: Context) {
             return@coroutineScope PipeVerdict.UNAVAILABLE
         }
 
-        // Write 16-bit little-endian PCM + 300ms trailing silence and close writeEnd to signal EOF.
+        // Write 16-bit little-endian PCM + 250ms trailing silence and close writeEnd to signal EOF.
         val writerJob = launch(Dispatchers.IO) {
             runCatching {
-                val pad = ShortArray(SAMPLE_RATE * 3 / 10)
+                val pad = ShortArray(SAMPLE_RATE / 4)
                 val bb = ByteBuffer.allocate((pcm.size + pad.size) * 2).order(ByteOrder.LITTLE_ENDIAN)
                 for (s in pcm) bb.putShort(s)
                 for (s in pad) bb.putShort(s)
@@ -111,17 +114,23 @@ class SpeechGate(private val context: Context) {
 
         try {
             withContext(Dispatchers.Main) {
+                var lastPartial: List<String> = emptyList()
                 recognizer.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) = Unit
                     override fun onBeginningOfSpeech() = Unit
                     override fun onRmsChanged(rmsdB: Float) = Unit
                     override fun onBufferReceived(buffer: ByteArray?) = Unit
                     override fun onEndOfSpeech() = Unit
-                    override fun onPartialResults(partialResults: Bundle?) = Unit
                     override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val texts = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                        if (texts.isNotEmpty()) lastPartial = texts
+                    }
 
                     override fun onResults(results: Bundle?) {
                         if (verdict.isCompleted) return
+                        everGotResult = true
                         val texts = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                         val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                         val allow = evaluate(
@@ -135,9 +144,32 @@ class SpeechGate(private val context: Context) {
 
                     override fun onError(error: Int) {
                         if (verdict.isCompleted) return
+                        if (lastPartial.isNotEmpty()) {
+                            everGotResult = true
+                            val allow = evaluate(
+                                hypotheses = lastPartial,
+                                confidences = null,
+                                mediaPlaying = mediaPlaying,
+                                recentReply = recentReply,
+                            )
+                            verdict.complete(if (allow) PipeVerdict.ALLOW else PipeVerdict.DROP)
+                            return
+                        }
                         val res = when (error) {
-                            SpeechRecognizer.ERROR_NO_MATCH,
-                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> PipeVerdict.DROP
+                            SpeechRecognizer.ERROR_NO_MATCH -> {
+                                // If on-device pipe has proven it works OR media is playing, drop unrecognized noise.
+                                // If OEM EXTRA_AUDIO_SOURCE has never returned any result yet, fail open after 2 strikes
+                                // so hands-free doesn't silently swallow real speech.
+                                if (everGotResult || mediaPlaying || unsupportedStreak == 0) {
+                                    if (!everGotResult) unsupportedStreak++
+                                    PipeVerdict.DROP
+                                } else {
+                                    PipeVerdict.UNAVAILABLE
+                                }
+                            }
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                                if (everGotResult) PipeVerdict.DROP else PipeVerdict.UNAVAILABLE
+                            }
                             else -> PipeVerdict.UNAVAILABLE
                         }
                         verdict.complete(res)
@@ -147,6 +179,7 @@ class SpeechGate(private val context: Context) {
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readEnd)
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
@@ -167,6 +200,27 @@ class SpeechGate(private val context: Context) {
             }
             runCatching { readEnd.close() }
         }
+    }
+
+    /** Trims long leading/trailing silence (keeping 150ms margins) so on-device ASR doesn't time out on trailing quiet. */
+    private fun trimSilenceForAsr(pcm: ShortArray): ShortArray {
+        val frame = SAMPLE_RATE / 20 // 50ms
+        if (pcm.size <= frame * 8) return pcm
+        val count = pcm.size / frame
+        val slice = ShortArray(frame)
+        var first = -1
+        var last = -1
+        for (i in 0 until count) {
+            pcm.copyInto(slice, 0, i * frame, (i + 1) * frame)
+            if (ContinuousVad.rms(slice) >= 260.0) {
+                if (first < 0) first = i
+                last = i
+            }
+        }
+        if (first < 0) return pcm
+        val start = ((first - 3).coerceAtLeast(0)) * frame
+        val end = (((last + 4).coerceAtMost(count)) * frame).coerceAtMost(pcm.size)
+        return if (end > start) pcm.copyOfRange(start, end) else pcm
     }
 
     companion object {
