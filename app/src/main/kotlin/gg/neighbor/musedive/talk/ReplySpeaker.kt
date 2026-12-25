@@ -291,15 +291,16 @@ class ReplySpeaker(private val context: Context) {
         if (generation.get() != expectedGen || audioData.pcm16.isEmpty()) return@withContext
         context.museDive.status.activeVoiceEngine.value = engineLabel
         val speechFrames = audioData.pcm16.size
-        // Append 200ms silence tail so Android's Sonic pitch/speed resampler and audio HAL flush completely.
-        val tailSilence = ShortArray((audioData.sampleRate / 5).coerceAtLeast(1024))
+        // Append 400ms trailing silence and wait for ALL frames (speech + tail) to play out so Android's
+        // AudioTrack ring buffer, Sonic pitch/speed resampler, and speaker/Bluetooth DSP never clip the last words.
+        val tailSilence = ShortArray((audioData.sampleRate * 2 / 5).coerceAtLeast(2048))
         val totalFrames = speechFrames + tailSilence.size
         val minBuf = AudioTrack.getMinBufferSize(
             audioData.sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(4096)
-        val bufferBytes = maxOf(minBuf * 2, minOf(totalFrames * 2, audioData.sampleRate * 2))
+        val bufferBytes = maxOf(minBuf * 2, minOf(totalFrames * 2, audioData.sampleRate))
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -348,15 +349,15 @@ class ReplySpeaker(private val context: Context) {
                 writtenTail += written
             }
 
-            // Wait until BOTH playbackHeadPosition reaches the speech end AND wall-clock speech duration has elapsed.
-            // (Some Samsung HALs advance playbackHeadPosition scaled by PlaybackParams pitch; wall-clock prevents early stop.)
-            if (generation.get() == expectedGen && writtenSpeech > 0) {
-                val expectedSpeechMs = ((writtenSpeech.toDouble() * 1000.0) / (audioData.sampleRate * safeSpeed)).toLong().coerceAtLeast(100L)
-                val deadline = playStartMs + expectedSpeechMs + 2500L
+            // Wait until BOTH playbackHeadPosition reaches the end of speech+tail AND wall-clock total duration has elapsed.
+            val totalWritten = writtenSpeech + writtenTail
+            if (generation.get() == expectedGen && totalWritten > 0) {
+                val expectedTotalMs = ((totalWritten.toDouble() * 1000.0) / (audioData.sampleRate * safeSpeed)).toLong().coerceAtLeast(150L)
+                val deadline = playStartMs + expectedTotalMs + 2500L
                 while (generation.get() == expectedGen && SystemClock.uptimeMillis() < deadline) {
                     val elapsedMs = SystemClock.uptimeMillis() - playStartMs
                     val playedFrames = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                    if (playedFrames >= writtenSpeech.toLong() && elapsedMs >= expectedSpeechMs) break
+                    if (playedFrames >= totalWritten.toLong() && elapsedMs >= expectedTotalMs) break
                     if (track.playState != AudioTrack.PLAYSTATE_PLAYING) break
                     Thread.sleep(25L)
                 }
