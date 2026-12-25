@@ -119,10 +119,16 @@ class TalkController(
         if (now - lastPressMs < PRESS_DEBOUNCE_MS) return
         lastPressMs = now
 
+        // If hands-free / barge-in listening already has speech in progress, tapping Tofu finishes and sends it now.
+        if (!manualTurnActive && (status.talk.value == TalkPhase.LISTENING || recorder.hasContinuousSpeech())) {
+            recorder.finishContinuousNow()
+            return
+        }
+
         when (TalkPress.action(status.talk.value)) {
             TalkPress.Action.SEND_NOW -> {
-                // Only finish an active manual recording if it has actually been listening for >500ms;
-                // never treat a tap during PREPARING or background continuous listening as "send now".
+                // Finish an active manual recording immediately once it has actually been listening for >450ms;
+                // never treat a tap during PREPARING as "send now".
                 if (manualTurnActive &&
                     status.talk.value == TalkPhase.LISTENING &&
                     manualListenStartedMs > 0L &&
@@ -311,6 +317,7 @@ class TalkController(
                             val captured = recorder.listenContinuous(
                                 useEchoCancellation = true,
                                 isAssistantSpeaking = { speaker.playingAudio.value || isSpeaking() },
+                                isAssistantAudioActive = { speaker.playingAudio.value },
                                 isMediaPlaying = { isMediaPlaybackActive() },
                                 isChimePlaying = { Tones.isRecentlyPlaying() },
                                 shouldContinue = {
@@ -330,6 +337,12 @@ class TalkController(
                                     lastConversationActivityMs = SystemClock.uptimeMillis()
                                     if (!manualTurnActive && status.talk.value == TalkPhase.IDLE) {
                                         status.talk.value = TalkPhase.LISTENING
+                                    }
+                                },
+                                onSpeechCleared = {
+                                    speechDetected = false
+                                    if (!manualTurnActive && status.talk.value == TalkPhase.LISTENING) {
+                                        status.talk.value = TalkPhase.IDLE
                                     }
                                 },
                             )
@@ -363,7 +376,7 @@ class TalkController(
                     continue
                 }
 
-                if (!skipGate) {
+                if (!skipGate && !utteranceToSend.userRequestedSend) {
                     val mediaNow = utteranceToSend.duringMedia || isMediaPlaybackActive()
                     val accepted = speechGate.shouldSend(
                         pcm = utteranceToSend.pcm,
@@ -421,6 +434,7 @@ class TalkController(
                     val bargeCaptured = recorder.listenContinuous(
                         useEchoCancellation = true,
                         isAssistantSpeaking = { speaker.playingAudio.value || isSpeaking() },
+                        isAssistantAudioActive = { speaker.playingAudio.value },
                         isMediaPlaying = { isMediaPlaybackActive() },
                         isChimePlaying = { Tones.isRecentlyPlaying() },
                         shouldContinue = {
@@ -433,10 +447,15 @@ class TalkController(
                                 cancelActiveReplyForBargeIn(replyJob)
                             }
                         },
+                        onSpeechCleared = {
+                            if (bargeInTriggered && !manualTurnActive && status.talk.value == TalkPhase.LISTENING) {
+                                status.talk.value = TalkPhase.IDLE
+                            }
+                        },
                     )
                     if (bargeInTriggered && bargeCaptured != null && bargeCaptured.pcm.isNotEmpty() && canListenForBargeIn()) {
                         pendingUtterance = bargeCaptured
-                        pendingSkipGate = false
+                        pendingSkipGate = bargeCaptured.userRequestedSend
                         break
                     }
                     if (bargeInTriggered) {
@@ -586,9 +605,9 @@ class TalkController(
         const val POLL_MS = 200L
         const val CONTINUOUS_POLL_MS = 250L
         const val BARGE_IN_POLL_MS = 100L
-        const val BARGE_IN_AUDIO_SETTLE_MS = 300L
-        const val PRESS_DEBOUNCE_MS = 450L
-        const val MIN_MANUAL_SEND_MS = 600L
+        const val BARGE_IN_AUDIO_SETTLE_MS = 350L
+        const val PRESS_DEBOUNCE_MS = 400L
+        const val MIN_MANUAL_SEND_MS = 450L
         const val WAKE_CHIME_SETTLE_MS = 450L
         const val POST_SPEECH_COOLDOWN_MS = 650L
         const val ECHO_REPLY_WINDOW_MS = 20_000L

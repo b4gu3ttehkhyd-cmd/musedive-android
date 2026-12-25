@@ -218,11 +218,13 @@ class SupertonicEngine(private val modelDir: File) {
                 ),
             )
             val dpVal = dpResult[0].value
-            val durationSec = when (dpVal) {
+            val rawDuration = when (dpVal) {
                 is Array<*> -> (dpVal[0] as FloatArray)[0]
                 is FloatArray -> dpVal[0]
                 else -> 1.0f
-            } / speed
+            }
+            // Add a small +120ms cushion (1-2 latent frames) so final syllables never run out of room at faster speeds.
+            val durationSec = (rawDuration / speed) + 0.12f
 
             textEncResult = textEncSession!!.run(
                 mapOf(
@@ -286,10 +288,8 @@ class SupertonicEngine(private val modelDir: File) {
             finalLatentTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(xt), latentShape)
             vocoderResult = vocoderSession!!.run(mapOf("latent" to finalLatentTensor))
             val wavBatch = vocoderResult[0].value as Array<FloatArray>
-            val rawWav = wavBatch[0]
-            // Preserve the full vocoder tail (up to +250ms beyond predicted duration) so final words never clip.
-            val targetLen = min(rawWav.size, (wavLen + cfg.sampleRate / 4).toInt().coerceAtLeast(1))
-            return rawWav.copyOf(targetLen)
+            // Return the complete vocoder waveform without slicing off any trailing samples.
+            return wavBatch[0].copyOf()
         } finally {
             textIdsTensor.close()
             textMaskTensor.close()
@@ -303,7 +303,7 @@ class SupertonicEngine(private val modelDir: File) {
 
     companion object {
         const val NEURAL_MIN_SPEED = 0.85f
-        const val NEURAL_MAX_SPEED = 1.20f
+        const val NEURAL_MAX_SPEED = 1.10f
 
         val PRESETS = listOf(
             "F1" to "Tofu Bright (F1)",
