@@ -223,8 +223,7 @@ class SupertonicEngine(private val modelDir: File) {
                 is FloatArray -> dpVal[0]
                 else -> 1.0f
             }
-            // Add a small +120ms cushion (1-2 latent frames) so final syllables never run out of room at faster speeds.
-            val durationSec = (rawDuration / speed) + 0.12f
+            val durationSec = (rawDuration / speed).coerceAtLeast(0.15f)
 
             textEncResult = textEncSession!!.run(
                 mapOf(

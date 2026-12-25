@@ -530,16 +530,16 @@ class TalkController(
         return visible.any { it in blocked }
     }
 
-    /** True when another app is playing reels, video, music, or game audio (excludes Tofu's own USAGE_ASSISTANT TTS). */
+    /** True when another app is playing reels, video, music, or game audio (excludes Tofu's own TTS playback). */
     private fun isMediaPlaybackActive(): Boolean {
-        val externalConfig = runCatching {
+        if (speaker.playingAudio.value || isSpeaking()) return false
+        if (audio.isMusicActive) return true
+        return runCatching {
             audio.activePlaybackConfigurations.any { cfg ->
                 val usage = cfg.audioAttributes.usage
                 usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_GAME
             }
         }.getOrDefault(false)
-        if (externalConfig) return true
-        return !speaker.playingAudio.value && !isSpeaking() && audio.isMusicActive
     }
 
     private fun recentReplyForEchoCheck(): String {

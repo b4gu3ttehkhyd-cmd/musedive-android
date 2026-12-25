@@ -8,7 +8,6 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
-import android.media.PlaybackParams
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -67,7 +66,12 @@ class ReplySpeaker(private val context: Context) {
 
     private val audio = context.getSystemService(AudioManager::class.java)
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).build())
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build(),
+        )
         .build()
 
     @Volatile private var activePlayer: MediaPlayer? = null
@@ -195,12 +199,20 @@ class ReplySpeaker(private val context: Context) {
                         val isJapanese = JAPANESE.containsMatchIn(chunk)
                         var playedNeural = false
                         if (mode != AppPrefs.VOICE_SYSTEM && !isJapanese) {
-                            val neural = if (prefetched != null) {
+                            var neural = if (prefetched != null) {
                                 val res = prefetched.await()
                                 prefetched = null
                                 res
                             } else {
                                 withContext(Dispatchers.Default) {
+                                    if (generation.get() != expectedGen) return@withContext null
+                                    synthesizeOnDevice(chunk, mode, preset, 1.0f)
+                                }
+                            }
+                            if (generation.get() != expectedGen) return@coroutineScope
+                            // Guard against Supertonic's occasional silent/half-silent noise seed by retrying once.
+                            if (neural != null && !hasAudibleSpeech(neural.first.pcm16, chunk)) {
+                                neural = withContext(Dispatchers.Default) {
                                     if (generation.get() != expectedGen) return@withContext null
                                     synthesizeOnDevice(chunk, mode, preset, 1.0f)
                                 }
@@ -216,7 +228,7 @@ class ReplySpeaker(private val context: Context) {
                                     }
                                 }
                             }
-                            if (neural != null && neural.first.pcm16.isNotEmpty()) {
+                            if (neural != null && hasAudibleSpeech(neural.first.pcm16, chunk)) {
                                 playedNeural = playPcm(neural.first, pitch, speed, neural.second, expectedGen)
                             }
                         } else {
@@ -232,6 +244,19 @@ class ReplySpeaker(private val context: Context) {
                 }
             }
         }
+    }
+
+    private fun hasAudibleSpeech(pcm: ShortArray, text: String): Boolean {
+        if (pcm.size < 1600) return false
+        val overallRms = gg.neighbor.musedive.tofu.ContinuousVad.rms(pcm)
+        if (overallRms < 180.0) return false
+        // Catch degenerate Supertonic seeds where a multi-word sentence drops to dead silence partway through.
+        if (text.length >= 25 && pcm.size >= 44100) {
+            val tailStart = (pcm.size * 6) / 10
+            val tailRms = gg.neighbor.musedive.tofu.ContinuousVad.rms(pcm.copyOfRange(tailStart, pcm.size))
+            if (tailRms < 90.0) return false
+        }
+        return true
     }
 
     private fun synthesizeOnDevice(
@@ -312,8 +337,8 @@ class ReplySpeaker(private val context: Context) {
 
     /**
      * Plays synthesized PCM via Android's MediaPlayer on a temp WAV file with 300ms trailing silence.
-     * MediaPlayer drains the full AudioFlinger/Sonic/HAL pipeline before firing OnCompletionListener,
-     * eliminating AudioTrack MODE_STREAM / PlaybackParams tail clipping.
+     * Uses USAGE_MEDIA + CONTENT_TYPE_SPEECH so Samsung One UI always routes to the primary speaker/headset
+     * media mixer without ducking/silencing when the mic is active, and waits for OnCompletionListener.
      */
     private suspend fun playPcm(
         audioData: SynthesizedAudio,
@@ -342,7 +367,7 @@ class ReplySpeaker(private val context: Context) {
         try {
             mp.setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build(),
             )
@@ -359,14 +384,15 @@ class ReplySpeaker(private val context: Context) {
             val safePitch = pitch.coerceIn(AppPrefs.MIN_PITCH, AppPrefs.MAX_PITCH)
             val safeSpeed = playbackSpeed.coerceIn(AppPrefs.MIN_SPEED, AppPrefs.MAX_SPEED)
             val needsParams = kotlin.math.abs(safePitch - 1.0f) > 0.01f || kotlin.math.abs(safeSpeed - 1.0f) > 0.01f
+            mp.setVolume(1.0f, 1.0f)
             _playingAudio.value = true
+            mp.start()
             if (needsParams) {
                 runCatching {
-                    mp.playbackParams = PlaybackParams().setPitch(safePitch).setSpeed(safeSpeed)
+                    mp.playbackParams = mp.playbackParams.setPitch(safePitch).setSpeed(safeSpeed)
                 }
             }
             if (generation.get() != expectedGen) return@withContext true
-            if (!mp.isPlaying) mp.start()
 
             val expectedMs = ((totalFrames.toDouble() * 1000.0) / (audioData.sampleRate * safeSpeed)).toLong()
             val timeoutMs = (expectedMs + 5000L).coerceIn(5000L, 60_000L)

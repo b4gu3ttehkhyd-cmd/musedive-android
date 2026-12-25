@@ -114,11 +114,10 @@ class VoiceRecorder(private val context: Context) {
         val rate = MuseVoiceNote.RATE
         val block = rate / 10 // 100 ms chunks
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val source = if (useEchoCancellation) {
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION
-        } else {
-            MediaRecorder.AudioSource.VOICE_RECOGNITION
-        }
+        // Use VOICE_RECOGNITION instead of VOICE_COMMUNICATION so opening the mic while Tofu speaks
+        // never triggers Samsung's VoIP/SCO audio route switch (which silences MediaPlayer/AudioTrack mid-reply).
+        // Still attach hardware AcousticEchoCanceler and NoiseSuppressor when the device exposes them.
+        val source = MediaRecorder.AudioSource.VOICE_RECOGNITION
         val recorder = runCatching {
             AudioRecord(
                 source,
