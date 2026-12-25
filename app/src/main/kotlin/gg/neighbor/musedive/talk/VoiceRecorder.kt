@@ -198,15 +198,21 @@ class VoiceRecorder(private val context: Context) {
                     }
                     is gg.neighbor.musedive.tofu.ContinuousVad.Event.UtteranceReady -> {
                         onLevel(0f)
+                        val tappedSend = finishContinuous
+                        if (tappedSend) finishContinuous = false
                         val duringMedia = ev.duringMedia || isMediaPlaying()
                         if (gg.neighbor.musedive.tofu.ContinuousVad.containsRealSpeech(
                                 pcm = ev.pcm,
                                 sampleRate = rate,
-                                strictBackground = true,
-                                duringMedia = duringMedia,
+                                strictBackground = !tappedSend,
+                                duringMedia = if (tappedSend) false else duringMedia,
                             )
                         ) {
-                            return@withContext CapturedUtterance(ev.pcm, duringMedia)
+                            return@withContext CapturedUtterance(
+                                pcm = ev.pcm,
+                                duringMedia = duringMedia,
+                                userRequestedSend = tappedSend,
+                            )
                         }
                         if (speechNotified) {
                             speechNotified = false

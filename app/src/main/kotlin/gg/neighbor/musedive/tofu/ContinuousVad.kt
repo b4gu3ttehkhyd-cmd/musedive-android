@@ -180,12 +180,23 @@ class ContinuousVad(
                 // so it cannot decay to room quiet right before the next TTS sentence starts playing.
                 if (!assistantTalking || assistantAudioNow) {
                     val alpha = when {
-                        seenSamples < warmupSamples -> 0.25
+                        seenSamples < warmupSamples -> 0.20
                         protectedAudio -> 0.14
                         else -> 0.06
                     }
-                    val maxFloor = if (protectedAudio) PROTECTED_MAX_NOISE_FLOOR else MAX_NOISE_FLOOR
-                    noiseFloor = (noiseFloor * (1.0 - alpha) + rms * alpha).coerceIn(MIN_NOISE_FLOOR, maxFloor)
+                    // Cap noise-floor learning during warmup so speaking right as the mic opens never
+                    // poisons noiseFloor and locks out the rest of the user's sentence.
+                    val maxFloor = when {
+                        protectedAudio -> PROTECTED_MAX_NOISE_FLOOR
+                        seenSamples < warmupSamples -> WARMUP_MAX_NOISE_FLOOR
+                        else -> MAX_NOISE_FLOOR
+                    }
+                    val sampleRms = if (!protectedAudio && seenSamples < warmupSamples) {
+                        rms.coerceAtMost(WARMUP_MAX_NOISE_FLOOR)
+                    } else {
+                        rms
+                    }
+                    noiseFloor = (noiseFloor * (1.0 - alpha) + sampleRms * alpha).coerceIn(MIN_NOISE_FLOOR, maxFloor)
                 }
                 // Never stash mic warmup frames in pre-roll so past/startup audio cannot leak into the clip.
                 if (seenSamples >= effectiveWarmup && !inAecSettle) {
@@ -262,34 +273,35 @@ class ContinuousVad(
     }
 
     companion object {
-        private const val INITIAL_NOISE_RMS = 180.0
+        private const val INITIAL_NOISE_RMS = 160.0
         private const val INITIAL_ASSISTANT_ECHO_RMS = 900.0
-        private const val MIN_NOISE_FLOOR = 80.0
-        private const val MAX_NOISE_FLOOR = 900.0
+        private const val MIN_NOISE_FLOOR = 70.0
+        private const val WARMUP_MAX_NOISE_FLOOR = 280.0
+        private const val MAX_NOISE_FLOOR = 650.0
         private const val PROTECTED_MAX_NOISE_FLOOR = 1600.0
         private const val MAX_ASSISTANT_ECHO_FLOOR = 12_000.0
-        private const val MIN_SPEECH_RMS = 380.0
-        private const val MAX_SPEECH_RMS = 1800.0
-        private const val MEDIA_MIN_RMS = 750.0
-        private const val MEDIA_MAX_RMS = 2400.0
+        private const val MIN_SPEECH_RMS = 320.0
+        private const val MAX_SPEECH_RMS = 1400.0
+        private const val MEDIA_MIN_RMS = 700.0
+        private const val MEDIA_MAX_RMS = 2200.0
         private const val BARGE_IN_MIN_RMS = 2200.0
         private const val BARGE_IN_MAX_RMS = 18_000.0
         private const val MAX_LEVEL_RMS = 3500.0
-        private const val SPEECH_RATIO = 2.6
-        private const val MEDIA_RATIO = 3.0
+        private const val SPEECH_RATIO = 2.4
+        private const val MEDIA_RATIO = 2.9
         private const val BARGE_IN_RATIO = 4.0
         private const val BARGE_IN_ECHO_RATIO = 2.4
         private const val MIN_SPEECH_ZCR = 0.015
-        private const val MAX_SPEECH_ZCR = 0.36
-        private const val WARMUP_MS = 300
+        private const val MAX_SPEECH_ZCR = 0.38
+        private const val WARMUP_MS = 150
         private const val BARGE_IN_WARMUP_MS = 450
         private const val PRE_ROLL_MS = 300
-        private const val MIN_SPEECH_MS = 320
-        private const val MIN_FLUSH_SPEECH_MS = 200
-        private const val MEDIA_CONFIRM_MS = 320
+        private const val MIN_SPEECH_MS = 250
+        private const val MIN_FLUSH_SPEECH_MS = 150
+        private const val MEDIA_CONFIRM_MS = 300
         private const val BARGE_IN_CONFIRM_MS = 400
         private const val PROTECTED_DROP_SILENCE_MS = 220
-        private const val END_SILENCE_MS = 900
+        private const val END_SILENCE_MS = 850
         private const val MAX_UTTERANCE_MS = 15_000
 
         fun rms(samples: ShortArray): Double {
@@ -342,16 +354,16 @@ class ContinuousVad(
             val baseline = sortedRms[(frameCount * 2) / 10].coerceIn(MIN_NOISE_FLOOR, maxFloor)
 
             val ratio = when {
-                duringMedia -> 2.8
-                strictBackground -> 2.4
-                else -> 2.3
+                duringMedia -> 2.7
+                strictBackground -> 2.2
+                else -> 1.9
             }
             val minThresh = when {
-                duringMedia -> 680.0
-                strictBackground -> 380.0
-                else -> 360.0
+                duringMedia -> 640.0
+                strictBackground -> 320.0
+                else -> 260.0
             }
-            val maxThresh = if (duringMedia) 2400.0 else 1800.0
+            val maxThresh = if (duringMedia) 2200.0 else 1400.0
             val threshold = (baseline * ratio).coerceIn(minThresh, maxThresh)
 
             var voiceFrames = 0
@@ -377,14 +389,14 @@ class ContinuousVad(
                 else -> 1
             }
             val minPeak = when {
-                duringMedia -> 950.0
-                strictBackground -> 580.0
-                else -> 520.0
+                duringMedia -> 880.0
+                strictBackground -> 460.0
+                else -> 320.0
             }
             val minPeakRatio = when {
-                duringMedia -> 2.7
-                strictBackground -> 2.4
-                else -> 2.0
+                duringMedia -> 2.5
+                strictBackground -> 2.1
+                else -> 1.8
             }
             return voiceFrames >= minFrames &&
                 maxConsecutive >= minConsecutive &&

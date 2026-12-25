@@ -55,7 +55,8 @@ class SpeechGate(private val context: Context) {
         if (SystemClock.uptimeMillis() < backoffUntilMs) return true
 
         val trimmed = trimSilenceForAsr(pcm)
-        return when (verifySilentlyOnDevice(trimmed, mediaPlaying, recentReply)) {
+        val strongNearField = !mediaPlaying && isStrongNearFieldSpeech(trimmed)
+        return when (verifySilentlyOnDevice(trimmed, mediaPlaying, recentReply, strongNearField)) {
             PipeVerdict.ALLOW -> {
                 everGotResult = true
                 unsupportedStreak = 0
@@ -79,6 +80,7 @@ class SpeechGate(private val context: Context) {
         pcm: ShortArray,
         mediaPlaying: Boolean,
         recentReply: String,
+        strongNearField: Boolean,
     ): PipeVerdict = coroutineScope {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return@coroutineScope PipeVerdict.UNAVAILABLE
         val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
@@ -156,19 +158,17 @@ class SpeechGate(private val context: Context) {
                             return
                         }
                         val res = when (error) {
-                            SpeechRecognizer.ERROR_NO_MATCH -> {
-                                // If on-device pipe has proven it works OR media is playing, drop unrecognized noise.
-                                // If OEM EXTRA_AUDIO_SOURCE has never returned any result yet, fail open after 2 strikes
-                                // so hands-free doesn't silently swallow real speech.
-                                if (everGotResult || mediaPlaying || unsupportedStreak == 0) {
-                                    if (!everGotResult) unsupportedStreak++
-                                    PipeVerdict.DROP
-                                } else {
-                                    PipeVerdict.UNAVAILABLE
-                                }
-                            }
+                            SpeechRecognizer.ERROR_NO_MATCH,
                             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                                if (everGotResult) PipeVerdict.DROP else PipeVerdict.UNAVAILABLE
+                                // When media is playing, drop unrecognized audio; when quiet and the user spoke
+                                // clearly right at the tablet (strongNearField), let Muse's Whisper handle it
+                                // instead of Android's smaller on-device ASR silently eating real messages.
+                                when {
+                                    mediaPlaying -> PipeVerdict.DROP
+                                    strongNearField -> PipeVerdict.ALLOW
+                                    !everGotResult -> PipeVerdict.UNAVAILABLE
+                                    else -> PipeVerdict.DROP
+                                }
                             }
                             else -> PipeVerdict.UNAVAILABLE
                         }
@@ -202,7 +202,7 @@ class SpeechGate(private val context: Context) {
         }
     }
 
-    /** Trims long leading/trailing silence (keeping 150ms margins) so on-device ASR doesn't time out on trailing quiet. */
+    /** Trims long leading/trailing silence (keeping 200ms margins) so on-device ASR doesn't time out on trailing quiet. */
     private fun trimSilenceForAsr(pcm: ShortArray): ShortArray {
         val frame = SAMPLE_RATE / 20 // 50ms
         if (pcm.size <= frame * 8) return pcm
@@ -212,15 +212,33 @@ class SpeechGate(private val context: Context) {
         var last = -1
         for (i in 0 until count) {
             pcm.copyInto(slice, 0, i * frame, (i + 1) * frame)
-            if (ContinuousVad.rms(slice) >= 260.0) {
+            if (ContinuousVad.rms(slice) >= 200.0) {
                 if (first < 0) first = i
                 last = i
             }
         }
         if (first < 0) return pcm
-        val start = ((first - 3).coerceAtLeast(0)) * frame
+        val start = ((first - 4).coerceAtLeast(0)) * frame
         val end = (((last + 4).coerceAtMost(count)) * frame).coerceAtMost(pcm.size)
         return if (end > start) pcm.copyOfRange(start, end) else pcm
+    }
+
+    /** True when the clip has clear, sustained near-field speech energy (not faint background chatter). */
+    private fun isStrongNearFieldSpeech(pcm: ShortArray): Boolean {
+        val frameSize = SAMPLE_RATE / 10 // 100ms
+        if (pcm.size < frameSize * 3) return false
+        val count = pcm.size / frameSize
+        val slice = ShortArray(frameSize)
+        var strongFrames = 0
+        var peak = 0.0
+        for (i in 0 until count) {
+            pcm.copyInto(slice, 0, i * frameSize, (i + 1) * frameSize)
+            val r = ContinuousVad.rms(slice)
+            val z = ContinuousVad.zcr(slice)
+            if (r > peak) peak = r
+            if (r >= 520.0 && z in 0.015..0.38) strongFrames++
+        }
+        return strongFrames >= 3 && peak >= 750.0
     }
 
     companion object {
@@ -229,8 +247,8 @@ class SpeechGate(private val context: Context) {
         private const val MAX_UNSUPPORTED_STREAK = 2
         private const val UNAVAILABLE_BACKOFF_MS = 60_000L
 
-        private const val MIN_CONFIDENCE_NORMAL = 0.55f
-        private const val MIN_CONFIDENCE_MEDIA = 0.72f
+        private const val MIN_CONFIDENCE_NORMAL = 0.35f
+        private const val MIN_CONFIDENCE_MEDIA = 0.60f
 
         private val BLOCKED_FILLERS = setOf(
             "gracias",

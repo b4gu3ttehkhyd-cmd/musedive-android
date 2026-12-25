@@ -609,7 +609,7 @@ class TalkController(
         const val PRESS_DEBOUNCE_MS = 400L
         const val MIN_MANUAL_SEND_MS = 450L
         const val WAKE_CHIME_SETTLE_MS = 450L
-        const val POST_SPEECH_COOLDOWN_MS = 650L
+        const val POST_SPEECH_COOLDOWN_MS = 300L
         const val ECHO_REPLY_WINDOW_MS = 20_000L
         /** Quiet inactivity timeout before returning from active hands-free chat to "hey Tofu" standby. */
         const val CONVERSATION_IDLE_TIMEOUT_MS = 45_000L
