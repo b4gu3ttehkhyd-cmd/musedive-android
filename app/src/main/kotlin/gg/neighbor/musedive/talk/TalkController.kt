@@ -22,6 +22,7 @@ import gg.neighbor.musedive.cue.Tones
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
 import gg.neighbor.musedive.tofu.ControlSpeechPolicy
+import gg.neighbor.musedive.tofu.SpeechGate
 import gg.neighbor.musedive.tofu.WakePhraseListener
 import gg.neighbor.musedive.tofu.WakeSensitivity
 import java.util.UUID
@@ -40,7 +41,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * - Optional continuous hands-free conversation mode:
  *   - With wake phrase ON: waits in WAKE_STANDBY for "hey Tofu", then enters active hands-free conversation
  *     where Jeffrey can speak follow-ups without repeating "hey Tofu" until paused/muted/stopped or 45s of quiet.
- *   - With wake phrase OFF: listens directly with VAD.
+ *   - With wake phrase OFF: listens directly with AEC, media-aware VAD, and on-device SpeechGate verification.
  *   - Barge-in: while Tofu is speaking in hands-free mode, keeps listening with hardware AEC; as soon as Jeffrey
  *     speaks, cuts TTS off immediately, discards the rest of that reply, and sends what he said without repeating.
  *   - Tapping Tofu or Stop/Interrupt while she is speaking cuts her off instantly and goes right back to listening.
@@ -59,6 +60,7 @@ class TalkController(
     private val phone = AccessibilityPhone(context)
     private val recorder = VoiceRecorder(context)
     private val wakeListener = WakePhraseListener(context)
+    private val speechGate = SpeechGate(context)
     val speaker = ReplySpeaker(context)
     private val audio = context.getSystemService(AudioManager::class.java)
     private val listenFocus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
@@ -78,6 +80,7 @@ class TalkController(
     @Volatile private var manualListenStartedMs = 0L
     @Volatile private var lastPressMs = 0L
     @Volatile private var wakeUnavailableNotified = false
+    @Volatile private var lastReplySpokenMs = 0L
 
     init {
         startContinuousWatcher()
@@ -247,11 +250,15 @@ class TalkController(
     private fun startContinuousWatcher() {
         continuousJob?.cancel()
         continuousJob = scope.launch {
-            var pendingPcm: ShortArray? = null
+            var pendingUtterance: VoiceRecorder.CapturedUtterance? = null
+            var pendingSkipGate = false
             while (isActive) {
-                val pcmToSend: ShortArray? = if (pendingPcm != null) {
-                    val queued = pendingPcm
-                    pendingPcm = null
+                var skipGate = false
+                val utteranceToSend: VoiceRecorder.CapturedUtterance? = if (pendingUtterance != null) {
+                    val queued = pendingUtterance
+                    skipGate = pendingSkipGate
+                    pendingUtterance = null
+                    pendingSkipGate = false
                     queued
                 } else {
                     val gate = evaluateContinuousGate()
@@ -261,7 +268,7 @@ class TalkController(
                             val wake = wakeListener.awaitWakePhrase(
                                 sensitivity = { WakeSensitivity.fromPref(prefs.wakeSensitivity.value) },
                                 shouldContinue = { evaluateContinuousGate() == ContinuousState.WAKE_STANDBY },
-                                recentReply = { status.reply.value },
+                                recentReply = { recentReplyForEchoCheck() },
                                 onLevel = { level -> status.micLevel.value = level },
                             )
                             when (wake) {
@@ -272,7 +279,8 @@ class TalkController(
                                     status.continuousState.value = ContinuousState.LISTENING
                                     Tones.listen()
                                     if (wake.followUpPcm != null) {
-                                        wake.followUpPcm
+                                        skipGate = true
+                                        VoiceRecorder.CapturedUtterance(wake.followUpPcm, duringMedia = false)
                                     } else {
                                         // Let the single wake chime finish completely before opening active listening.
                                         delay(WAKE_CHIME_SETTLE_MS)
@@ -300,7 +308,11 @@ class TalkController(
                             interruptedToListen = false
                             var speechDetected = false
                             var timedOutQuietly = false
-                            val pcm = recorder.listenContinuous(
+                            val captured = recorder.listenContinuous(
+                                useEchoCancellation = true,
+                                isAssistantSpeaking = { speaker.playingAudio.value || isSpeaking() },
+                                isMediaPlaying = { isMediaPlaybackActive() },
+                                isChimePlaying = { Tones.isRecentlyPlaying() },
                                 shouldContinue = {
                                     if (evaluateContinuousGate() != ContinuousState.LISTENING) return@listenContinuous false
                                     if (prefs.wakePhraseEnabled.value && !wakeUnavailableNotified && !speechDetected) {
@@ -328,14 +340,14 @@ class TalkController(
                                 }
                                 continue
                             }
-                            if (pcm == null || pcm.isEmpty()) {
+                            if (captured == null || captured.pcm.isEmpty()) {
                                 if (!manualTurnActive && status.talk.value == TalkPhase.LISTENING) {
                                     status.talk.value = TalkPhase.IDLE
                                 }
                                 delay(CONTINUOUS_POLL_MS)
                                 continue
                             }
-                            pcm
+                            captured
                         }
                         else -> {
                             status.micLevel.value = 0f
@@ -345,10 +357,25 @@ class TalkController(
                     }
                 }
 
-                if (pcmToSend == null || pcmToSend.isEmpty()) continue
+                if (utteranceToSend == null || utteranceToSend.pcm.isEmpty()) continue
                 if (!canListenForBargeIn()) {
                     if (!manualTurnActive) status.talk.value = TalkPhase.IDLE
                     continue
+                }
+
+                if (!skipGate) {
+                    val mediaNow = utteranceToSend.duringMedia || isMediaPlaybackActive()
+                    val accepted = speechGate.shouldSend(
+                        pcm = utteranceToSend.pcm,
+                        mediaPlaying = mediaNow,
+                        recentReply = recentReplyForEchoCheck(),
+                    )
+                    if (!accepted) {
+                        if (!manualTurnActive && status.talk.value == TalkPhase.LISTENING) {
+                            status.talk.value = TalkPhase.IDLE
+                        }
+                        continue
+                    }
                 }
 
                 val live = session()?.takeIf { it.isRegistered }
@@ -365,7 +392,7 @@ class TalkController(
                 activeTurnJob?.cancel()
                 val replyJob = scope.launch {
                     try {
-                        sendAndSpeak(id, speakGen, live, node, chat, pcmToSend)
+                        sendAndSpeak(id, speakGen, live, node, chat, utteranceToSend.pcm)
                     } finally {
                         if (turns.get() == id) {
                             status.talk.value = TalkPhase.IDLE
@@ -391,9 +418,11 @@ class TalkController(
                     delay(BARGE_IN_AUDIO_SETTLE_MS)
                     if (!replyJob.isActive || !speaker.playingAudio.value || !canListenForBargeIn()) continue
                     status.continuousState.value = ContinuousState.LISTENING
-                    val bargePcm = recorder.listenContinuous(
+                    val bargeCaptured = recorder.listenContinuous(
                         useEchoCancellation = true,
                         isAssistantSpeaking = { speaker.playingAudio.value || isSpeaking() },
+                        isMediaPlaying = { isMediaPlaybackActive() },
+                        isChimePlaying = { Tones.isRecentlyPlaying() },
                         shouldContinue = {
                             canListenForBargeIn() && (replyJob.isActive || bargeInTriggered)
                         },
@@ -405,8 +434,9 @@ class TalkController(
                             }
                         },
                     )
-                    if (bargeInTriggered && bargePcm != null && bargePcm.isNotEmpty() && canListenForBargeIn()) {
-                        pendingPcm = bargePcm
+                    if (bargeInTriggered && bargeCaptured != null && bargeCaptured.pcm.isNotEmpty() && canListenForBargeIn()) {
+                        pendingUtterance = bargeCaptured
+                        pendingSkipGate = false
                         break
                     }
                     if (bargeInTriggered) {
@@ -419,7 +449,7 @@ class TalkController(
                 }
 
                 if (activeTurnJob === replyJob) activeTurnJob = null
-                if (pendingPcm == null && !interruptedToListen && !bargeInTriggered) {
+                if (pendingUtterance == null && !interruptedToListen && !bargeInTriggered) {
                     lastConversationActivityMs = SystemClock.uptimeMillis()
                     delay(POST_SPEECH_COOLDOWN_MS)
                 }
@@ -481,6 +511,24 @@ class TalkController(
         return visible.any { it in blocked }
     }
 
+    /** True when another app is playing reels, video, music, or game audio (excludes Tofu's own USAGE_ASSISTANT TTS). */
+    private fun isMediaPlaybackActive(): Boolean {
+        val externalConfig = runCatching {
+            audio.activePlaybackConfigurations.any { cfg ->
+                val usage = cfg.audioAttributes.usage
+                usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_GAME
+            }
+        }.getOrDefault(false)
+        if (externalConfig) return true
+        return !speaker.playingAudio.value && !isSpeaking() && audio.isMusicActive
+    }
+
+    private fun recentReplyForEchoCheck(): String {
+        val last = lastReplySpokenMs
+        if (last <= 0L || SystemClock.uptimeMillis() - last > ECHO_REPLY_WINDOW_MS) return ""
+        return status.reply.value
+    }
+
     private suspend fun sendAndSpeak(
         id: Int,
         speakGen: Int,
@@ -514,6 +562,7 @@ class TalkController(
                 )
                 if (shouldSpeak) {
                     spokeAnyReply = true
+                    lastReplySpokenMs = SystemClock.uptimeMillis()
                     status.talk.value = TalkPhase.ANSWERING
                     speaker.enqueue(scope, text, currentTurnSpeakGen)
                 }
@@ -524,6 +573,7 @@ class TalkController(
         if (!spokeAnyReply) return
         // Wait accurately until every queued sentence finishes playing (or until interrupted).
         speaker.awaitIdle(currentTurnSpeakGen)
+        lastReplySpokenMs = SystemClock.uptimeMillis()
     }
 
     private fun tell(message: Int) {
@@ -540,7 +590,8 @@ class TalkController(
         const val PRESS_DEBOUNCE_MS = 450L
         const val MIN_MANUAL_SEND_MS = 600L
         const val WAKE_CHIME_SETTLE_MS = 450L
-        const val POST_SPEECH_COOLDOWN_MS = 500L
+        const val POST_SPEECH_COOLDOWN_MS = 650L
+        const val ECHO_REPLY_WINDOW_MS = 20_000L
         /** Quiet inactivity timeout before returning from active hands-free chat to "hey Tofu" standby. */
         const val CONVERSATION_IDLE_TIMEOUT_MS = 45_000L
     }

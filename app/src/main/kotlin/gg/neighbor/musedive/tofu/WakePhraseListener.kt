@@ -171,6 +171,12 @@ class WakePhraseListener(private val context: Context) {
                 if (n <= 0) break
                 val chunk = buf.copyOf(n)
                 seenSamples += n
+                if (gg.neighbor.musedive.cue.Tones.isRecentlyPlaying() && !inSpeech) {
+                    preRoll.clear()
+                    preRollSamples = 0
+                    onLevel(0f)
+                    continue
+                }
                 val rms = ContinuousVad.rms(chunk)
                 val zcr = ContinuousVad.zcr(chunk)
                 val threshold = (noiseFloor * 2.5).coerceIn(360.0, 1800.0)
@@ -190,10 +196,12 @@ class WakePhraseListener(private val context: Context) {
                     } else {
                         val alpha = if (seenSamples < SAMPLE_RATE / 4) 0.25 else 0.06
                         noiseFloor = (noiseFloor * (1.0 - alpha) + rms * alpha).coerceIn(80.0, 900.0)
-                        preRoll.addLast(chunk)
-                        preRollSamples += n
-                        while (preRollSamples > SAMPLE_RATE * 2 / 5 && preRoll.size > 1) {
-                            preRollSamples -= preRoll.removeFirst().size
+                        if (seenSamples >= SAMPLE_RATE / 4) {
+                            preRoll.addLast(chunk)
+                            preRollSamples += n
+                            while (preRollSamples > SAMPLE_RATE * 3 / 10 && preRoll.size > 1) {
+                                preRollSamples -= preRoll.removeFirst().size
+                            }
                         }
                         onLevel(level * 0.2f)
                     }
