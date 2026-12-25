@@ -110,9 +110,10 @@ internal class MuseCompanion(private val service: PilotAccessibilityService) : V
         contentDescription = service.getString(when {
             peeking -> R.string.avatar_show
             phase == TalkPhase.LISTENING -> R.string.home_send
+            phase == TalkPhase.ANSWERING -> R.string.action_interrupt
             else -> R.string.home_talk
         })
-        params.flags = flagsBase or if (working) Params.FLAG_NOT_TOUCHABLE else 0
+        params.flags = flagsBase or if (working && phase != TalkPhase.ANSWERING) Params.FLAG_NOT_TOUCHABLE else 0
         params.width = dp(if (active) 124 else if (peeking) 48 else 84)
         params.height = params.width
         place()

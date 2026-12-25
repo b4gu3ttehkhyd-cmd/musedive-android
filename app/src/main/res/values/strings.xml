@@ -24,6 +24,7 @@
     <string name="action_resume">Resume</string>
     <string name="action_mute">Mute mic</string>
     <string name="action_unmute">Unmute</string>
+    <string name="action_interrupt">Interrupt</string>
     <string name="action_stop">Stop</string>
     <string name="action_quit">Quit</string>
 

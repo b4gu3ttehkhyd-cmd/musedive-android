@@ -6,12 +6,20 @@ package gg.neighbor.musedive.tofu
 import kotlin.math.sqrt
 
 /**
- * Pure Voice Activity Detector for continuous hands-free listening.
+ * Pure Voice Activity Detector for continuous hands-free listening and barge-in.
  * Uses adaptive ambient noise floor + RMS energy + speech-band zero-crossing rate (ZCR)
  * with a pre-speech ring buffer so first words are not clipped and silence/taps/background hum
  * are never sent as voice notes.
+ *
+ * When [isAssistantSpeaking] returns true (barge-in while Tofu is replying with hardware AEC),
+ * it applies a stricter energy threshold and requires sustained speech before signaling
+ * [Event.SpeechActive] so residual speaker bleed does not self-interrupt, then seamlessly
+ * captures the rest of the user's utterance once TTS is cut off.
  */
-class ContinuousVad(private val sampleRate: Int = 16000) {
+class ContinuousVad(
+    private val sampleRate: Int = 16000,
+    private val isAssistantSpeaking: () -> Boolean = { false },
+) {
     sealed class Event {
         data class Idle(val level: Float) : Event()
         data class SpeechActive(val level: Float) : Event()
@@ -20,6 +28,7 @@ class ContinuousVad(private val sampleRate: Int = 16000) {
 
     private val preRollLimit = (sampleRate * PRE_ROLL_MS / 1000).coerceAtLeast(1)
     private val minSpeechSamples = (sampleRate * MIN_SPEECH_MS / 1000).coerceAtLeast(1)
+    private val bargeInConfirmSamples = (sampleRate * BARGE_IN_CONFIRM_MS / 1000).coerceAtLeast(1)
     private val endSilenceSamples = (sampleRate * END_SILENCE_MS / 1000).coerceAtLeast(1)
     private val maxUtteranceSamples = (sampleRate * MAX_UTTERANCE_MS / 1000).coerceAtLeast(1)
     private val warmupSamples = (sampleRate * WARMUP_MS / 1000).coerceAtLeast(1)
@@ -31,6 +40,8 @@ class ContinuousVad(private val sampleRate: Int = 16000) {
 
     private var inSpeech = false
     private var confirmedSpeech = false
+    private var startedDuringPlayback = false
+    private var bargeInNotified = false
     private var speechSamples = 0
     private var silenceSamples = 0
     private var utteranceSamples = 0
@@ -41,6 +52,8 @@ class ContinuousVad(private val sampleRate: Int = 16000) {
         preRollCount = 0
         inSpeech = false
         confirmedSpeech = false
+        startedDuringPlayback = false
+        bargeInNotified = false
         speechSamples = 0
         silenceSamples = 0
         utteranceSamples = 0
@@ -52,11 +65,16 @@ class ContinuousVad(private val sampleRate: Int = 16000) {
         seenSamples += chunk.size
         val rms = rms(chunk)
         val zcr = zcr(chunk)
+        val assistantTalking = isAssistantSpeaking()
         val level = ((rms - noiseFloor) / (MAX_LEVEL_RMS - noiseFloor).coerceAtLeast(400.0))
             .toFloat()
             .coerceIn(0f, 1f)
 
-        val threshold = (noiseFloor * SPEECH_RATIO).coerceIn(MIN_SPEECH_RMS, MAX_SPEECH_RMS)
+        val threshold = if (assistantTalking) {
+            (noiseFloor * BARGE_IN_RATIO).coerceIn(BARGE_IN_MIN_RMS, BARGE_IN_MAX_RMS)
+        } else {
+            (noiseFloor * SPEECH_RATIO).coerceIn(MIN_SPEECH_RMS, MAX_SPEECH_RMS)
+        }
         val isVoiceFrame = seenSamples >= warmupSamples &&
             rms >= threshold &&
             zcr in MIN_SPEECH_ZCR..MAX_SPEECH_ZCR
@@ -64,6 +82,8 @@ class ContinuousVad(private val sampleRate: Int = 16000) {
         if (!inSpeech) {
             if (isVoiceFrame) {
                 inSpeech = true
+                startedDuringPlayback = assistantTalking
+                bargeInNotified = !assistantTalking
                 confirmedSpeech = false
                 speechSamples = chunk.size
                 silenceSamples = 0
@@ -72,11 +92,20 @@ class ContinuousVad(private val sampleRate: Int = 16000) {
                 captured += chunk.copyOf()
                 utteranceSamples = preRollCount + chunk.size
                 if (speechSamples >= minSpeechSamples) confirmedSpeech = true
+                if (startedDuringPlayback) {
+                    if (speechSamples >= bargeInConfirmSamples) {
+                        bargeInNotified = true
+                        return Event.SpeechActive(level)
+                    }
+                    // Wait for sustained voice before interrupting Tofu's reply.
+                    return Event.Idle(level * 0.5f)
+                }
                 return Event.SpeechActive(level)
             } else {
                 // Adapt noise floor smoothly from non-speech frames.
-                val alpha = if (seenSamples < warmupSamples) 0.25 else 0.06
-                noiseFloor = (noiseFloor * (1.0 - alpha) + rms * alpha).coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
+                val alpha = if (seenSamples < warmupSamples) 0.25 else if (assistantTalking) 0.12 else 0.06
+                val maxFloor = if (assistantTalking) BARGE_IN_MAX_NOISE_FLOOR else MAX_NOISE_FLOOR
+                noiseFloor = (noiseFloor * (1.0 - alpha) + rms * alpha).coerceIn(MIN_NOISE_FLOOR, maxFloor)
                 pushPreRoll(chunk.copyOf())
                 return Event.Idle(level * 0.4f)
             }
@@ -90,14 +119,23 @@ class ContinuousVad(private val sampleRate: Int = 16000) {
             speechSamples += chunk.size
             silenceSamples = 0
             if (speechSamples >= minSpeechSamples) confirmedSpeech = true
+            if (startedDuringPlayback && !bargeInNotified && speechSamples >= bargeInConfirmSamples) {
+                bargeInNotified = true
+            }
         } else {
             silenceSamples += chunk.size
+        }
+
+        // If a brief residual echo spike happened during playback and dropped before confirming barge-in, reset cleanly.
+        if (startedDuringPlayback && !bargeInNotified && silenceSamples >= BARGE_IN_DROP_SILENCE_MS * sampleRate / 1000) {
+            reset()
+            return Event.Idle(0f)
         }
 
         val hitSilence = silenceSamples >= endSilenceSamples
         val hitMax = utteranceSamples >= maxUtteranceSamples
         if (hitSilence || hitMax) {
-            if (!confirmedSpeech) {
+            if (!confirmedSpeech || (startedDuringPlayback && !bargeInNotified)) {
                 // Short tap, knock, or brief noise burst: drop silently.
                 reset()
                 return Event.Idle(0f)
@@ -111,7 +149,7 @@ class ContinuousVad(private val sampleRate: Int = 16000) {
             reset()
             return Event.UtteranceReady(pcm)
         }
-        return Event.SpeechActive(level)
+        return if (bargeInNotified) Event.SpeechActive(level) else Event.Idle(level * 0.5f)
     }
 
     private fun pushPreRoll(chunk: ShortArray) {
@@ -126,15 +164,21 @@ class ContinuousVad(private val sampleRate: Int = 16000) {
         private const val INITIAL_NOISE_RMS = 180.0
         private const val MIN_NOISE_FLOOR = 80.0
         private const val MAX_NOISE_FLOOR = 900.0
+        private const val BARGE_IN_MAX_NOISE_FLOOR = 1100.0
         private const val MIN_SPEECH_RMS = 380.0
         private const val MAX_SPEECH_RMS = 1800.0
+        private const val BARGE_IN_MIN_RMS = 720.0
+        private const val BARGE_IN_MAX_RMS = 2400.0
         private const val MAX_LEVEL_RMS = 3500.0
         private const val SPEECH_RATIO = 2.6
+        private const val BARGE_IN_RATIO = 3.1
         private const val MIN_SPEECH_ZCR = 0.015
         private const val MAX_SPEECH_ZCR = 0.36
         private const val WARMUP_MS = 250
         private const val PRE_ROLL_MS = 500
         private const val MIN_SPEECH_MS = 350
+        private const val BARGE_IN_CONFIRM_MS = 240
+        private const val BARGE_IN_DROP_SILENCE_MS = 220
         private const val END_SILENCE_MS = 1100
         private const val MAX_UTTERANCE_MS = 18_000
 

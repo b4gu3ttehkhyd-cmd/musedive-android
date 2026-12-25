@@ -109,10 +109,11 @@ class MuseLinkService : Service() {
                 app.prefs.setContinuousMuted(nextMuted)
                 if (nextMuted) talk.stopSpeakingAndTurn()
             }
+            ACTION_INTERRUPT -> talk.interruptAndListen()
             ACTION_STOP_WORK -> {
                 dispatcher.stopAll()
-                talk.stopSpeakingAndTurn()
                 work.stopped()
+                if (talk.isSpeaking()) talk.interruptAndListen() else talk.stopSpeakingAndTurn()
             }
             ACTION_QUIT -> {
                 app.prefs.shouldRun = false
@@ -274,6 +275,7 @@ class MuseLinkService : Service() {
         const val ACTION_PAUSE = "gg.neighbor.musedive.PAUSE"
         const val ACTION_RESUME = "gg.neighbor.musedive.RESUME"
         const val ACTION_TOGGLE_MUTE = "gg.neighbor.musedive.TOGGLE_MUTE"
+        const val ACTION_INTERRUPT = "gg.neighbor.musedive.INTERRUPT"
         const val ACTION_STOP_WORK = "gg.neighbor.musedive.STOP_WORK"
         const val ACTION_QUIT = "gg.neighbor.musedive.QUIT"
         private const val EXTRA_MIC = "microphone"

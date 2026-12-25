@@ -43,6 +43,7 @@ import kotlinx.coroutines.withContext
 class ReplySpeaker(private val context: Context) {
     private val ready = CompletableDeferred<Boolean>()
     private val pending = AtomicInteger(0)
+    private val generation = AtomicInteger(0)
     private val _speaking = MutableStateFlow(false)
     val speaking: StateFlow<Boolean> = _speaking.asStateFlow()
     private val audio = context.getSystemService(AudioManager::class.java)
@@ -51,7 +52,6 @@ class ReplySpeaker(private val context: Context) {
         .build()
 
     @Volatile private var activeTrack: AudioTrack? = null
-    @Volatile private var stopped = false
     private var supertonic: SupertonicEngine? = null
     private var customSupertonic: Pair<String, SupertonicEngine>? = null
     private var customPiper: Pair<String, PiperVitsEngine>? = null
@@ -64,17 +64,37 @@ class ReplySpeaker(private val context: Context) {
     }.apply {
         setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) = Unit
-            override fun onDone(utteranceId: String?) = finished()
+            override fun onDone(utteranceId: String?) = finishedIfCurrent(utteranceId)
             @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) = finished()
-            override fun onStop(utteranceId: String?, interrupted: Boolean) = finished()
+            override fun onError(utteranceId: String?) = finishedIfCurrent(utteranceId)
+            override fun onStop(utteranceId: String?, interrupted: Boolean) = finishedIfCurrent(utteranceId)
         })
     }
 
-    suspend fun speak(reply: String) {
+    private fun finishedIfCurrent(utteranceId: String?) {
+        val gen = utteranceId?.substringAfter("reply-", "")?.substringBefore("-")?.toIntOrNull()
+        if (gen == null || gen == generation.get()) finished()
+    }
+
+    fun currentGeneration(): Int = generation.get()
+
+    /** Cuts off any active TTS playback immediately and invalidates in-flight synthesis from prior turns. */
+    fun interrupt(): Int {
+        val next = generation.incrementAndGet()
+        val track = activeTrack
+        activeTrack = null
+        runCatching { track?.pause() }
+        runCatching { track?.flush() }
+        runCatching { track?.stop() }
+        runCatching { tts.stop() }
+        pending.set(0)
+        idle()
+        return next
+    }
+
+    suspend fun speak(reply: String, expectedGen: Int = generation.get()) {
         val text = FinishNotice.speakable(reply).trim()
-        if (text.isEmpty()) return
-        stopped = false
+        if (text.isEmpty() || generation.get() != expectedGen) return
         val prefs = context.museDive.prefs
         val mode = prefs.voiceMode.value
         val speed = prefs.voiceSpeed.value
@@ -83,20 +103,23 @@ class ReplySpeaker(private val context: Context) {
 
         if (mode != AppPrefs.VOICE_SYSTEM && !isJapanese) {
             val neural = withContext(Dispatchers.Default) {
+                if (generation.get() != expectedGen) return@withContext null
                 synthesizeOnDevice(text, mode, prefs.voicePreset.value, speed)
             }
-            if (neural != null && !stopped) {
-                playPcm(neural.first, pitch, neural.second)
+            if (generation.get() != expectedGen) return
+            if (neural != null) {
+                playPcm(neural.first, pitch, neural.second, expectedGen)
                 return
             }
         }
-        speakSystemFallback(text, isJapanese, speed, pitch)
+        if (generation.get() != expectedGen) return
+        speakSystemFallback(text, isJapanese, speed, pitch, expectedGen)
     }
 
     /** Plays a short cheerful sample with the current voice, speed, and pitch settings (used in Details). */
     suspend fun testPlay() {
-        stop()
-        speak("Hi Jeffrey! I'm Tofu, ready whenever you need me.")
+        val gen = interrupt()
+        speak("Hi Jeffrey! I'm Tofu, ready whenever you need me.", gen)
     }
 
     private fun synthesizeOnDevice(
@@ -177,8 +200,13 @@ class ReplySpeaker(private val context: Context) {
         return SupertonicEngine(SupertonicDownloader.modelDir(context)).also { supertonic = it }
     }
 
-    private suspend fun playPcm(audioData: SynthesizedAudio, pitch: Float, engineLabel: String) = withContext(Dispatchers.IO) {
-        if (stopped || audioData.pcm16.isEmpty()) return@withContext
+    private suspend fun playPcm(
+        audioData: SynthesizedAudio,
+        pitch: Float,
+        engineLabel: String,
+        expectedGen: Int,
+    ) = withContext(Dispatchers.IO) {
+        if (generation.get() != expectedGen || audioData.pcm16.isEmpty()) return@withContext
         context.museDive.status.activeVoiceEngine.value = engineLabel
         if (pending.getAndIncrement() == 0) {
             _speaking.value = true
@@ -213,19 +241,25 @@ class ReplySpeaker(private val context: Context) {
             runCatching {
                 track.playbackParams = PlaybackParams().setPitch(safePitch).setSpeed(1.0f)
             }
+            if (generation.get() != expectedGen) return@withContext
             track.play()
             var offset = 0
-            val chunk = 4096
-            while (!stopped && offset < audioData.pcm16.size) {
+            val chunk = 2048
+            while (generation.get() == expectedGen && offset < audioData.pcm16.size) {
                 val count = minOf(chunk, audioData.pcm16.size - offset)
                 val written = track.write(audioData.pcm16, offset, count)
                 if (written <= 0) break
                 offset += written
             }
-            if (!stopped) {
-                // Allow AudioTrack buffer to drain cleanly.
+            if (generation.get() == expectedGen) {
+                // Allow AudioTrack buffer to drain cleanly, checking for interrupt along the way.
                 val drainMs = ((minBuf.toLong() * 1000L) / (audioData.sampleRate * 2L)).coerceIn(80L, 450L)
-                Thread.sleep(drainMs)
+                var waited = 0L
+                while (waited < drainMs && generation.get() == expectedGen) {
+                    val step = minOf(30L, drainMs - waited)
+                    Thread.sleep(step)
+                    waited += step
+                }
             }
         } catch (_: Throwable) {
             // Stop or interrupted during playback.
@@ -233,12 +267,18 @@ class ReplySpeaker(private val context: Context) {
             if (activeTrack === track) activeTrack = null
             runCatching { track.stop() }
             runCatching { track.release() }
-            finished()
+            if (generation.get() == expectedGen) finished()
         }
     }
 
-    private suspend fun speakSystemFallback(text: String, isJapanese: Boolean, speed: Float, pitch: Float) {
-        if (!ready.await() || stopped) return
+    private suspend fun speakSystemFallback(
+        text: String,
+        isJapanese: Boolean,
+        speed: Float,
+        pitch: Float,
+        expectedGen: Int,
+    ) {
+        if (!ready.await() || generation.get() != expectedGen) return
         context.museDive.status.activeVoiceEngine.value = "System TTS fallback"
         if (pending.getAndIncrement() == 0) {
             _speaking.value = true
@@ -254,17 +294,15 @@ class ReplySpeaker(private val context: Context) {
         tts.setSpeechRate(speed.coerceIn(AppPrefs.MIN_SPEED, AppPrefs.MAX_SPEED))
         tts.setPitch(pitch.coerceIn(AppPrefs.MIN_PITCH, AppPrefs.MAX_PITCH))
         tts.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).build())
-        tts.speak(text, TextToSpeech.QUEUE_ADD, null, "reply-${System.nanoTime()}")
+        if (generation.get() != expectedGen) {
+            finished()
+            return
+        }
+        tts.speak(text, TextToSpeech.QUEUE_ADD, null, "reply-$expectedGen-${System.nanoTime()}")
     }
 
     fun stop() {
-        stopped = true
-        runCatching { activeTrack?.pause() }
-        runCatching { activeTrack?.flush() }
-        runCatching { activeTrack?.stop() }
-        tts.stop()
-        pending.set(0)
-        idle()
+        interrupt()
     }
 
     fun shutdown() {

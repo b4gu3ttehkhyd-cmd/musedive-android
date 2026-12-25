@@ -10,6 +10,8 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import gg.neighbor.musedive.core.muse.MuseVoiceNote
 import gg.neighbor.musedive.core.muse.VoiceEndDetector
 import kotlinx.coroutines.Dispatchers
@@ -77,20 +79,29 @@ class VoiceRecorder(private val context: Context) {
     /**
      * Listens continuously with adaptive VAD until a real spoken utterance completes or [shouldContinue] returns false.
      * Immediately stops and releases the microphone when paused, muted, or inside a privacy-excluded app.
+     * When [useEchoCancellation] is true, uses VOICE_COMMUNICATION + AcousticEchoCanceler + NoiseSuppressor
+     * so Tofu's own TTS reply does not self-trigger barge-in.
      */
     @SuppressLint("MissingPermission")
     suspend fun listenContinuous(
         shouldContinue: () -> Boolean,
         onLevel: (Float) -> Unit,
         onSpeechStarted: () -> Unit,
+        useEchoCancellation: Boolean = false,
+        isAssistantSpeaking: () -> Boolean = { false },
     ): ShortArray? = withContext(Dispatchers.IO) {
         if (!permitted() || !shouldContinue()) return@withContext null
         val rate = MuseVoiceNote.RATE
         val block = rate / 10 // 100 ms chunks
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val source = if (useEchoCancellation) {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        } else {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        }
         val recorder = runCatching {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                source,
                 rate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
@@ -101,7 +112,17 @@ class VoiceRecorder(private val context: Context) {
             recorder.release()
             return@withContext null
         }
-        val vad = gg.neighbor.musedive.tofu.ContinuousVad(rate)
+        val aec = if (useEchoCancellation && AcousticEchoCanceler.isAvailable()) {
+            runCatching { AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+        } else {
+            null
+        }
+        val ns = if (useEchoCancellation && NoiseSuppressor.isAvailable()) {
+            runCatching { NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+        } else {
+            null
+        }
+        val vad = gg.neighbor.musedive.tofu.ContinuousVad(rate, isAssistantSpeaking)
         var speechNotified = false
         try {
             recorder.startRecording()
@@ -131,6 +152,8 @@ class VoiceRecorder(private val context: Context) {
         } finally {
             onLevel(0f)
             runCatching { recorder.stop() }
+            runCatching { aec?.release() }
+            runCatching { ns?.release() }
             recorder.release()
         }
         null
