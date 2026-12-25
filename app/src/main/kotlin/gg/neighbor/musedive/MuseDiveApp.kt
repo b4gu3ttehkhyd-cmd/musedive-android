@@ -36,6 +36,8 @@ class AppStatus {
         data object PairAgain : Link()
     }
 
+    enum class ContinuousState { OFF, WAKE_STANDBY, LISTENING, MUTED, PAUSED, BLOCKED_APP, WAITING_MIC }
+
     val link = MutableStateFlow<Link>(Link.Off)
     val talk = MutableStateFlow(TalkPhase.IDLE)
     val heard = MutableStateFlow("")
@@ -45,6 +47,9 @@ class AppStatus {
     /** A finished notice shown inside the app while it is in front, instead of a notification. */
     val banner = MutableStateFlow<Finish?>(null)
     val appInFront = MutableStateFlow(false)
+    val continuousState = MutableStateFlow(ContinuousState.OFF)
+    val micLevel = MutableStateFlow(0f)
+    val activeVoiceEngine = MutableStateFlow("")
     val trace = CommandTrace()
 }
 

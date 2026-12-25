@@ -22,8 +22,24 @@
     <string name="action_talk">Talk</string>
     <string name="action_pause">Pause</string>
     <string name="action_resume">Resume</string>
+    <string name="action_mute">Mute mic</string>
+    <string name="action_unmute">Unmute</string>
     <string name="action_stop">Stop</string>
     <string name="action_quit">Quit</string>
+
+    <string name="continuous_listening">Hands-free listening…</string>
+    <string name="continuous_wake_standby">Say “hey Tofu” to talk…</string>
+    <string name="continuous_muted">Hands-free muted</string>
+    <string name="continuous_blocked_app">Mic paused (excluded app)</string>
+    <string name="continuous_toggle">Hands-free continuous talk</string>
+    <string name="continuous_mute_mic">Mute microphone</string>
+    <string name="continuous_short_on">Hands-free: On</string>
+    <string name="continuous_short_off">Hands-free: Off</string>
+    <string name="wake_phrase_toggle">Wake phrase (“hey Tofu”)</string>
+    <string name="wake_sensitivity_label">Wake sensitivity</string>
+    <string name="wake_sensitivity_low">Low</string>
+    <string name="wake_sensitivity_medium">Medium</string>
+    <string name="wake_sensitivity_high">High</string>
 
     <string name="talk_idle">Talk</string>
     <string name="talk_preparing">Getting ready</string>

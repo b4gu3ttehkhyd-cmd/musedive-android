@@ -74,6 +74,68 @@ class VoiceRecorder(private val context: Context) {
         Note(pcm, detector.heardSpeech || (finish && pcm.isNotEmpty()))
     }
 
+    /**
+     * Listens continuously with adaptive VAD until a real spoken utterance completes or [shouldContinue] returns false.
+     * Immediately stops and releases the microphone when paused, muted, or inside a privacy-excluded app.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun listenContinuous(
+        shouldContinue: () -> Boolean,
+        onLevel: (Float) -> Unit,
+        onSpeechStarted: () -> Unit,
+    ): ShortArray? = withContext(Dispatchers.IO) {
+        if (!permitted() || !shouldContinue()) return@withContext null
+        val rate = MuseVoiceNote.RATE
+        val block = rate / 10 // 100 ms chunks
+        val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val recorder = runCatching {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                rate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuffer, block * 2 * 4),
+            )
+        }.getOrNull() ?: return@withContext null
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            return@withContext null
+        }
+        val vad = gg.neighbor.musedive.tofu.ContinuousVad(rate)
+        var speechNotified = false
+        try {
+            recorder.startRecording()
+            val buffer = ShortArray(block)
+            while (currentCoroutineContext().isActive && shouldContinue()) {
+                val n = recorder.read(buffer, 0, block)
+                if (n <= 0) break
+                val chunk = buffer.copyOf(n)
+                when (val ev = vad.feed(chunk)) {
+                    is gg.neighbor.musedive.tofu.ContinuousVad.Event.Idle -> {
+                        speechNotified = false
+                        onLevel(ev.level)
+                    }
+                    is gg.neighbor.musedive.tofu.ContinuousVad.Event.SpeechActive -> {
+                        onLevel(ev.level)
+                        if (!speechNotified) {
+                            speechNotified = true
+                            onSpeechStarted()
+                        }
+                    }
+                    is gg.neighbor.musedive.tofu.ContinuousVad.Event.UtteranceReady -> {
+                        onLevel(0f)
+                        return@withContext ev.pcm
+                    }
+                }
+            }
+        } finally {
+            onLevel(0f)
+            runCatching { recorder.stop() }
+            recorder.release()
+        }
+        null
+    }
+
     private companion object {
         /** Drops the start tone from the note (the iPhone drops 0.4 s; Android's tone is shorter). */
         const val SKIP_MS = 300

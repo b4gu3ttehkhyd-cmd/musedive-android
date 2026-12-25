@@ -99,14 +99,24 @@ class MuseLinkService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_PAUSE -> app.prefs.setPaused(true).also { dispatcher.stopAll() }
+            ACTION_PAUSE -> app.prefs.setPaused(true).also {
+                dispatcher.stopAll()
+                talk.stopSpeakingAndTurn()
+            }
             ACTION_RESUME -> app.prefs.setPaused(false)
+            ACTION_TOGGLE_MUTE -> {
+                val nextMuted = !app.prefs.continuousMuted.value
+                app.prefs.setContinuousMuted(nextMuted)
+                if (nextMuted) talk.stopSpeakingAndTurn()
+            }
             ACTION_STOP_WORK -> {
                 dispatcher.stopAll()
+                talk.stopSpeakingAndTurn()
                 work.stopped()
             }
             ACTION_QUIT -> {
                 app.prefs.shouldRun = false
+                app.prefs.setContinuousMode(false)
                 stopSelf()
             }
             else -> {
@@ -149,11 +159,16 @@ class MuseLinkService : Service() {
     private fun followStatusInNotification() {
         if (notificationJob != null) return
         notificationJob = scope.launch {
-            combine(app.status.link, app.prefs.policy, app.status.talk) { link, policy, phase -> Triple(link, policy.paused, phase) }
-                .collect { (link, paused, phase) ->
-                    getSystemService(NotificationManager::class.java)
-                        .notify(Notifications.ID_LINK, Notifications.link(this@MuseLinkService, link, paused, phase))
-                }
+            combine(app.status.link, app.prefs.policy, app.status.talk, app.status.continuousState) { link, policy, phase, cont ->
+                arrayOf<Any>(link, policy.paused, phase, cont)
+            }.collect { arr ->
+                val link = arr[0] as AppStatus.Link
+                val paused = arr[1] as Boolean
+                val phase = arr[2] as gg.neighbor.musedive.core.cue.TalkPhase
+                val cont = arr[3] as AppStatus.ContinuousState
+                getSystemService(NotificationManager::class.java)
+                    .notify(Notifications.ID_LINK, Notifications.link(this@MuseLinkService, link, paused, phase, cont))
+            }
         }
     }
 
@@ -224,7 +239,13 @@ class MuseLinkService : Service() {
      * use the microphone only then); otherwise without it, and the next talk press goes through TalkActivity.
      */
     private fun promote(withMic: Boolean): Boolean {
-        val notification = Notifications.link(this, app.status.link.value, app.prefs.policy.value.paused, app.status.talk.value)
+        val notification = Notifications.link(
+            this,
+            app.status.link.value,
+            app.prefs.policy.value.paused,
+            app.status.talk.value,
+            app.status.continuousState.value,
+        )
         val micAllowed = withMic && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         return try {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -252,6 +273,7 @@ class MuseLinkService : Service() {
         const val ACTION_TALK = "gg.neighbor.musedive.TALK"
         const val ACTION_PAUSE = "gg.neighbor.musedive.PAUSE"
         const val ACTION_RESUME = "gg.neighbor.musedive.RESUME"
+        const val ACTION_TOGGLE_MUTE = "gg.neighbor.musedive.TOGGLE_MUTE"
         const val ACTION_STOP_WORK = "gg.neighbor.musedive.STOP_WORK"
         const val ACTION_QUIT = "gg.neighbor.musedive.QUIT"
         private const val EXTRA_MIC = "microphone"
