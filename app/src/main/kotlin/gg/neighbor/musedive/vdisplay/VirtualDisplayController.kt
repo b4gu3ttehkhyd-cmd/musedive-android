@@ -22,7 +22,7 @@ import rikka.shizuku.Shizuku
  */
 class VirtualDisplayController(context: Context) {
     enum class ShizukuState { NOT_INSTALLED, NOT_RUNNING, NEEDS_PERMISSION, READY }
-    enum class DisplayState { OFF, STARTING, ACTIVE, ERROR }
+    enum class DisplayState { OFF, STARTING, ACTIVE, ACTIVE_COMPAT, ERROR }
 
     private val app = context.applicationContext
     private val worker = Executors.newSingleThreadExecutor()
@@ -73,8 +73,9 @@ class VirtualDisplayController(context: Context) {
                 }
                 val id = runCatching { stub.ensureDisplay(widthPx, heightPx, densityDpi) }.getOrElse { -1 }
                 if (id > 0 && wantActive) {
+                    val trusted = runCatching { stub.isTrustedDisplay() }.getOrDefault(true)
                     _activeDisplayId.value = id
-                    _displayState.value = DisplayState.ACTIVE
+                    _displayState.value = if (trusted) DisplayState.ACTIVE else DisplayState.ACTIVE_COMPAT
                     _error.value = null
                 } else {
                     val reason = runCatching { stub.lastError() }.getOrNull().orEmpty().ifBlank { "virtual_display_failed" }
@@ -173,15 +174,18 @@ class VirtualDisplayController(context: Context) {
         val existing = remote
         if (existing != null) {
             if (_activeDisplayId.value != null) {
-                _displayState.value = DisplayState.ACTIVE
+                if (_displayState.value != DisplayState.ACTIVE_COMPAT) {
+                    _displayState.value = DisplayState.ACTIVE
+                }
                 return
             }
             _displayState.value = DisplayState.STARTING
             worker.execute {
                 val id = runCatching { existing.ensureDisplay(widthPx, heightPx, densityDpi) }.getOrElse { -1 }
                 if (id > 0 && wantActive) {
+                    val trusted = runCatching { existing.isTrustedDisplay() }.getOrDefault(true)
                     _activeDisplayId.value = id
-                    _displayState.value = DisplayState.ACTIVE
+                    _displayState.value = if (trusted) DisplayState.ACTIVE else DisplayState.ACTIVE_COMPAT
                     _error.value = null
                 } else {
                     _activeDisplayId.value = null

@@ -25,6 +25,7 @@
     <string name="vdisplay_toggle">Background display</string>
     <string name="vdisplay_mode_real">Using real screen</string>
     <string name="vdisplay_mode_active">Hidden virtual display active</string>
+    <string name="vdisplay_mode_active_compat">Hidden display active (compat mode)</string>
     <string name="vdisplay_mode_starting">Starting hidden display…</string>
     <string name="vdisplay_mode_needs_perm">Grant Shizuku permission (using real screen)</string>
     <string name="vdisplay_mode_not_running">Start Shizuku via Wireless Debugging (using real screen)</string>

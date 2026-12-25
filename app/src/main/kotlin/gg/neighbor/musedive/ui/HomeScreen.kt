@@ -163,6 +163,7 @@ internal fun ControllerHome(
         shizukuState == ShizukuState.NOT_RUNNING -> stringResource(R.string.vdisplay_mode_not_running)
         shizukuState == ShizukuState.NEEDS_PERMISSION -> stringResource(R.string.vdisplay_mode_needs_perm)
         displayState == DisplayState.ACTIVE -> stringResource(R.string.vdisplay_mode_active)
+        displayState == DisplayState.ACTIVE_COMPAT -> stringResource(R.string.vdisplay_mode_active_compat)
         displayState == DisplayState.STARTING -> stringResource(R.string.vdisplay_mode_starting)
         displayState == DisplayState.ERROR -> stringResource(R.string.vdisplay_mode_error)
         else -> stringResource(R.string.vdisplay_mode_real)

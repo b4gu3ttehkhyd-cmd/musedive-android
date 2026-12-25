@@ -15,4 +15,5 @@ interface IVirtualDisplayService {
     boolean inputText(String text) = 8;
     byte[] captureJpeg(int maxSide, int qualityPercent) = 9;
     String lastError() = 10;
+    boolean isTrustedDisplay() = 11;
 }

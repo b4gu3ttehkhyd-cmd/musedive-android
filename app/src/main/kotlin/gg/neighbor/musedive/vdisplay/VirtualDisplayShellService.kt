@@ -52,6 +52,8 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     private var latestImage: Image? = null
     @Volatile private var displayId: Int = -1
     @Volatile private var lastErr: String = ""
+    @Volatile private var trustedDisplay: Boolean = false
+    @Volatile private var trustedUnsupported: Boolean = false
 
     override fun destroy() {
         releaseDisplay()
@@ -61,6 +63,8 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     override fun getDisplayId(): Int = displayId
 
     override fun lastError(): String = lastErr
+
+    override fun isTrustedDisplay(): Boolean = trustedDisplay
 
     @SuppressLint("WrongConstant")
     override fun ensureDisplay(width: Int, height: Int, densityDpi: Int): Int = synchronized(displayLock) {
@@ -86,14 +90,20 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             }
         }, handler)
 
-        val flagCandidates = listOf(
-            FLAGS_FULL_ANDROID14,
-            FLAGS_COMPAT_TRUSTED,
-            FLAGS_MINIMAL_TRUSTED,
-        )
+        val flagCandidates = buildList {
+            if (!trustedUnsupported) {
+                add(FLAGS_FULL_ANDROID14)
+                add(FLAGS_COMPAT_TRUSTED)
+                add(FLAGS_MINIMAL_TRUSTED)
+            }
+            add(FLAGS_UNTRUSTED_COMPAT)
+            add(FLAGS_UNTRUSTED_MINIMAL)
+        }
         var created: VirtualDisplay? = null
+        var usedFlags = 0
         var lastException: Throwable? = null
         for (flags in flagCandidates) {
+            if (trustedUnsupported && (flags and FLAG_TRUSTED) != 0) continue
             try {
                 created = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     val config = VirtualDisplayConfig.Builder(DISPLAY_NAME, width, height, densityDpi)
@@ -105,11 +115,19 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
                     @Suppress("DEPRECATION")
                     dm.createVirtualDisplay(DISPLAY_NAME, width, height, densityDpi, reader.surface, flags)
                 }
-                if (created != null && created.display != null && created.display.displayId > 0) break
+                if (created != null && created.display != null && created.display.displayId > 0) {
+                    usedFlags = flags
+                    break
+                }
                 created?.release()
                 created = null
             } catch (t: Throwable) {
                 lastException = t
+                if ((flags and FLAG_TRUSTED) != 0 && t is SecurityException &&
+                    t.message?.contains("ADD_TRUSTED_DISPLAY", ignoreCase = true) == true
+                ) {
+                    trustedUnsupported = true
+                }
                 created?.release()
                 created = null
             }
@@ -125,6 +143,7 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         imageThread = thread
         imageReader = reader
         virtualDisplay = created
+        trustedDisplay = (usedFlags and FLAG_TRUSTED) != 0
         displayId = created.display.displayId
         displayId
     }
@@ -135,6 +154,7 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
 
     private fun releaseDisplayLocked() {
         displayId = -1
+        trustedDisplay = false
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         synchronized(imageLock) {
@@ -438,6 +458,13 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         const val FLAGS_FULL_ANDROID14 =
             FLAGS_COMPAT_TRUSTED or FLAG_OWN_DISPLAY_GROUP or
                 FLAG_TOUCH_FEEDBACK_DISABLED or FLAG_OWN_FOCUS
+
+        const val FLAGS_UNTRUSTED_COMPAT =
+            FLAG_PUBLIC or FLAG_OWN_CONTENT_ONLY or FLAG_SUPPORTS_TOUCH or
+                FLAG_ROTATES_WITH_CONTENT or FLAG_DESTROY_CONTENT_ON_REMOVAL
+
+        const val FLAGS_UNTRUSTED_MINIMAL =
+            FLAG_PUBLIC or FLAG_OWN_CONTENT_ONLY
 
         @Volatile var inputManagerInstance: Any? = null
         @Volatile var injectMethod: java.lang.reflect.Method? = null
