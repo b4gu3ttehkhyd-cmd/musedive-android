@@ -39,6 +39,7 @@ class ContinuousVad(
     private val bargeInWarmupSamples = (sampleRate * BARGE_IN_WARMUP_MS / 1000).coerceAtLeast(1)
 
     private var noiseFloor = INITIAL_NOISE_RMS
+    private var assistantEchoFloor = INITIAL_ASSISTANT_ECHO_RMS
     private var seenSamples = 0
     private var lastAssistantAudioActive = false
     private var aecSettleRemaining = 0
@@ -121,12 +122,23 @@ class ContinuousVad(
             return Event.Idle(0f)
         }
 
+        // Track actual speaker-to-mic bleed level during assistant playback (without the low 1600 clamp),
+        // so loud tablet speakers adapt the barge-in floor cleanly instead of self-interrupting Tofu.
+        if (assistantTalking && assistantAudioNow && !inSpeech) {
+            val echoAlpha = if (rms > assistantEchoFloor) 0.35 else 0.05
+            assistantEchoFloor = (assistantEchoFloor * (1.0 - echoAlpha) + rms * echoAlpha)
+                .coerceIn(INITIAL_ASSISTANT_ECHO_RMS, MAX_ASSISTANT_ECHO_FLOOR)
+        }
+
         val level = ((rms - noiseFloor) / (MAX_LEVEL_RMS - noiseFloor).coerceAtLeast(400.0))
             .toFloat()
             .coerceIn(0f, 1f)
 
         val threshold = when {
-            assistantTalking -> (noiseFloor * BARGE_IN_RATIO).coerceIn(BARGE_IN_MIN_RMS, BARGE_IN_MAX_RMS)
+            assistantTalking -> maxOf(
+                (noiseFloor * BARGE_IN_RATIO).coerceIn(BARGE_IN_MIN_RMS, BARGE_IN_MAX_RMS),
+                (assistantEchoFloor * BARGE_IN_ECHO_RATIO).coerceIn(BARGE_IN_MIN_RMS, BARGE_IN_MAX_RMS),
+            )
             mediaPlaying -> (noiseFloor * MEDIA_RATIO).coerceIn(MEDIA_MIN_RMS, MEDIA_MAX_RMS)
             else -> (noiseFloor * SPEECH_RATIO).coerceIn(MIN_SPEECH_RMS, MAX_SPEECH_RMS)
         }
@@ -251,19 +263,22 @@ class ContinuousVad(
 
     companion object {
         private const val INITIAL_NOISE_RMS = 180.0
+        private const val INITIAL_ASSISTANT_ECHO_RMS = 900.0
         private const val MIN_NOISE_FLOOR = 80.0
         private const val MAX_NOISE_FLOOR = 900.0
         private const val PROTECTED_MAX_NOISE_FLOOR = 1600.0
+        private const val MAX_ASSISTANT_ECHO_FLOOR = 12_000.0
         private const val MIN_SPEECH_RMS = 380.0
         private const val MAX_SPEECH_RMS = 1800.0
         private const val MEDIA_MIN_RMS = 750.0
         private const val MEDIA_MAX_RMS = 2400.0
-        private const val BARGE_IN_MIN_RMS = 1850.0
-        private const val BARGE_IN_MAX_RMS = 4200.0
+        private const val BARGE_IN_MIN_RMS = 2200.0
+        private const val BARGE_IN_MAX_RMS = 18_000.0
         private const val MAX_LEVEL_RMS = 3500.0
         private const val SPEECH_RATIO = 2.6
         private const val MEDIA_RATIO = 3.0
         private const val BARGE_IN_RATIO = 4.0
+        private const val BARGE_IN_ECHO_RATIO = 2.4
         private const val MIN_SPEECH_ZCR = 0.015
         private const val MAX_SPEECH_ZCR = 0.36
         private const val WARMUP_MS = 300
@@ -272,7 +287,7 @@ class ContinuousVad(
         private const val MIN_SPEECH_MS = 320
         private const val MIN_FLUSH_SPEECH_MS = 200
         private const val MEDIA_CONFIRM_MS = 320
-        private const val BARGE_IN_CONFIRM_MS = 380
+        private const val BARGE_IN_CONFIRM_MS = 400
         private const val PROTECTED_DROP_SILENCE_MS = 220
         private const val END_SILENCE_MS = 900
         private const val MAX_UTTERANCE_MS = 15_000

@@ -6,11 +6,9 @@ package gg.neighbor.musedive.talk
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
-import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.media.PlaybackParams
-import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -24,6 +22,7 @@ import gg.neighbor.musedive.tofu.SupertonicEngine
 import gg.neighbor.musedive.tofu.SynthesizedAudio
 import gg.neighbor.musedive.tofu.VoicePackStore
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -31,7 +30,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,7 +62,7 @@ class ReplySpeaker(private val context: Context) {
     val speaking: StateFlow<Boolean> = _speaking.asStateFlow()
 
     private val _playingAudio = MutableStateFlow(false)
-    /** True only while AudioTrack or system TTS is actively outputting audio (used to time AEC barge-in). */
+    /** True only while MediaPlayer or system TTS is actively outputting audio (used to time AEC barge-in). */
     val playingAudio: StateFlow<Boolean> = _playingAudio.asStateFlow()
 
     private val audio = context.getSystemService(AudioManager::class.java)
@@ -68,7 +70,8 @@ class ReplySpeaker(private val context: Context) {
         .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).build())
         .build()
 
-    @Volatile private var activeTrack: AudioTrack? = null
+    @Volatile private var activePlayer: MediaPlayer? = null
+    @Volatile private var activePlayerDone: CompletableDeferred<Unit>? = null
     private var supertonic: SupertonicEngine? = null
     private var customSupertonic: Pair<String, SupertonicEngine>? = null
     private var customPiper: Pair<String, PiperVitsEngine>? = null
@@ -97,11 +100,12 @@ class ReplySpeaker(private val context: Context) {
     /** Cuts off any active TTS playback immediately and discards all queued/in-flight chunks from prior turns. */
     fun interrupt(): Int {
         val next = generation.incrementAndGet()
-        val track = activeTrack
-        activeTrack = null
-        runCatching { track?.pause() }
-        runCatching { track?.flush() }
-        runCatching { track?.stop() }
+        val player = activePlayer
+        activePlayer = null
+        val done = activePlayerDone
+        activePlayerDone = null
+        runCatching { if (player?.isPlaying == true) player.stop() }
+        done?.complete(Unit)
         runCatching { tts.stop() }
         val keys = ttsWaiters.keys.toList()
         for (k in keys) ttsWaiters.remove(k)?.complete(Unit)
@@ -173,33 +177,58 @@ class ReplySpeaker(private val context: Context) {
             val speed = prefs.voiceSpeed.value.coerceIn(AppPrefs.MIN_SPEED, AppPrefs.MAX_SPEED)
             val pitch = prefs.voicePitch.value.coerceIn(AppPrefs.MIN_PITCH, AppPrefs.MAX_PITCH)
 
-            // For on-device neural voices, synthesize one sentence at a time (<= 140 chars) so
-            // Supertonic-2 never drops or skips later sentences in multi-sentence replies.
+            // For on-device neural voices, synthesize one sentence at a time (<= 140 chars) at native
+            // 1.0x duration so Supertonic-2 never squashes or clips final words, and let MediaPlayer's
+            // PlaybackParams apply speed & pitch cleanly with full audio pipeline draining.
             val chunks = if (mode != AppPrefs.VOICE_SYSTEM) {
                 SupertonicEngine.splitSentencesForSpeech(fullText, MAX_NEURAL_SENTENCE_CHARS)
             } else {
                 SupertonicEngine.chunkText(fullText, MAX_CHUNK_CHARS)
             }
-            val neuralSpeed = speed.coerceIn(SupertonicEngine.NEURAL_MIN_SPEED, SupertonicEngine.NEURAL_MAX_SPEED)
-            val extraPlaybackSpeed = (speed / neuralSpeed).coerceIn(0.70f, 1.40f)
 
-            for (chunk in chunks) {
-                if (generation.get() != expectedGen) return
-                val isJapanese = JAPANESE.containsMatchIn(chunk)
-                var playedNeural = false
-                if (mode != AppPrefs.VOICE_SYSTEM && !isJapanese) {
-                    val neural = withContext(Dispatchers.Default) {
-                        if (generation.get() != expectedGen) return@withContext null
-                        synthesizeOnDevice(chunk, mode, preset, neuralSpeed)
+            coroutineScope {
+                var prefetched: Deferred<Pair<SynthesizedAudio, String>?>? = null
+                try {
+                    for (i in chunks.indices) {
+                        if (generation.get() != expectedGen) return@coroutineScope
+                        val chunk = chunks[i]
+                        val isJapanese = JAPANESE.containsMatchIn(chunk)
+                        var playedNeural = false
+                        if (mode != AppPrefs.VOICE_SYSTEM && !isJapanese) {
+                            val neural = if (prefetched != null) {
+                                val res = prefetched.await()
+                                prefetched = null
+                                res
+                            } else {
+                                withContext(Dispatchers.Default) {
+                                    if (generation.get() != expectedGen) return@withContext null
+                                    synthesizeOnDevice(chunk, mode, preset, 1.0f)
+                                }
+                            }
+                            if (generation.get() != expectedGen) return@coroutineScope
+                            // Pre-synthesize the next sentence while the current one plays so there is no gap.
+                            if (i + 1 < chunks.size) {
+                                val nextChunk = chunks[i + 1]
+                                if (!JAPANESE.containsMatchIn(nextChunk)) {
+                                    prefetched = async(Dispatchers.Default) {
+                                        if (generation.get() != expectedGen) return@async null
+                                        synthesizeOnDevice(nextChunk, mode, preset, 1.0f)
+                                    }
+                                }
+                            }
+                            if (neural != null && neural.first.pcm16.isNotEmpty()) {
+                                playedNeural = playPcm(neural.first, pitch, speed, neural.second, expectedGen)
+                            }
+                        } else {
+                            prefetched?.cancel()
+                            prefetched = null
+                        }
+                        if (!playedNeural && generation.get() == expectedGen) {
+                            speakSystemChunkAndWait(chunk, isJapanese, speed, pitch, expectedGen)
+                        }
                     }
-                    if (generation.get() != expectedGen) return
-                    if (neural != null && neural.first.pcm16.isNotEmpty()) {
-                        playPcm(neural.first, pitch, extraPlaybackSpeed, neural.second, expectedGen)
-                        playedNeural = true
-                    }
-                }
-                if (!playedNeural && generation.get() == expectedGen) {
-                    speakSystemChunkAndWait(chunk, isJapanese, speed, pitch, expectedGen)
+                } finally {
+                    prefetched?.cancel()
                 }
             }
         }
@@ -281,102 +310,105 @@ class ReplySpeaker(private val context: Context) {
         return SupertonicEngine(SupertonicDownloader.modelDir(context)).also { supertonic = it }
     }
 
+    /**
+     * Plays synthesized PCM via Android's MediaPlayer on a temp WAV file with 300ms trailing silence.
+     * MediaPlayer drains the full AudioFlinger/Sonic/HAL pipeline before firing OnCompletionListener,
+     * eliminating AudioTrack MODE_STREAM / PlaybackParams tail clipping.
+     */
     private suspend fun playPcm(
         audioData: SynthesizedAudio,
         pitch: Float,
         playbackSpeed: Float,
         engineLabel: String,
         expectedGen: Int,
-    ) = withContext(Dispatchers.IO) {
-        if (generation.get() != expectedGen || audioData.pcm16.isEmpty()) return@withContext
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (generation.get() != expectedGen || audioData.pcm16.isEmpty()) return@withContext true
         context.museDive.status.activeVoiceEngine.value = engineLabel
-        val speechFrames = audioData.pcm16.size
-        // Append 700ms trailing silence and time drain from actual audio start (not pre-write) so
-        // Sonic pitch/speed resampler, AudioFlinger, and speaker/Bluetooth buffers flush every last word.
-        val tailSilence = ShortArray((audioData.sampleRate * 7 / 10).coerceAtLeast(4096))
-        val totalFrames = speechFrames + tailSilence.size
-        val minBuf = AudioTrack.getMinBufferSize(
-            audioData.sampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(4096)
-        val bufferBytes = maxOf(minBuf * 2, minOf(totalFrames * 2, audioData.sampleRate))
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
+
+        val tailFrames = (audioData.sampleRate * 3 / 10).coerceAtLeast(2048) // 300ms clean tail
+        val totalFrames = audioData.pcm16.size + tailFrames
+        val wavFile = File(context.cacheDir, "tofu_tts_${expectedGen}_${System.nanoTime()}.wav")
+        val wrote = runCatching { writePcm16Wav(wavFile, audioData.pcm16, tailFrames, audioData.sampleRate) }.isSuccess
+        if (!wrote || generation.get() != expectedGen) {
+            runCatching { wavFile.delete() }
+            return@withContext generation.get() != expectedGen
+        }
+
+        val mp = MediaPlayer()
+        val done = CompletableDeferred<Unit>()
+        var ok = true
+        activePlayer = mp
+        activePlayerDone = done
+        try {
+            mp.setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ASSISTANT)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build(),
             )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(audioData.sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build(),
-            )
-            .setBufferSizeInBytes(bufferBytes)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-        activeTrack = track
-        try {
+            mp.setDataSource(wavFile.absolutePath)
+            mp.setOnCompletionListener { done.complete(Unit) }
+            mp.setOnErrorListener { _, _, _ ->
+                ok = false
+                done.complete(Unit)
+                true
+            }
+            mp.prepare()
+            if (generation.get() != expectedGen) return@withContext true
+
             val safePitch = pitch.coerceIn(AppPrefs.MIN_PITCH, AppPrefs.MAX_PITCH)
-            val safeSpeed = playbackSpeed.coerceIn(0.70f, 1.40f)
-            val needsResampler = kotlin.math.abs(safePitch - 1.0f) > 0.01f || kotlin.math.abs(safeSpeed - 1.0f) > 0.01f
-            if (needsResampler) {
-                runCatching {
-                    track.playbackParams = PlaybackParams().setPitch(safePitch).setSpeed(safeSpeed)
-                }
-            }
-            if (generation.get() != expectedGen) return@withContext
-            track.play()
+            val safeSpeed = playbackSpeed.coerceIn(AppPrefs.MIN_SPEED, AppPrefs.MAX_SPEED)
+            val needsParams = kotlin.math.abs(safePitch - 1.0f) > 0.01f || kotlin.math.abs(safeSpeed - 1.0f) > 0.01f
             _playingAudio.value = true
-            var audioStartedMs = 0L
+            if (needsParams) {
+                runCatching {
+                    mp.playbackParams = PlaybackParams().setPitch(safePitch).setSpeed(safeSpeed)
+                }
+            }
+            if (generation.get() != expectedGen) return@withContext true
+            if (!mp.isPlaying) mp.start()
 
-            var writtenSpeech = 0
-            val chunk = 2048
-            while (generation.get() == expectedGen && writtenSpeech < speechFrames) {
-                val count = minOf(chunk, speechFrames - writtenSpeech)
-                val written = track.write(audioData.pcm16, writtenSpeech, count)
-                if (written <= 0) break
-                writtenSpeech += written
-                if (audioStartedMs == 0L && (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL) > 0L) {
-                    audioStartedMs = SystemClock.uptimeMillis()
-                }
-            }
-            var writtenTail = 0
-            while (generation.get() == expectedGen && writtenTail < tailSilence.size) {
-                val count = minOf(chunk, tailSilence.size - writtenTail)
-                val written = track.write(tailSilence, writtenTail, count)
-                if (written <= 0) break
-                writtenTail += written
-                if (audioStartedMs == 0L && (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL) > 0L) {
-                    audioStartedMs = SystemClock.uptimeMillis()
-                }
-            }
-
-            // Wait until BOTH playbackHeadPosition reaches the end of speech+700ms tail AND full wall-clock duration
-            // measured from actual playback start has elapsed before releasing the track.
-            val totalWritten = writtenSpeech + writtenTail
-            if (generation.get() == expectedGen && totalWritten > 0) {
-                if (audioStartedMs == 0L) audioStartedMs = SystemClock.uptimeMillis()
-                val expectedTotalMs = ((totalWritten.toDouble() * 1000.0) / (audioData.sampleRate * safeSpeed)).toLong().coerceAtLeast(250L)
-                val deadline = audioStartedMs + expectedTotalMs + 3000L
-                while (generation.get() == expectedGen && SystemClock.uptimeMillis() < deadline) {
-                    val elapsedMs = SystemClock.uptimeMillis() - audioStartedMs
-                    val playedFrames = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                    if (playedFrames >= totalWritten.toLong() && elapsedMs >= expectedTotalMs) break
-                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) break
-                    Thread.sleep(25L)
-                }
-            }
+            val expectedMs = ((totalFrames.toDouble() * 1000.0) / (audioData.sampleRate * safeSpeed)).toLong()
+            val timeoutMs = (expectedMs + 5000L).coerceIn(5000L, 60_000L)
+            withTimeoutOrNull(timeoutMs) { done.await() }
+            ok
         } catch (_: Throwable) {
-            // Stop or interrupted during playback.
+            false
         } finally {
             _playingAudio.value = false
-            if (activeTrack === track) activeTrack = null
-            runCatching { track.stop() }
-            runCatching { track.release() }
+            if (activePlayer === mp) activePlayer = null
+            if (activePlayerDone === done) activePlayerDone = null
+            runCatching { if (mp.isPlaying) mp.stop() }
+            runCatching { mp.release() }
+            runCatching { wavFile.delete() }
+        }
+    }
+
+    private fun writePcm16Wav(dest: File, pcm: ShortArray, tailSilenceFrames: Int, sampleRate: Int) {
+        val totalSamples = pcm.size + tailSilenceFrames
+        val dataBytes = totalSamples * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(36 + dataBytes)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16) // PCM chunk size
+            putShort(1) // PCM format
+            putShort(1) // mono
+            putInt(sampleRate)
+            putInt(sampleRate * 2) // byte rate
+            putShort(2) // block align
+            putShort(16) // bits per sample
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(dataBytes)
+        }
+        val body = ByteBuffer.allocate(dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (s in pcm) body.putShort(s)
+        // Remaining tailSilenceFrames are already zero-initialized in ByteBuffer.
+        FileOutputStream(dest).use { out ->
+            out.write(header.array())
+            out.write(body.array())
+            out.flush()
         }
     }
 
