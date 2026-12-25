@@ -12,8 +12,8 @@ android {
         // 26: notification channels, startForegroundService and continued gestures (DESIGN.md "SDK levels").
         minSdk = 26
         targetSdk = 36
-        versionCode = 102
-        versionName = "0.1.2"
+        versionCode = 103
+        versionName = "0.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -48,11 +48,9 @@ android {
 
 dependencies {
     implementation(project(":core"))
-    implementation(project(":avatar"))
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
-    implementation(libs.onnxruntime.android)
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.material3)
@@ -68,11 +66,4 @@ dependencies {
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.core)
     androidTestImplementation(libs.androidx.test.ext.junit)
-}
-
-tasks.withType<Test>().configureEach {
-    dependsOn(":avatar:buildHostPixel")
-    inputs.files(rootProject.fileTree("avatar/build/host"))
-    systemProperty("musedive.avatar.hostLibrary",
-        rootProject.file("avatar/build/host/" + System.mapLibraryName("musepixel")).absolutePath)
 }

@@ -4,18 +4,15 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
-    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <!-- Launcher apps for phone.open and the Home app for phone.home, without QUERY_ALL_PACKAGES. -->
     <queries>
@@ -26,15 +23,6 @@
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.HOME" />
-        </intent>
-        <intent>
-            <action android:name="android.speech.tts.engine.CHECK_TTS_DATA" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.TTS_SERVICE" />
-        </intent>
-        <intent>
-            <action android:name="android.speech.RecognitionService" />
         </intent>
     </queries>
 
@@ -65,28 +53,6 @@
             </intent-filter>
         </activity>
 
-        <!-- Starts a spoken turn from a notification, the talk button or after a reboot, then closes at once.
-             Not exported: other apps must not start a recording or wake a link the owner quit. -->
-        <activity
-            android:name=".talk.TalkActivity"
-            android:excludeFromRecents="true"
-            android:exported="false"
-            android:launchMode="singleTask"
-            android:noHistory="true"
-            android:taskAffinity=""
-            android:theme="@style/Theme.MuseDive.Invisible" />
-
-        <!-- The Assist gesture's way in. TalkActivity ignores extras from here and acts only for the assistant role. -->
-        <activity-alias
-            android:name=".talk.AssistEntry"
-            android:exported="true"
-            android:targetActivity=".talk.TalkActivity">
-            <intent-filter>
-                <action android:name="android.intent.action.ASSIST" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-        </activity-alias>
-
         <service
             android:name=".a11y.PilotAccessibilityService"
             android:exported="true"
@@ -103,21 +69,10 @@
         <service
             android:name=".link.MuseLinkService"
             android:exported="false"
-            android:foregroundServiceType="specialUse|microphone">
+            android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps the owner's Muse gadget link open so Muse can operate the phone on request" />
-        </service>
-
-        <service
-            android:name=".talk.TalkTileService"
-            android:exported="true"
-            android:icon="@drawable/ic_talk"
-            android:label="@string/tile_label"
-            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
-            <intent-filter>
-                <action android:name="android.service.quicksettings.action.QS_TILE" />
-            </intent-filter>
         </service>
     </application>
 

@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -27,9 +26,9 @@ import gg.neighbor.musedive.museDive
 import gg.neighbor.musedive.ui.theme.LocalPalette
 import gg.neighbor.musedive.ui.theme.MuseDiveTheme
 
-/** The app's one activity: setup until the essentials are done, then home, details and pairing. */
+/** The app's one activity: minimal background controller home and pairing. */
 class MainActivity : ComponentActivity() {
-    /** Bumped on every resume, so screens re-read the live setup state after a trip to Settings. */
+    /** Bumped on every resume, so the screen re-reads live Accessibility state after a trip to Settings. */
     private val resumes = mutableIntStateOf(0)
 
     override fun attachBaseContext(newBase: android.content.Context) = super.attachBaseContext(Language.wrap(newBase))
@@ -58,37 +57,20 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { SETUP, HOME, DETAILS, PAIRING }
+enum class Screen { HOME, PAIRING }
 
 @Composable
 private fun Root(resumes: Int) {
     val context = LocalContext.current
-    val holder = rememberSaveableStateHolder()
     val paired by context.museDive.pairing.paired.collectAsState()
-    var refresh by remember { mutableIntStateOf(0) }
-    val setup = remember(resumes, refresh) { SetupState.read(context) }.copy(paired = paired)
-    var screen by rememberSaveable { mutableStateOf(if (setup.essentials && context.museDive.prefs.setupStep == null) Screen.HOME else Screen.SETUP) }
-    var returnTo by rememberSaveable { mutableStateOf(Screen.HOME) }
-    BackHandler(enabled = screen == Screen.DETAILS || screen == Screen.PAIRING) {
-        screen = if (screen == Screen.PAIRING) returnTo else Screen.HOME
-    }
-    val openPair = {
-        returnTo = screen
-        screen = Screen.PAIRING
+    val agreed by context.museDive.prefs.agreed.collectAsState()
+    val setup = remember(resumes, paired, agreed) { SetupState.read(context) }.copy(paired = paired, agreed = agreed)
+    var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
+    BackHandler(enabled = screen == Screen.PAIRING) {
+        screen = Screen.HOME
     }
     when (screen) {
-        Screen.SETUP -> holder.SaveableStateProvider("guide") {
-            Onboarding(resumes, onPair = openPair, onDone = {
-                context.museDive.prefs.setupStep = null
-                holder.removeState("guide")
-                refresh++
-                screen = Screen.HOME
-            })
-        }
-        Screen.HOME -> HomeScreen(setup, onDetails = { screen = Screen.DETAILS },
-            onSetup = { screen = Screen.SETUP }, onPair = openPair)
-        Screen.DETAILS -> DetailsScreen(setup, onBack = { screen = Screen.HOME },
-            onPair = openPair, onSetup = { screen = Screen.SETUP })
-        Screen.PAIRING -> PairingScreen(onBack = { screen = returnTo })
+        Screen.HOME -> HomeScreen(setup, onPair = { screen = Screen.PAIRING })
+        Screen.PAIRING -> PairingScreen(onBack = { screen = Screen.HOME })
     }
 }

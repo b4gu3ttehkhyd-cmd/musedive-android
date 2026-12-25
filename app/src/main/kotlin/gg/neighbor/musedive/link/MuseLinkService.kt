@@ -3,13 +3,11 @@
 
 package gg.neighbor.musedive.link
 
-import android.Manifest
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -28,7 +26,6 @@ import gg.neighbor.musedive.core.link.LinkState
 import gg.neighbor.musedive.cue.Notifications
 import gg.neighbor.musedive.cue.WorkNotifier
 import gg.neighbor.musedive.museDive
-import gg.neighbor.musedive.talk.TalkController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,16 +41,14 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Holds the gadget link to the owner's Muse while the owner has pressed Start (DESIGN.md 12): the connection with
- * reconnection, the command dispatcher, the talk controller and the working/finished cues.
+ * Holds the gadget link to the owner's Muse while the owner has pressed Start: the connection with
+ * reconnection, the command dispatcher and the working/finished notifications.
  */
 class MuseLinkService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val app by lazy { museDive }
     private lateinit var work: WorkNotifier
     private lateinit var dispatcher: PhoneDispatcher
-    lateinit var talk: TalkController
-        private set
     @Volatile private var connection: GadgetConnection? = null
     private var linkJob: Job? = null
     private var notificationJob: Job? = null
@@ -69,9 +64,7 @@ class MuseLinkService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        work = WorkNotifier(this) { started, ok ->
-            if (::talk.isInitialized) talk.onTabletCommandEvent(started, ok)
-        }
+        work = WorkNotifier(this)
         dispatcher = PhoneDispatcher(
             phone = AccessibilityPhone(this),
             clock = AndroidClock,
@@ -81,9 +74,7 @@ class MuseLinkService : Service() {
             listener = work,
             trace = app.status.trace,
         )
-        talk = TalkController(this, scope, { connection?.session }, { connection?.record?.nodeId }, work::replied)
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
-        // However the owner pauses (the Home switch, the notification, withdrawing consent), what runs stops at once.
         scope.launch {
             combine(app.prefs.policy, app.prefs.agreed) { policy, agreed -> policy.paused || !agreed }
                 .distinctUntilChanged()
@@ -101,36 +92,23 @@ class MuseLinkService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_PAUSE -> app.prefs.setPaused(true).also {
-                dispatcher.stopAll()
-                talk.stopSpeakingAndTurn()
-            }
-            ACTION_RESUME -> app.prefs.setPaused(false)
-            ACTION_TOGGLE_MUTE -> {
-                val nextMuted = !app.prefs.continuousMuted.value
-                app.prefs.setContinuousMuted(nextMuted)
-                if (nextMuted) talk.stopSpeakingAndTurn()
-            }
-            ACTION_INTERRUPT -> talk.interruptAndListen()
             ACTION_STOP_WORK -> {
                 dispatcher.stopAll()
                 work.stopped()
-                if (talk.isSpeaking()) talk.interruptAndListen() else talk.stopSpeakingAndTurn()
             }
             ACTION_QUIT -> {
                 app.prefs.shouldRun = false
-                app.prefs.setContinuousMode(false)
                 stopSelf()
             }
             else -> {
-                if (!promote(intent?.getBooleanExtra(EXTRA_MIC, false) == true)) {
+                if (!promote()) {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                if (app.prefs.policy.value.paused) app.prefs.setPaused(false)
                 app.prefs.shouldRun = true
                 followStatusInNotification()
                 ensureLink()
-                if (intent?.action == ACTION_TALK) talk.press()
             }
         }
         return START_STICKY
@@ -139,9 +117,7 @@ class MuseLinkService : Service() {
     override fun onDestroy() {
         instance = null
         running.value = false
-        micReady.value = false
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network) }
-        talk.shutdown()
         dispatcher.stopAll()
         scope.cancel()
         app.status.link.value = AppStatus.Link.Off
@@ -162,15 +138,9 @@ class MuseLinkService : Service() {
     private fun followStatusInNotification() {
         if (notificationJob != null) return
         notificationJob = scope.launch {
-            combine(app.status.link, app.prefs.policy, app.status.talk, app.status.continuousState) { link, policy, phase, cont ->
-                arrayOf<Any>(link, policy.paused, phase, cont)
-            }.collect { arr ->
-                val link = arr[0] as AppStatus.Link
-                val paused = arr[1] as Boolean
-                val phase = arr[2] as gg.neighbor.musedive.core.cue.TalkPhase
-                val cont = arr[3] as AppStatus.ContinuousState
+            app.status.link.collect { link ->
                 getSystemService(NotificationManager::class.java)
-                    .notify(Notifications.ID_LINK, Notifications.link(this@MuseLinkService, link, paused, phase, cont))
+                    .notify(Notifications.ID_LINK, Notifications.link(this@MuseLinkService, link))
             }
         }
     }
@@ -237,33 +207,14 @@ class MuseLinkService : Service() {
         return if (session.uploadFile(path, jpeg, path.substringAfterLast('/'), "image/jpeg")) path else null
     }
 
-    /**
-     * Foreground with the microphone only when started from something the owner can see (Android lets a service
-     * use the microphone only then); otherwise without it, and the next talk press goes through TalkActivity.
-     */
-    private fun promote(withMic: Boolean): Boolean {
-        val notification = Notifications.link(
-            this,
-            app.status.link.value,
-            app.prefs.policy.value.paused,
-            app.status.talk.value,
-            app.status.continuousState.value,
-        )
-        val micAllowed = withMic && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    private fun promote(): Boolean {
+        val notification = Notifications.link(this, app.status.link.value)
         return try {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(Notifications.ID_LINK, notification)
             } else {
-                val special = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                try {
-                    startForeground(Notifications.ID_LINK, notification,
-                        if (micAllowed) special or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else special)
-                } catch (e: SecurityException) {
-                    startForeground(Notifications.ID_LINK, notification, special)
-                    return true
-                }
+                startForeground(Notifications.ID_LINK, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             }
-            if (micAllowed) micReady.value = true
             true
         } catch (e: IllegalStateException) {
             // Android 12+ refuses a foreground start from the background (e.g. a sticky restart).
@@ -273,28 +224,18 @@ class MuseLinkService : Service() {
 
     companion object {
         const val ACTION_START = "gg.neighbor.musedive.START"
-        const val ACTION_TALK = "gg.neighbor.musedive.TALK"
-        const val ACTION_PAUSE = "gg.neighbor.musedive.PAUSE"
-        const val ACTION_RESUME = "gg.neighbor.musedive.RESUME"
-        const val ACTION_TOGGLE_MUTE = "gg.neighbor.musedive.TOGGLE_MUTE"
-        const val ACTION_INTERRUPT = "gg.neighbor.musedive.INTERRUPT"
         const val ACTION_STOP_WORK = "gg.neighbor.musedive.STOP_WORK"
         const val ACTION_QUIT = "gg.neighbor.musedive.QUIT"
-        private const val EXTRA_MIC = "microphone"
         private const val TICK_MS = 500L
         private const val LOAD_RETRY_MS = 5_000L
 
         val running = MutableStateFlow(false)
-        /** The service runs as a microphone foreground service, so a talk press can record straight away. */
-        val micReady = MutableStateFlow(false)
         @Volatile var instance: MuseLinkService? = null
             private set
 
         /** False when Android refuses a foreground start from the background (Android 12+). */
-        fun start(context: Context, withMicrophone: Boolean, talk: Boolean = false): Boolean {
-            val intent = Intent(context, MuseLinkService::class.java)
-                .setAction(if (talk) ACTION_TALK else ACTION_START)
-                .putExtra(EXTRA_MIC, withMicrophone)
+        fun start(context: Context): Boolean {
+            val intent = Intent(context, MuseLinkService::class.java).setAction(ACTION_START)
             return runCatching { context.startForegroundService(intent) }.isSuccess
         }
 

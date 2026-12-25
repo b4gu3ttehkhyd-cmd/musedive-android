@@ -1,6 +1,8 @@
 package gg.neighbor.musedive
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -8,20 +10,21 @@ import org.robolectric.RuntimeEnvironment
 
 @RunWith(RobolectricTestRunner::class)
 class AppPrefsTest {
-    @Test fun setupCanResumeAndFinish() {
-        val app = RuntimeEnvironment.getApplication()
-        AppPrefs(app).setupStep = "PAIRING"
-        assertEquals("PAIRING", AppPrefs(app).setupStep)
-        AppPrefs(app).setupStep = null
-        assertEquals(null, AppPrefs(app).setupStep)
-    }
-
-    @Test fun voiceChatSurvivesReopeningPreferences() {
+    @Test fun essentialPrefsSurviveReopeningPreferences() {
         val app = RuntimeEnvironment.getApplication()
         val prefs = AppPrefs(app)
-        val chat = checkNotNull(prefs.voiceChat())
-        assertEquals(4, chat.version())
-        assertEquals(chat, prefs.voiceChat())
-        assertEquals(chat, AppPrefs(app).voiceChat())
+        assertFalse(prefs.agreed.value)
+        assertFalse(prefs.shouldRun)
+
+        prefs.setAgreed(true)
+        prefs.shouldRun = true
+        prefs.setPaused(true)
+        prefs.setBlocked(setOf("com.example.bank"))
+
+        val reloaded = AppPrefs(app)
+        assertTrue(reloaded.agreed.value)
+        assertTrue(reloaded.shouldRun)
+        assertTrue(reloaded.policy.value.paused)
+        assertEquals(setOf("com.example.bank"), reloaded.policy.value.blockedPackages)
     }
 }
