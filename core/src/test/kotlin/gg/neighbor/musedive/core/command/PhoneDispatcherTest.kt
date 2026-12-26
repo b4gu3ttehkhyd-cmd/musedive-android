@@ -303,7 +303,7 @@ class PhoneDispatcherTest {
         policy = OwnerPolicy()
 
         // 5. Front-only system keys fail clearly on background.
-        val lockBg = dual.handle("phone.key", params("key" to "lock_screen", "display" to "background"))
+        val lockBg = dual.handle("phone.key", params("key" to "lock", "display" to "background"))
         assertEquals(false, lockBg.ok())
         assertEquals("front_display_only", lockBg.payload()["code"]!!.jsonPrimitive.content)
 

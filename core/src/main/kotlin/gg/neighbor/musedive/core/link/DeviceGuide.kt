@@ -24,7 +24,7 @@ object DeviceGuide {
         - Every `phone.*` command and `camera.capture` accepts `display`: `"auto"` (default: `background` when the hidden virtual display is active, else `front`), `"front"` (the owner's real screen), or `"background"` (the hidden virtual display; fails clearly with `background_display_unavailable` if inactive instead of touching the front screen).
         - Call `device.health` to inspect `displays.front` and `displays.background` at the same time (including `trusted` and `active_package`).
         - Every screen read, screenshot, and action returns `display` and `display_id`. Front uploads go to `gadget-data/android-screen.jpg`; background uploads go to `gadget-data/android-background-screen.jpg`.
-        - `lock_screen`, `power_dialog`, `notifications`, `quick_settings`, and `take_screenshot` only work on `display="front"`. On untrusted compat background displays (e.g. HarmonyOS), switch apps with `phone.open(..., display="background")` and use the screenshot + `(x, y)` coordinates if `a11y_tree_available` is `false`.
+        - `lock`, `power`, `notifications`, `quick_settings`, and `screenshot` only work on `display="front"`. On untrusted compat background displays (e.g. HarmonyOS), switch apps with `phone.open(..., display="background")` and use the screenshot + `(x, y)` coordinates if `a11y_tree_available` is `false`.
 
         ## App Locking (`phone.app_lock`)
         - Games and Social apps are auto-detected and grouped with shared daily pools; YouTube defaults to 20 min/day; all other apps are unlimited by default. New installs auto-join their group.
