@@ -5,7 +5,6 @@ package gg.neighbor.musedive.parent
 
 import android.app.NotificationManager
 import android.content.Context
-import gg.neighbor.musedive.core.command.ActionResults.Companion.fail
 import gg.neighbor.musedive.core.command.AppGroup
 import gg.neighbor.musedive.core.command.AppLockAlert
 import gg.neighbor.musedive.core.command.ChildScreenFrame
@@ -87,13 +86,13 @@ class ParentSyncController(context: Context) : ParentSyncActions {
 
     override suspend fun handleParentSync(params: JsonObject): JsonObject {
         val action = params["action"]?.jsonPrimitive?.content?.trim()?.lowercase()
-            ?: return fail("phone.parent_sync requires action")
+            ?: return LinkResult.error("phone.parent_sync requires action")
         return when (action) {
             "status" -> LinkResult.ok(parentSyncHealthJson())
             "push_snapshot" -> handlePushSnapshot(params)
             "push_frame" -> handlePushFrame(params)
             "push_alert" -> handlePushAlert(params)
-            else -> fail("unknown parent_sync action: $action")
+            else -> LinkResult.error("unknown parent_sync action: $action")
         }
     }
 
@@ -287,7 +286,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         val appsEl = ParentSyncJson.parseElementOrString(params["apps_json"] ?: params["apps"])
         val statusObj = statusEl as? JsonObject
         val decoded = ParentSyncJson.decodeSnapshot(statusObj, appsEl, childNameFallback = childName, syncedAtMs = now)
-            ?: return fail("push_snapshot requires status_json/status or apps_json/apps")
+            ?: return LinkResult.error("push_snapshot requires status_json/status or apps_json/apps")
 
         // Preserve previously synced apps if this push only carried status without an apps array.
         val prev = _snapshot.value
@@ -307,7 +306,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
     private fun handlePushFrame(params: JsonObject): JsonObject {
         val b64 = params["jpeg_base64"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: params["data_base64"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-            ?: return fail("push_frame requires jpeg_base64")
+            ?: return LinkResult.error("push_frame requires jpeg_base64")
         val reqId = params["req_id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
         val width = params["width"]?.jsonPrimitive?.intOrNull ?: 0
         val height = params["height"]?.jsonPrimitive?.intOrNull ?: 0
@@ -327,7 +326,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
 
     private fun handlePushAlert(params: JsonObject): JsonObject {
         val code = params["code"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-            ?: return fail("push_alert requires code")
+            ?: return LinkResult.error("push_alert requires code")
         val message = params["message"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: code
         val epochMs = params["epoch_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis()
         val childName = params["child_name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
