@@ -51,11 +51,34 @@ class AppPrefs(context: Context) {
         _backgroundDisplay.value = enabled
     }
 
+    fun loadAppLockPolicyJson(): String? = prefs.getString(APP_LOCK_POLICY, null)
+    fun saveAppLockPolicyJson(json: String) = prefs.edit().putString(APP_LOCK_POLICY, json).apply()
+
+    fun loadAppLockUsageDate(): String? = prefs.getString(APP_LOCK_USAGE_DATE, null)
+    fun loadAppLockUsageJson(): String? = prefs.getString(APP_LOCK_USAGE_JSON, null)
+    fun saveAppLockUsage(date: String, json: String) =
+        prefs.edit().putString(APP_LOCK_USAGE_DATE, date).putString(APP_LOCK_USAGE_JSON, json).apply()
+
+    fun loadSuspendedPackages(): Set<String> = prefs.getStringSet(APP_LOCK_SUSPENDED, emptySet()).orEmpty().toSet()
+    fun saveSuspendedPackages(packages: Set<String>) = prefs.edit().putStringSet(APP_LOCK_SUSPENDED, packages).apply()
+
+    fun loadPendingUnsuspend(): Set<String> = prefs.getStringSet(APP_LOCK_PENDING_UNSUSPEND, emptySet()).orEmpty().toSet()
+    fun savePendingUnsuspend(packages: Set<String>) = prefs.edit().putStringSet(APP_LOCK_PENDING_UNSUSPEND, packages).apply()
+
+    fun loadAppLockAlertsJson(): String? = prefs.getString(APP_LOCK_ALERTS, null)
+    fun saveAppLockAlertsJson(json: String) = prefs.edit().putString(APP_LOCK_ALERTS, json).apply()
+
     companion object {
         private const val PAUSED = "paused"
         private const val BLOCKED = "blocked_packages"
         private const val AGREED = "disclosure_agreed"
         private const val SHOULD_RUN = "should_run"
         private const val BACKGROUND_DISPLAY = "background_display"
+        private const val APP_LOCK_POLICY = "app_lock_policy"
+        private const val APP_LOCK_USAGE_DATE = "app_lock_usage_date"
+        private const val APP_LOCK_USAGE_JSON = "app_lock_usage_json"
+        private const val APP_LOCK_SUSPENDED = "app_lock_suspended"
+        private const val APP_LOCK_PENDING_UNSUSPEND = "app_lock_pending_unsuspend"
+        private const val APP_LOCK_ALERTS = "app_lock_alerts"
     }
 }

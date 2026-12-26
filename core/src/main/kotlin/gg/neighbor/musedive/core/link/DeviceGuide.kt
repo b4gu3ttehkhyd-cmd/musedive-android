@@ -26,6 +26,11 @@ object DeviceGuide {
         - Every screen read, screenshot, and action returns `display` and `display_id`. Front uploads go to `gadget-data/android-screen.jpg`; background uploads go to `gadget-data/android-background-screen.jpg`.
         - `lock_screen`, `power_dialog`, `notifications`, `quick_settings`, and `take_screenshot` only work on `display="front"`. On untrusted compat background displays (e.g. HarmonyOS), switch apps with `phone.open(..., display="background")` and use the screenshot + `(x, y)` coordinates if `a11y_tree_available` is `false`.
 
+        ## App Locking (`phone.app_lock`)
+        - Games and Social apps are auto-detected and grouped with shared daily pools; YouTube defaults to 20 min/day; all other apps are unlimited by default. New installs auto-join their group.
+        - Use `phone.app_lock` with `action`: `status`, `list_apps`, `block`, `unblock` (optional `duration_min`), `set_limit`, `set_unlimited`, `set_group_limit`, `move_group`, `reset_usage`, `set_enabled`, `set_pin`, or `clear_alerts`.
+        - Check `device.health` -> `app_lock` for enforcement mode (`shizuku_suspend` vs `overlay_fallback`), `embedded_server_state`, `suspended_packages`, `pending_unsuspend`, and tamper alerts.
+
         ## Notes
         - Coordinates are dp (density-independent pixels) with origin `(0, 0)` at the top-left of the targeted display (status bar included).
         - Text entries may carry `editable`, `focused`, `checked`, `selected`, `hint` (a field's placeholder) and `password` (a password field: its content is never read, but you may type into it when the user asks).

@@ -39,7 +39,18 @@ its SDK sources and stating that it was modified.
 | kotlinx-coroutines, kotlinx-serialization | Apache-2.0 |
 | OkHttp | Apache-2.0 |
 | AndroidX / Jetpack Compose | Apache-2.0 |
+| Shizuku API & Provider (`dev.rikka.shizuku`) | Apache-2.0 |
 | JUnit | Eclipse Public License 2.0 (tests only) |
+
+## Shizuku (RikkaW / Shizuku contributors, Apache-2.0)
+
+<https://github.com/RikkaApps/Shizuku> (forked at <https://github.com/b4gu3ttehkhyd-cmd/Shizuku>).
+Copyright RikkaW and Shizuku contributors. Licensed under the Apache License, Version 2.0 (same text as [LICENSE](LICENSE)).
+
+| File in this repository | Based on |
+|---|---|
+| `app/src/main/kotlin/.../vdisplay/EmbeddedShizukuServer.kt` | `server/src/main/java/rikka/shizuku/server/ShizukuService.java`, `BinderSender.java`, `api/IContentProviderUtils.java`, and `manager/src/main/jni/starter.cpp`, adapted for embedded UID 2000 execution inside MuseDive |
+| `app/src/main/kotlin/.../vdisplay/EmbeddedServerProvider.kt` | Shizuku `ShizukuProvider` binder delivery pattern, adapted for MuseDive's embedded server |
 
 ## Avatar renderer
 

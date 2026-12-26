@@ -87,11 +87,17 @@ class MuseLinkService : Service() {
             }
         }
         scope.launch {
+            var halfTicks = 0
             while (isActive) {
                 work.tick()
+                if (++halfTicks % 2 == 0) {
+                    app.appLock.tickOneSecond()
+                }
                 delay(TICK_MS)
             }
         }
+        app.virtualDisplay.ensureShellService()
+        app.appLock.reconcileAsync()
         instance = this
         running.value = true
     }
@@ -113,7 +119,9 @@ class MuseLinkService : Service() {
                 }
                 if (app.prefs.policy.value.paused) app.prefs.setPaused(false)
                 app.prefs.shouldRun = true
+                app.virtualDisplay.ensureShellService()
                 if (app.prefs.backgroundDisplay.value) app.virtualDisplay.start()
+                app.appLock.reconcileAsync()
                 followStatusInNotification()
                 ensureLink()
             }
@@ -121,7 +129,26 @@ class MuseLinkService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        app.appLock.flushUsageNow()
+        if (app.prefs.shouldRun) {
+            app.appLock.recordAlert("recents_swiped", "MuseDive task was swiped from recents; scheduling restart.")
+            val ping = Intent(this, gg.neighbor.musedive.applock.BootAndWatchdogReceiver::class.java)
+                .setAction(gg.neighbor.musedive.applock.BootAndWatchdogReceiver.ACTION_WATCHDOG_RESTART)
+            val pi = PendingIntent.getBroadcast(
+                this, 4299, ping,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            runCatching {
+                val am = getSystemService(android.app.AlarmManager::class.java)
+                am?.set(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, android.os.SystemClock.elapsedRealtime() + 2_000L, pi)
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        app.appLock.flushUsageNow()
         instance = null
         running.value = false
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network) }

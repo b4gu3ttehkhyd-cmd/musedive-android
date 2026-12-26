@@ -1,0 +1,84 @@
+// Copyright 2026 notef
+// SPDX-License-Identifier: Apache-2.0
+
+package gg.neighbor.musedive.applock
+
+import android.view.accessibility.AccessibilityNodeInfo
+
+/**
+ * Lightweight Settings / PackageInstaller page detector for [gg.neighbor.musedive.a11y.PilotAccessibilityService].
+ * Leaves normal Settings pages (Wi-Fi, Bluetooth, Display, Sound) untouched and only intercepts pages
+ * that can uninstall, force-stop, disable Accessibility/overlay, or deactivate Device Admin for MuseDive.
+ */
+object SettingsGuard {
+    private val GUARDED_PACKAGES = setOf(
+        "com.android.settings",
+        "com.huawei.systemmanager",
+        "com.hihonor.systemmanager",
+        "com.android.packageinstaller",
+        "com.google.android.packageinstaller",
+        "com.samsung.android.lool",
+        "com.samsung.android.packageinstaller",
+    )
+
+    private val APP_IDENTIFIERS = listOf("musedive", "gg.neighbor.musedive")
+
+    private val UNINSTALL_WORDS = listOf("uninstall", "delete app", "卸载")
+    private val FORCE_STOP_WORDS = listOf("force stop", "clear data", "clear storage", "强行停止", "清除数据", "停用")
+    private val DEVICE_ADMIN_WORDS = listOf("device admin", "deactivate", "设备管理器", "取消激活", "设备管理应用")
+    private val ACCESSIBILITY_WORDS = listOf("accessibility", "use musedive", "无障碍", "辅助功能", "已安装的服务")
+    private val OVERLAY_WORDS = listOf("appear on top", "display over", "draw over", "app launch", "悬浮窗", "应用启动管理")
+
+    fun isGuardedHostPackage(packageName: String?): Boolean =
+        packageName != null && packageName in GUARDED_PACKAGES
+
+    /**
+     * Inspects up to 120 visible nodes in the active Settings/Installer window.
+     * Returns a tamper tag (`uninstall`, `force_stop`, `device_admin`, `accessibility_settings`, `overlay_settings`)
+     * or null if this page does not threaten MuseDive.
+     */
+    fun detectTamperTarget(packageName: String?, root: AccessibilityNodeInfo?, eventText: String = ""): String? {
+        if (!isGuardedHostPackage(packageName)) return null
+        val collected = StringBuilder(eventText.lowercase())
+        if (root != null) {
+            val budget = intArrayOf(120)
+            collectText(root, collected, budget)
+        }
+        val text = collected.toString()
+        if (text.isBlank()) return null
+
+        val mentionsMuseDive = APP_IDENTIFIERS.any { it in text }
+        if (!mentionsMuseDive) {
+            // Also guard the top-level Device Admin deactivation dialog if a PackageInstaller / Admin prompt omits full name.
+            if (packageName in setOf("com.android.packageinstaller", "com.google.android.packageinstaller", "com.samsung.android.packageinstaller") &&
+                UNINSTALL_WORDS.any { it in text } && "musedive" in text
+            ) {
+                return "uninstall"
+            }
+            return null
+        }
+
+        return when {
+            DEVICE_ADMIN_WORDS.any { it in text } -> "device_admin"
+            ACCESSIBILITY_WORDS.any { it in text } -> "accessibility_settings"
+            UNINSTALL_WORDS.any { it in text } -> "uninstall"
+            FORCE_STOP_WORDS.any { it in text } -> "force_stop"
+            OVERLAY_WORDS.any { it in text } -> "overlay_settings"
+            else -> null
+        }
+    }
+
+    private fun collectText(node: AccessibilityNodeInfo, out: StringBuilder, budget: IntArray) {
+        if (budget[0]-- <= 0 || out.length > 4_000) return
+        node.text?.toString()?.takeIf { it.isNotBlank() }?.let {
+            out.append(' ').append(it.lowercase())
+        }
+        node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let {
+            out.append(' ').append(it.lowercase())
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectText(child, out, budget)
+        }
+    }
+}

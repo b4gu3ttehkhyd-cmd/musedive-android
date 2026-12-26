@@ -35,17 +35,26 @@ import kotlin.system.exitProcess
  */
 class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     private val injectedContext: Context?
+    private val embeddedMode: Boolean
 
     constructor() : super() {
         injectedContext = null
+        embeddedMode = false
     }
 
     constructor(context: Context) : super() {
         injectedContext = context
+        embeddedMode = false
+    }
+
+    constructor(embedded: Boolean) : super() {
+        injectedContext = null
+        embeddedMode = embedded
     }
 
     private val displayLock = Any()
     private val imageLock = Any()
+    private val watchdogLock = Any()
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var imageThread: HandlerThread? = null
@@ -55,7 +64,16 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     @Volatile private var trustedDisplay: Boolean = false
     @Volatile private var trustedUnsupported: Boolean = false
 
+    @Volatile private var watchdogActive: Boolean = false
+    @Volatile private var watchdogAppPackage: String = ""
+    @Volatile private var watchdogA11yComponent: String = ""
+    @Volatile private var watchdogServiceComponent: String = ""
+    @Volatile private var watchdogLockedPackages: List<String> = emptyList()
+    private var watchdogThread: Thread? = null
+    private val watchdogEvents = ArrayDeque<String>()
+
     override fun destroy() {
+        watchdogActive = false
         releaseDisplay()
         exitProcess(0)
     }
@@ -65,6 +83,8 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     override fun lastError(): String = lastErr
 
     override fun isTrustedDisplay(): Boolean = trustedDisplay
+
+    override fun isEmbeddedServer(): Boolean = embeddedMode
 
     @SuppressLint("WrongConstant")
     override fun ensureDisplay(width: Int, height: Int, densityDpi: Int): Int = synchronized(displayLock) {
@@ -422,17 +442,167 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         }
     }
 
+    override fun setPackageSuspended(packageName: String?, suspended: Boolean): Boolean {
+        val pkg = packageName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (suspended && (pkg == watchdogAppPackage || pkg in PROTECTED_PACKAGES)) {
+            lastErr = "protected_package:$pkg"
+            return false
+        }
+        val cmd = if (suspended) "suspend" else "unsuspend"
+        val ok = runCmd("cmd", "package", cmd, "--user", "0", pkg) || runCmd("pm", cmd, pkg)
+        if (!ok) {
+            lastErr = "${cmd}_failed:$pkg"
+            return false
+        }
+        if (suspended) {
+            runCmd("am", "force-stop", pkg)
+        }
+        return true
+    }
+
+    override fun isPackageSuspended(packageName: String?): Boolean {
+        val pkg = packageName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val pm = resolveShellContext()?.packageManager
+            val direct = runCatching { pm?.isPackageSuspended(pkg) }.getOrNull()
+            if (direct != null) return direct
+        }
+        val dump = runCmdOutput("dumpsys", "package", pkg)
+        return dump.contains("suspended=true", ignoreCase = true)
+    }
+
+    override fun forceStopPackage(packageName: String?): Boolean {
+        val pkg = packageName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (pkg == watchdogAppPackage || pkg in PROTECTED_PACKAGES) return false
+        return runCmd("am", "force-stop", pkg)
+    }
+
+    override fun configureWatchdog(
+        active: Boolean,
+        appPackage: String?,
+        a11yComponent: String?,
+        serviceComponent: String?,
+        lockedPackages: Array<String>?,
+    ) {
+        synchronized(watchdogLock) {
+            watchdogActive = active
+            watchdogAppPackage = appPackage?.trim().orEmpty()
+            watchdogA11yComponent = a11yComponent?.trim().orEmpty()
+            watchdogServiceComponent = serviceComponent?.trim().orEmpty()
+            watchdogLockedPackages = lockedPackages?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.orEmpty()
+            if (active && (watchdogThread == null || watchdogThread?.isAlive != true)) {
+                watchdogThread = Thread(::runWatchdogLoop, "musedive-uid2000-watchdog").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+        }
+    }
+
+    override fun drainWatchdogEvents(): Array<String> = synchronized(watchdogLock) {
+        if (watchdogEvents.isEmpty()) return emptyArray()
+        val copy = watchdogEvents.toTypedArray()
+        watchdogEvents.clear()
+        copy
+    }
+
+    private fun queueWatchdogEvent(code: String) = synchronized(watchdogLock) {
+        if (watchdogEvents.lastOrNull() == code) return@synchronized
+        if (watchdogEvents.size >= 32) watchdogEvents.removeFirst()
+        watchdogEvents.addLast(code)
+    }
+
+    private fun runWatchdogLoop() {
+        var tick = 0
+        while (true) {
+            try {
+                Thread.sleep(WATCHDOG_INTERVAL_MS)
+            } catch (_: InterruptedException) {
+                return
+            }
+            if (!watchdogActive) continue
+            val appPkg = watchdogAppPackage
+            val a11yComp = watchdogA11yComponent
+            val svcComp = watchdogServiceComponent
+            val locked = watchdogLockedPackages
+
+            // 1. Re-assert Accessibility service if turned off (UID 2000 holds WRITE_SECURE_SETTINGS).
+            if (a11yComp.isNotEmpty()) {
+                val current = runCmdOutput("settings", "get", "secure", "enabled_accessibility_services").trim()
+                val enabled = runCmdOutput("settings", "get", "secure", "accessibility_enabled").trim()
+                val hasComp = current.split(':').any { it.trim() == a11yComp }
+                if (!hasComp || enabled != "1") {
+                    val next = if (current.isBlank() || current == "null") a11yComp
+                    else if (hasComp) current
+                    else "$current:$a11yComp"
+                    val ok1 = runCmd("settings", "put", "secure", "enabled_accessibility_services", next)
+                    val ok2 = runCmd("settings", "put", "secure", "accessibility_enabled", "1")
+                    queueWatchdogEvent(if (ok1 && ok2) "a11y_reasserted" else "a11y_reassert_failed")
+                }
+            }
+
+            // 2. Periodically re-assert overlay & background AppOps + Doze whitelist (every ~30s).
+            if (appPkg.isNotEmpty() && tick % 5 == 0) {
+                runCmd("appops", "set", appPkg, "SYSTEM_ALERT_WINDOW", "allow")
+                runCmd("appops", "set", appPkg, "RUN_IN_BACKGROUND", "allow")
+                runCmd("appops", "set", appPkg, "RUN_ANY_IN_BACKGROUND", "allow")
+                runCmd("dumpsys", "deviceidle", "whitelist", "+$appPkg")
+            }
+
+            // 3. Recover if MuseDive's app process was force-stopped or killed while protection is ON.
+            if (appPkg.isNotEmpty() && svcComp.isNotEmpty()) {
+                val pid = runCmdOutput("pidof", appPkg).trim()
+                if (pid.isEmpty()) {
+                    val restarted = runCmd("am", "start-foreground-service", "-n", svcComp, "-a", "gg.neighbor.musedive.START") ||
+                        runCmd("am", "startservice", "-n", svcComp, "-a", "gg.neighbor.musedive.START")
+                    if (restarted) queueWatchdogEvent("force_stop_recovered")
+                }
+            }
+
+            // 4. Re-assert pm suspend for locked packages if anything unsuspended them externally.
+            if (locked.isNotEmpty() && tick % 2 == 0) {
+                for (pkg in locked) {
+                    if (!watchdogActive) break
+                    if (pkg == appPkg || pkg in PROTECTED_PACKAGES) continue
+                    if (!isPackageSuspended(pkg)) {
+                        if (setPackageSuspended(pkg, true)) {
+                            queueWatchdogEvent("suspend_reasserted:$pkg")
+                        }
+                    }
+                }
+            }
+            tick++
+        }
+    }
+
     private fun runCmd(vararg args: String): Boolean = runCatching {
         val proc = ProcessBuilder(*args).redirectErrorStream(true).start()
         proc.inputStream.bufferedReader().readText()
         proc.waitFor() == 0
     }.getOrDefault(false)
 
+    private fun runCmdOutput(vararg args: String): String = runCatching {
+        val proc = ProcessBuilder(*args).redirectErrorStream(true).start()
+        val out = proc.inputStream.bufferedReader().readText()
+        proc.waitFor()
+        out
+    }.getOrDefault("")
+
     private companion object {
         const val DISPLAY_NAME = "MuseDiveVirtual"
         const val SHELL_PACKAGE = "com.android.shell"
         const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
         const val MAX_BINDER_JPEG_BYTES = 400_000
+        const val WATCHDOG_INTERVAL_MS = 6_000L
+        val PROTECTED_PACKAGES = setOf(
+            "android",
+            "com.android.systemui",
+            "com.android.settings",
+            "com.android.phone",
+            "com.android.dialer",
+            "com.google.android.dialer",
+            "moe.shizuku.privileged.api",
+        )
 
         // AOSP DisplayManager virtual display flags (matches scrcpy --new-display).
         const val FLAG_PUBLIC = 1 shl 0

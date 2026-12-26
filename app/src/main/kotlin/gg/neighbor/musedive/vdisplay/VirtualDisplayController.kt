@@ -41,9 +41,13 @@ class VirtualDisplayController(context: Context) {
     val error: StateFlow<String?> = _error.asStateFlow()
 
     @Volatile private var remote: IVirtualDisplayService? = null
-    @Volatile private var bound = false
-    @Volatile private var wantActive = false
+    @Volatile private var boundExternal = false
+    @Volatile private var usingEmbedded = false
+    @Volatile private var wantDisplay = false
+    @Volatile private var wantShell = false
     @Volatile private var pendingPermissionRequest = false
+    @Volatile var onServerConnected: (() -> Unit)? = null
+    @Volatile var onServerLost: ((String) -> Unit)? = null
 
     val widthPx: Int = DEFAULT_WIDTH_PX
     val heightPx: Int = DEFAULT_HEIGHT_PX
@@ -51,6 +55,10 @@ class VirtualDisplayController(context: Context) {
     val density: Float = DEFAULT_DENSITY_DPI / 160f
 
     val isActive: Boolean get() = _activeDisplayId.value != null && remote != null
+    val isServerConnected: Boolean get() = remote != null
+    val isEmbeddedServer: Boolean get() = usingEmbedded && remote != null
+
+    val adbStartCommand: String by lazy { EmbeddedShizukuServer.ensureStartScript(app) }
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(app.packageName, VirtualDisplayShellService::class.java.name))
@@ -61,42 +69,59 @@ class VirtualDisplayController(context: Context) {
             .version(BuildConfig.VERSION_CODE)
     }
 
+    private val embeddedListener = object : EmbeddedServerProvider.Listener {
+        override fun onEmbeddedBinderReceived(service: IVirtualDisplayService) {
+            remote = service
+            usingEmbedded = true
+            _shizuku.value = ShizukuState.READY
+            _error.value = null
+            worker.execute {
+                onServerConnected?.invoke()
+                if (wantDisplay) ensureDisplayOn(service)
+            }
+        }
+
+        override fun onEmbeddedBinderDead() {
+            if (!usingEmbedded) return
+            usingEmbedded = false
+            remote = null
+            _activeDisplayId.value = null
+            _displayState.value = if (wantDisplay) DisplayState.ERROR else DisplayState.OFF
+            _error.value = "embedded_server_died"
+            refreshShizukuStatus()
+            onServerLost?.invoke("embedded_server_died")
+        }
+    }
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            if (usingEmbedded && EmbeddedServerProvider.isAlive()) return
             val stub = IVirtualDisplayService.Stub.asInterface(service)
             remote = stub
-            bound = true
+            boundExternal = true
             worker.execute {
-                if (!wantActive) {
+                onServerConnected?.invoke()
+                if (!wantDisplay) {
                     runCatching { stub.releaseDisplay() }
                     return@execute
                 }
-                val id = runCatching { stub.ensureDisplay(widthPx, heightPx, densityDpi) }.getOrElse { -1 }
-                if (id > 0 && wantActive) {
-                    val trusted = runCatching { stub.isTrustedDisplay() }.getOrDefault(true)
-                    _activeDisplayId.value = id
-                    _displayState.value = if (trusted) DisplayState.ACTIVE else DisplayState.ACTIVE_COMPAT
-                    _error.value = null
-                } else {
-                    val reason = runCatching { stub.lastError() }.getOrNull().orEmpty().ifBlank { "virtual_display_failed" }
-                    _activeDisplayId.value = null
-                    _displayState.value = DisplayState.ERROR
-                    _error.value = reason
-                }
+                ensureDisplayOn(stub)
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            if (usingEmbedded) return
             remote = null
-            bound = false
+            boundExternal = false
             _activeDisplayId.value = null
-            if (wantActive) {
+            if (wantDisplay) {
                 _displayState.value = DisplayState.ERROR
                 _error.value = "shizuku_disconnected"
             } else {
                 _displayState.value = DisplayState.OFF
             }
             refreshShizukuStatus()
+            onServerLost?.invoke("shizuku_disconnected")
         }
     }
 
@@ -105,33 +130,55 @@ class VirtualDisplayController(context: Context) {
         if (pendingPermissionRequest && state == ShizukuState.NEEDS_PERMISSION) {
             pendingPermissionRequest = false
             requestPermission()
-        } else if (wantActive && state == ShizukuState.READY && !isActive) {
-            start()
+        } else if (state == ShizukuState.READY) {
+            if (wantDisplay && !isActive) start()
+            else if (wantShell && !isServerConnected) ensureShellService()
         }
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        if (usingEmbedded) return@OnBinderDeadListener
         remote = null
-        bound = false
+        boundExternal = false
         _activeDisplayId.value = null
-        _displayState.value = if (wantActive) DisplayState.ERROR else DisplayState.OFF
+        _displayState.value = if (wantDisplay) DisplayState.ERROR else DisplayState.OFF
         refreshShizukuStatus()
+        onServerLost?.invoke("shizuku_binder_dead")
     }
 
     private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode != REQUEST_CODE_SHIZUKU) return@OnRequestPermissionResultListener
         pendingPermissionRequest = false
         refreshShizukuStatus()
-        if (grantResult == PackageManager.PERMISSION_GRANTED && wantActive) start()
+        if (grantResult == PackageManager.PERMISSION_GRANTED) {
+            if (wantDisplay) start() else if (wantShell) ensureShellService()
+        }
     }
 
     init {
+        runCatching { EmbeddedShizukuServer.ensureStartScript(app) }
+        EmbeddedServerProvider.addListener(embeddedListener)
         runCatching {
             Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
             Shizuku.addBinderDeadListener(binderDeadListener)
             Shizuku.addRequestPermissionResultListener(permissionResultListener)
         }
         refreshShizukuStatus()
+    }
+
+    private fun ensureDisplayOn(stub: IVirtualDisplayService) {
+        val id = runCatching { stub.ensureDisplay(widthPx, heightPx, densityDpi) }.getOrElse { -1 }
+        if (id > 0 && wantDisplay) {
+            val trusted = runCatching { stub.isTrustedDisplay() }.getOrDefault(true)
+            _activeDisplayId.value = id
+            _displayState.value = if (trusted) DisplayState.ACTIVE else DisplayState.ACTIVE_COMPAT
+            _error.value = null
+        } else {
+            val reason = runCatching { stub.lastError() }.getOrNull().orEmpty().ifBlank { "virtual_display_failed" }
+            _activeDisplayId.value = null
+            _displayState.value = DisplayState.ERROR
+            _error.value = reason
+        }
     }
 
     fun refreshShizukuStatus(): ShizukuState {
@@ -163,8 +210,28 @@ class VirtualDisplayController(context: Context) {
         }.getOrDefault(false)
     }
 
+    /** Ensures the UID 2000 shell service is connected for app locking/watchdog even when virtual display is OFF. */
+    fun ensureShellService() {
+        wantShell = true
+        EmbeddedServerProvider.service()?.let { emb ->
+            remote = emb
+            usingEmbedded = true
+            _shizuku.value = ShizukuState.READY
+            return
+        }
+        val state = refreshShizukuStatus()
+        if (state != ShizukuState.READY || remote != null) return
+        runCatching { Shizuku.bindUserService(userServiceArgs, connection) }
+    }
+
     fun start() {
-        wantActive = true
+        wantDisplay = true
+        wantShell = true
+        EmbeddedServerProvider.service()?.let { emb ->
+            remote = emb
+            usingEmbedded = true
+            _shizuku.value = ShizukuState.READY
+        }
         val state = refreshShizukuStatus()
         if (state != ShizukuState.READY) {
             _activeDisplayId.value = null
@@ -180,19 +247,7 @@ class VirtualDisplayController(context: Context) {
                 return
             }
             _displayState.value = DisplayState.STARTING
-            worker.execute {
-                val id = runCatching { existing.ensureDisplay(widthPx, heightPx, densityDpi) }.getOrElse { -1 }
-                if (id > 0 && wantActive) {
-                    val trusted = runCatching { existing.isTrustedDisplay() }.getOrDefault(true)
-                    _activeDisplayId.value = id
-                    _displayState.value = if (trusted) DisplayState.ACTIVE else DisplayState.ACTIVE_COMPAT
-                    _error.value = null
-                } else {
-                    _activeDisplayId.value = null
-                    _displayState.value = DisplayState.ERROR
-                    _error.value = runCatching { existing.lastError() }.getOrNull().orEmpty().ifBlank { "virtual_display_failed" }
-                }
-            }
+            worker.execute { ensureDisplayOn(existing) }
             return
         }
         _displayState.value = DisplayState.STARTING
@@ -206,15 +261,20 @@ class VirtualDisplayController(context: Context) {
     }
 
     fun stop() {
-        wantActive = false
+        wantDisplay = false
         pendingPermissionRequest = false
-        val current = remote
-        remote = null
-        val wasBound = bound
-        bound = false
         _activeDisplayId.value = null
         _displayState.value = DisplayState.OFF
         _error.value = null
+        val current = remote
+        if (usingEmbedded || wantShell) {
+            // Keep the embedded / shell service connected for app-lock suspension and watchdog!
+            worker.execute { runCatching { current?.releaseDisplay() } }
+            return
+        }
+        remote = null
+        val wasBound = boundExternal
+        boundExternal = false
         worker.execute {
             runCatching { current?.releaseDisplay() }
             if (wasBound) {
@@ -223,33 +283,68 @@ class VirtualDisplayController(context: Context) {
         }
     }
 
-    fun launchApp(packageName: String, componentName: String?): Boolean = callRemote(false) {
+    fun launchApp(packageName: String, componentName: String?): Boolean = callDisplayRemote(false) {
         it.launchApp(packageName, componentName)
     }
 
-    fun tap(x: Float, y: Float, holdMs: Long, secondTapGapMs: Long): Boolean = callRemote(false) {
+    fun tap(x: Float, y: Float, holdMs: Long, secondTapGapMs: Long): Boolean = callDisplayRemote(false) {
         it.tap(x, y, holdMs, secondTapGapMs)
     }
 
-    fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean = callRemote(false) {
+    fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean = callDisplayRemote(false) {
         it.swipe(x1, y1, x2, y2, durationMs)
     }
 
-    fun keyEvent(keyCode: Int): Boolean = callRemote(false) {
+    fun keyEvent(keyCode: Int): Boolean = callDisplayRemote(false) {
         it.keyEvent(keyCode)
     }
 
-    fun inputText(text: String): Boolean = callRemote(false) {
+    fun inputText(text: String): Boolean = callDisplayRemote(false) {
         it.inputText(text)
     }
 
-    fun captureJpeg(maxSide: Int, quality: Double): ByteArray? = callRemote(null) {
+    fun captureJpeg(maxSide: Int, quality: Double): ByteArray? = callDisplayRemote(null) {
         it.captureJpeg(maxSide, (quality * 100).toInt().coerceIn(10, 95))
     }
 
-    private inline fun <T> callRemote(fallback: T, block: (IVirtualDisplayService) -> T): T {
-        val stub = remote ?: return fallback
+    fun setPackageSuspended(packageName: String, suspended: Boolean): Boolean = callShellRemote(false) {
+        it.setPackageSuspended(packageName, suspended)
+    }
+
+    fun isPackageSuspended(packageName: String): Boolean = callShellRemote(false) {
+        it.isPackageSuspended(packageName)
+    }
+
+    fun forceStopPackage(packageName: String): Boolean = callShellRemote(false) {
+        it.forceStopPackage(packageName)
+    }
+
+    fun configureWatchdog(
+        active: Boolean,
+        appPackage: String,
+        a11yComponent: String,
+        serviceComponent: String,
+        lockedPackages: List<String>,
+    ) {
+        callShellRemote(Unit) {
+            it.configureWatchdog(active, appPackage, a11yComponent, serviceComponent, lockedPackages.toTypedArray())
+        }
+    }
+
+    fun drainWatchdogEvents(): List<String> = callShellRemote(emptyList()) {
+        it.drainWatchdogEvents()?.toList().orEmpty()
+    }
+
+    private inline fun <T> callDisplayRemote(fallback: T, block: (IVirtualDisplayService) -> T): T {
         if (_activeDisplayId.value == null) return fallback
+        return callShellRemote(fallback, block)
+    }
+
+    private inline fun <T> callShellRemote(fallback: T, block: (IVirtualDisplayService) -> T): T {
+        val stub = remote ?: EmbeddedServerProvider.service()?.also {
+            remote = it
+            usingEmbedded = true
+        } ?: return fallback
         return try {
             block(stub)
         } catch (_: RemoteException) {
@@ -262,22 +357,23 @@ class VirtualDisplayController(context: Context) {
     }
 
     private fun handleRemoteLost() {
+        val reason = if (usingEmbedded) "embedded_server_lost" else "shizuku_lost"
+        usingEmbedded = false
         remote = null
-        bound = false
+        boundExternal = false
         _activeDisplayId.value = null
-        _displayState.value = if (wantActive) DisplayState.ERROR else DisplayState.OFF
-        _error.value = "shizuku_lost"
+        _displayState.value = if (wantDisplay) DisplayState.ERROR else DisplayState.OFF
+        _error.value = reason
         refreshShizukuStatus()
+        onServerLost?.invoke(reason)
     }
 
     private fun computeShizukuState(): ShizukuState {
+        if (EmbeddedServerProvider.isAlive()) return ShizukuState.READY
         val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!binderAlive) {
-            val installed = runCatching {
-                app.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
-                true
-            }.getOrDefault(false)
-            return if (installed) ShizukuState.NOT_RUNNING else ShizukuState.NOT_INSTALLED
+            // Embedded server is built into MuseDive, so no separate Shizuku app is required: report NOT_RUNNING.
+            return ShizukuState.NOT_RUNNING
         }
         val preV11 = runCatching { Shizuku.isPreV11() }.getOrDefault(true)
         if (preV11) return ShizukuState.NOT_RUNNING

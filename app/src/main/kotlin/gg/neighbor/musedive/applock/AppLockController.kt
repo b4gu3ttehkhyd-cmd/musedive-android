@@ -1,0 +1,691 @@
+// Copyright 2026 notef
+// SPDX-License-Identifier: Apache-2.0
+
+package gg.neighbor.musedive.applock
+
+import android.app.KeyguardManager
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.PowerManager
+import gg.neighbor.musedive.a11y.AppLauncher
+import gg.neighbor.musedive.a11y.PilotAccessibilityService
+import gg.neighbor.musedive.core.command.ActionResults.Companion.fail
+import gg.neighbor.musedive.core.command.AppGroup
+import gg.neighbor.musedive.core.command.AppLockActions
+import gg.neighbor.musedive.core.command.AppLockAlert
+import gg.neighbor.musedive.core.command.AppLockClassifier
+import gg.neighbor.musedive.core.command.AppLockDecision
+import gg.neighbor.musedive.core.command.AppLockEvaluator
+import gg.neighbor.musedive.core.command.AppLockJson
+import gg.neighbor.musedive.core.command.AppLockPolicy
+import gg.neighbor.musedive.core.command.AppLockRule
+import gg.neighbor.musedive.core.command.AppOverrideMode
+import gg.neighbor.musedive.core.command.InstalledAppMeta
+import gg.neighbor.musedive.core.command.OwnerPinCrypto
+import gg.neighbor.musedive.core.command.Params
+import gg.neighbor.musedive.core.link.LinkResult
+import gg.neighbor.musedive.link.MuseLinkService
+import gg.neighbor.musedive.museDive
+import java.time.LocalDate
+import java.util.concurrent.Executors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+/**
+ * Child app-lock engine: auto-groups Games & Social with shared daily pools, YouTube 20 min/day default,
+ * new-install auto-join, embedded Shizuku `pm suspend` + Accessibility overlay fallback, UID 2000 watchdog
+ * coordination, Owner PIN maintenance window & clean removal, and tamper alerts in `device.health`.
+ */
+class AppLockController(context: Context) : AppLockActions {
+    private val app = context.applicationContext
+    private val museApp by lazy { app.museDive }
+    private val prefs by lazy { museApp.prefs }
+    private val vd by lazy { museApp.virtualDisplay }
+    private val launcher = AppLauncher(app)
+    private val worker = Executors.newSingleThreadExecutor()
+    private val lock = Any()
+
+    private var policy: AppLockPolicy
+    private var usageDate: String
+    private val usageByPackage = linkedMapOf<String, Int>()
+    private val suspendedPackages = linkedSetOf<String>()
+    private val pendingUnsuspend = linkedSetOf<String>()
+    private val overlayBlockedPackages = linkedSetOf<String>()
+    private val alerts = ArrayDeque<AppLockAlert>()
+
+    @Volatile private var currentFrontPackage: String? = null
+    @Volatile private var ownerUnlockedUntilMs: Long = 0L
+    @Volatile private var consecutivePinFailures: Int = 0
+    @Volatile private var ticksSinceFlush: Int = 0
+    @Volatile private var cachedInstalled: List<InstalledAppMeta> = emptyList()
+    @Volatile private var cachedInstalledAtMs: Long = 0L
+
+    init {
+        policy = runCatching {
+            val raw = prefs.loadAppLockPolicyJson()
+            if (raw.isNullOrBlank()) AppLockPolicy()
+            else AppLockJson.decodePolicy(Json.parseToJsonElement(raw).jsonObject)
+        }.getOrElse { AppLockPolicy() }
+
+        usageDate = prefs.loadAppLockUsageDate() ?: todayStr()
+        runCatching {
+            val rawUsage = prefs.loadAppLockUsageJson()
+            if (!rawUsage.isNullOrBlank()) {
+                val obj = Json.parseToJsonElement(rawUsage).jsonObject
+                for ((k, v) in obj) {
+                    v.jsonPrimitive.intOrNull?.let { if (it > 0) usageByPackage[k] = it }
+                }
+            }
+        }
+        suspendedPackages += prefs.loadSuspendedPackages()
+        pendingUnsuspend += prefs.loadPendingUnsuspend()
+        runCatching {
+            val rawAlerts = prefs.loadAppLockAlertsJson()
+            if (!rawAlerts.isNullOrBlank()) {
+                AppLockJson.decodeAlerts(Json.parseToJsonElement(rawAlerts)).takeLast(MAX_ALERTS).forEach(alerts::addLast)
+            }
+        }
+    }
+
+    fun isEnabled(): Boolean = synchronized(lock) { policy.enabled }
+
+    fun shouldHideFromRecents(): Boolean = synchronized(lock) { policy.enabled && policy.hideFromRecents }
+
+    fun hasOwnerPin(): Boolean = synchronized(lock) { !policy.ownerPinHash.isNullOrBlank() }
+
+    fun isOwnerUnlocked(): Boolean = System.currentTimeMillis() < ownerUnlockedUntilMs
+
+    fun isDeviceAdminActive(): Boolean {
+        val dpm = app.getSystemService(DevicePolicyManager::class.java) ?: return false
+        return dpm.isAdminActive(MuseDeviceAdminReceiver.component(app))
+    }
+
+    fun verifyOwnerPin(pin: String): Boolean {
+        val trimmed = pin.trim()
+        val ok = synchronized(lock) {
+            OwnerPinCrypto.verifyPin(trimmed, policy.ownerPinSalt, policy.ownerPinHash)
+        }
+        if (ok) {
+            consecutivePinFailures = 0
+            ownerUnlockedUntilMs = System.currentTimeMillis() + OWNER_MAINTENANCE_MS
+            syncWatchdogAsync()
+            return true
+        }
+        consecutivePinFailures++
+        if (consecutivePinFailures >= 3) {
+            consecutivePinFailures = 0
+            recordAlert("owner_pin_failed", "3 failed Owner PIN attempts.")
+        }
+        return false
+    }
+
+    fun lockOwnerSession() {
+        ownerUnlockedUntilMs = 0L
+        syncWatchdogAsync()
+    }
+
+    /**
+     * PIN-gated clean removal flow for the owner: pauses UID 2000 watchdog, unsuspends locked apps,
+     * deactivates Device Admin, and disables protection so Android allows uninstall cleanly.
+     */
+    fun prepareCleanRemoval(pin: String?): Boolean {
+        if (hasOwnerPin() && (pin == null || !verifyOwnerPin(pin))) return false
+        ownerUnlockedUntilMs = System.currentTimeMillis() + 10 * 60_000L
+        val toUnsuspend: List<String>
+        synchronized(lock) {
+            policy = policy.copy(enabled = false, hideFromRecents = false)
+            toUnsuspend = (suspendedPackages + pendingUnsuspend).toList()
+            suspendedPackages.clear()
+            pendingUnsuspend.clear()
+            overlayBlockedPackages.clear()
+            persistAllLocked()
+        }
+        worker.execute {
+            vd.configureWatchdog(false, app.packageName, "", "", emptyList())
+            for (pkg in toUnsuspend) {
+                runCatching { vd.setPackageSuspended(pkg, false) }
+            }
+        }
+        runCatching {
+            val dpm = app.getSystemService(DevicePolicyManager::class.java)
+            val comp = MuseDeviceAdminReceiver.component(app)
+            if (dpm?.isAdminActive(comp) == true) dpm.removeActiveAdmin(comp)
+        }
+        return true
+    }
+
+    fun recordAlert(code: String, message: String) {
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            val last = alerts.lastOrNull()
+            if (last != null && last.code == code && now - last.epochMs < 5_000L) return
+            if (alerts.size >= MAX_ALERTS) alerts.removeFirst()
+            alerts.addLast(AppLockAlert(code, message, now))
+            prefs.saveAppLockAlertsJson(AppLockJson.encodeAlerts(alerts.toList()).toString())
+        }
+    }
+
+    fun onServerConnected() {
+        reconcileAsync()
+    }
+
+    fun onServerLost(reason: String) {
+        recordAlert("shizuku_server_died", "Embedded/Shizuku server stopped ($reason); switched to Accessibility overlay fallback.")
+        recordAlert("lock_degraded_to_overlay", "New app locks will use Accessibility overlay until server is restarted via ADB.")
+    }
+
+    fun onPackageInstalled(packageName: String) {
+        if (packageName == app.packageName) return
+        cachedInstalledAtMs = 0L // Force refresh of installed app list.
+        worker.execute {
+            val installed = scanInstalledApps(force = true)
+            val meta = installed.firstOrNull { it.packageName == packageName }
+            val detected = meta?.detectedGroup ?: classifyInstalledPackage(packageName)
+            val decision = synchronized(lock) {
+                val detectedMap = installed.associate { it.packageName to it.detectedGroup } + (packageName to detected)
+                AppLockEvaluator.evaluate(packageName, detected, policy, usageByPackage, detectedMap, System.currentTimeMillis(), protectedPackages())
+            }
+            if (decision.locked) {
+                enforceLockOnPackage(packageName)
+            }
+            syncWatchdogLockedOrAsync()
+        }
+    }
+
+    /**
+     * Called immediately from [PilotAccessibilityService.onAccessibilityEvent] when front package changes.
+     * Returns the lock decision if the app is currently locked (so the service can show overlay fallback).
+     */
+    fun onForegroundApp(packageName: String): AppLockDecision? {
+        currentFrontPackage = packageName
+        val decision = evaluatePackage(packageName)
+        if (!decision.locked) {
+            synchronized(lock) { overlayBlockedPackages.remove(packageName) }
+            return null
+        }
+        // Try OS suspend asynchronously if server is connected; immediately return decision for overlay fallback.
+        if (vd.isServerConnected) {
+            worker.execute { enforceLockOnPackage(packageName) }
+        } else {
+            synchronized(lock) { overlayBlockedPackages += packageName }
+        }
+        return decision
+    }
+
+    /** Called every ~1 second by MuseLinkService to track usage, roll midnight, and drain UID 2000 watchdog events. */
+    fun tickOneSecond() {
+        val nowMs = System.currentTimeMillis()
+        checkMidnightRollover()
+
+        // Drain events from UID 2000 shell watchdog into device.health alerts.
+        if (vd.isServerConnected && ticksSinceFlush % 5 == 0) {
+            worker.execute {
+                val events = vd.drainWatchdogEvents()
+                for (code in events) {
+                    recordAlert(code, "UID 2000 watchdog event: $code")
+                }
+            }
+        }
+
+        val pm = app.getSystemService(PowerManager::class.java)
+        val km = app.getSystemService(KeyguardManager::class.java)
+        val screenActive = pm?.isInteractive == true && km?.isKeyguardLocked != true
+        val front = currentFrontPackage
+        if (screenActive && !front.isNullOrBlank() && front != app.packageName && front !in protectedPackages()) {
+            val newlyLocked: AppLockDecision? = synchronized(lock) {
+                val prev = usageByPackage[front] ?: 0
+                usageByPackage[front] = prev + 1
+                ticksSinceFlush++
+                if (ticksSinceFlush >= 15) {
+                    ticksSinceFlush = 0
+                    persistUsageLocked()
+                }
+                val detected = installedMap()
+                val det = detected[front] ?: AppLockClassifier.classify(front, -1)
+                val dec = AppLockEvaluator.evaluate(front, det, policy, usageByPackage, detected, nowMs, protectedPackages())
+                if (dec.locked) dec else null
+            }
+            if (newlyLocked != null) {
+                worker.execute {
+                    val lockedNow = if (newlyLocked.isGroupLimit) {
+                        computeAllLockedPackages()
+                    } else {
+                        setOf(front)
+                    }
+                    for (pkg in lockedNow) enforceLockOnPackage(pkg)
+                    syncWatchdogLockedOrAsync()
+                }
+                if (!vd.isServerConnected) {
+                    synchronized(lock) { overlayBlockedPackages += front }
+                    PilotAccessibilityService.current?.enforceOverlayBlock(front, labelFor(front), reasonLabel(newlyLocked))
+                }
+            }
+        }
+    }
+
+    fun flushUsageNow() {
+        synchronized(lock) { persistUsageLocked() }
+    }
+
+    fun reconcileAsync() {
+        worker.execute { reconcileNow() }
+    }
+
+    fun labelFor(packageName: String): String =
+        scanInstalledApps(force = false).firstOrNull { it.packageName == packageName }?.label ?: packageName
+
+    fun reasonLabel(decision: AppLockDecision): String = when {
+        decision.reason == "blocked_by_owner" -> "Blocked by owner."
+        decision.isGroupLimit -> "${decision.group.wire.replaceFirstChar(Char::uppercase)} shared daily limit (${decision.limitMinutes} min) reached."
+        decision.limitMinutes != null -> "Daily limit (${decision.limitMinutes} min) reached."
+        else -> "Locked by MuseDive."
+    }
+
+    override suspend fun handleAppLock(params: Params): JsonObject = withContext(Dispatchers.IO) {
+        val action = params.string("action")?.trim()?.lowercase()
+            ?: return@withContext fail("phone.app_lock requires action")
+
+        when (action) {
+            "status" -> LinkResult.ok(buildStatusJson())
+            "list_apps" -> {
+                val cat = params.string("category")?.trim()?.lowercase() ?: "games_social"
+                LinkResult.ok(buildAppsListJson(onlyGamesSocial = cat != "all"))
+            }
+            "block" -> {
+                val pkg = resolveTargetPackage(params) ?: return@withContext fail("package or name is required")
+                if (isProtected(pkg)) return@withContext fail("protected_package: cannot lock $pkg")
+                updateRule(pkg) { it.copy(mode = AppOverrideMode.BLOCK, tempUnlockUntilMs = null) }
+                reconcileNow()
+                LinkResult.ok(buildStatusJson(extra = mapOf("updated_package" to JsonPrimitive(pkg), "mode" to JsonPrimitive("block"))))
+            }
+            "unblock" -> {
+                val pkg = resolveTargetPackage(params) ?: return@withContext fail("package or name is required")
+                val durMin = params.int("duration_min")?.takeIf { it > 0 }
+                if (durMin != null) {
+                    val until = System.currentTimeMillis() + durMin * 60_000L
+                    updateRule(pkg) { it.copy(tempUnlockUntilMs = until) }
+                } else {
+                    updateRule(pkg) {
+                        val nextMode = if (it.mode == AppOverrideMode.BLOCK) AppOverrideMode.INHERIT else it.mode
+                        it.copy(mode = nextMode, tempUnlockUntilMs = null)
+                    }
+                }
+                reconcileNow()
+                LinkResult.ok(buildStatusJson(extra = mapOf("updated_package" to JsonPrimitive(pkg))))
+            }
+            "set_limit" -> {
+                val pkg = resolveTargetPackage(params) ?: return@withContext fail("package or name is required")
+                if (isProtected(pkg)) return@withContext fail("protected_package: cannot limit $pkg")
+                val mins = params.int("minutes")
+                if (mins == null || mins < 0) {
+                    updateRule(pkg) { it.copy(mode = AppOverrideMode.UNLIMITED, dailyLimitMinutes = null, tempUnlockUntilMs = null) }
+                } else {
+                    updateRule(pkg) { it.copy(mode = AppOverrideMode.LIMIT, dailyLimitMinutes = mins, tempUnlockUntilMs = null) }
+                }
+                reconcileNow()
+                LinkResult.ok(buildStatusJson(extra = mapOf("updated_package" to JsonPrimitive(pkg), "minutes" to (mins?.let(::JsonPrimitive) ?: JsonNull))))
+            }
+            "set_unlimited" -> {
+                val pkg = resolveTargetPackage(params) ?: return@withContext fail("package or name is required")
+                updateRule(pkg) { it.copy(mode = AppOverrideMode.UNLIMITED, dailyLimitMinutes = null, tempUnlockUntilMs = null) }
+                reconcileNow()
+                LinkResult.ok(buildStatusJson(extra = mapOf("updated_package" to JsonPrimitive(pkg), "mode" to JsonPrimitive("unlimited"))))
+            }
+            "set_group_limit" -> {
+                val group = AppGroup.parse(params.string("group"))
+                    ?: return@withContext fail("group must be games or social")
+                if (group == AppGroup.UNGROUPED) return@withContext fail("ungrouped apps are unlimited by default; use set_limit per app")
+                val rawMins = params.int("minutes")
+                val limit = rawMins?.takeIf { it >= 0 }
+                synchronized(lock) {
+                    policy = when (group) {
+                        AppGroup.GAMES -> policy.copy(gamesLimitMinutes = limit)
+                        AppGroup.SOCIAL -> policy.copy(socialLimitMinutes = limit)
+                        AppGroup.UNGROUPED -> policy
+                    }
+                    persistPolicyLocked()
+                }
+                reconcileNow()
+                LinkResult.ok(buildStatusJson(extra = mapOf("group" to JsonPrimitive(group.wire), "minutes" to (limit?.let(::JsonPrimitive) ?: JsonNull))))
+            }
+            "move_group" -> {
+                val pkg = resolveTargetPackage(params) ?: return@withContext fail("package or name is required")
+                val group = AppGroup.parse(params.string("group"))
+                    ?: return@withContext fail("group must be games, social, or ungrouped")
+                if (group != AppGroup.UNGROUPED && isProtected(pkg)) return@withContext fail("protected_package: cannot move $pkg into $group")
+                updateRule(pkg) { it.copy(manualGroup = group, mode = AppOverrideMode.INHERIT, tempUnlockUntilMs = null) }
+                reconcileNow()
+                LinkResult.ok(buildStatusJson(extra = mapOf("updated_package" to JsonPrimitive(pkg), "group" to JsonPrimitive(group.wire))))
+            }
+            "reset_usage" -> {
+                val all = params.flag("all") == true
+                synchronized(lock) {
+                    if (all) {
+                        usageByPackage.clear()
+                    } else {
+                        val pkg = resolveTargetPackage(params) ?: return@withContext fail("specify package/name or all=true")
+                        usageByPackage.remove(pkg)
+                    }
+                    persistUsageLocked()
+                }
+                reconcileNow()
+                LinkResult.ok(buildStatusJson())
+            }
+            "set_enabled" -> {
+                val enabled = params.flag("enabled") ?: return@withContext fail("enabled boolean is required")
+                synchronized(lock) {
+                    policy = policy.copy(enabled = enabled)
+                    persistPolicyLocked()
+                }
+                reconcileNow()
+                LinkResult.ok(buildStatusJson())
+            }
+            "set_hide_recents" -> {
+                val enabled = params.flag("enabled") ?: return@withContext fail("enabled boolean is required")
+                synchronized(lock) {
+                    policy = policy.copy(hideFromRecents = enabled)
+                    persistPolicyLocked()
+                }
+                LinkResult.ok(buildStatusJson())
+            }
+            "set_pin" -> {
+                val pin = params.string("pin")?.trim().orEmpty()
+                if (pin.length !in 4..8 || !pin.all(Char::isDigit)) {
+                    return@withContext fail("pin must be 4 to 8 digits")
+                }
+                val salt = OwnerPinCrypto.createSaltHex()
+                val hash = OwnerPinCrypto.hashPin(pin, salt)
+                synchronized(lock) {
+                    policy = policy.copy(ownerPinSalt = salt, ownerPinHash = hash)
+                    persistPolicyLocked()
+                }
+                LinkResult.ok(buildJsonObject { put("pin_set", JsonPrimitive(true)) })
+            }
+            "clear_alerts" -> {
+                synchronized(lock) {
+                    alerts.clear()
+                    prefs.saveAppLockAlertsJson("[]")
+                }
+                LinkResult.ok(buildStatusJson())
+            }
+            else -> fail("unknown app_lock action: $action")
+        }
+    }
+
+    override fun appLockHealthJson(): JsonObject = buildStatusJson(compact = true)
+
+    private fun buildStatusJson(compact: Boolean = false, extra: Map<String, JsonElement> = emptyMap()): JsonObject {
+        val serverConnected = vd.isServerConnected
+        val a11yOn = PilotAccessibilityService.current != null
+        val enforcement = when {
+            !isEnabled() -> "off"
+            serverConnected -> "shizuku_suspend"
+            a11yOn -> "overlay_fallback"
+            else -> "degraded_no_a11y"
+        }
+        val serverState = when {
+            vd.isEmbeddedServer -> "embedded_running"
+            serverConnected -> "shizuku_running"
+            else -> "dead_needs_adb"
+        }
+        val detected = installedMap()
+        return synchronized(lock) {
+            val gamesUsed = AppLockEvaluator.groupUsedSeconds(AppGroup.GAMES, usageByPackage, detected, policy)
+            val socialUsed = AppLockEvaluator.groupUsedSeconds(AppGroup.SOCIAL, usageByPackage, detected, policy)
+            val map = linkedMapOf<String, JsonElement>(
+                "enabled" to JsonPrimitive(policy.enabled),
+                "enforcement" to JsonPrimitive(enforcement),
+                "embedded_server_state" to JsonPrimitive(serverState),
+                "device_admin_active" to JsonPrimitive(isDeviceAdminActive()),
+                "owner_pin_set" to JsonPrimitive(!policy.ownerPinHash.isNullOrBlank()),
+                "hide_from_recents" to JsonPrimitive(policy.hideFromRecents),
+                "date" to JsonPrimitive(usageDate),
+                "current_app" to (currentFrontPackage?.let(::JsonPrimitive) ?: JsonNull),
+                "adb_start_command" to JsonPrimitive(vd.adbStartCommand),
+                "groups" to buildJsonObject {
+                    put("games", buildJsonObject {
+                        put("limit_min", policy.gamesLimitMinutes?.let(::JsonPrimitive) ?: JsonNull)
+                        put("used_sec", JsonPrimitive(gamesUsed))
+                    })
+                    put("social", buildJsonObject {
+                        put("limit_min", policy.socialLimitMinutes?.let(::JsonPrimitive) ?: JsonNull)
+                        put("used_sec", JsonPrimitive(socialUsed))
+                    })
+                },
+                "suspended_packages" to JsonArray(suspendedPackages.map(::JsonPrimitive)),
+                "overlay_blocked_packages" to JsonArray(overlayBlockedPackages.map(::JsonPrimitive)),
+                "pending_unsuspend" to JsonArray(pendingUnsuspend.map(::JsonPrimitive)),
+                "alerts" to AppLockJson.encodeAlerts(alerts.toList()),
+            )
+            if (!compact) {
+                map["usage_sec"] = JsonObject(usageByPackage.mapValues { JsonPrimitive(it.value) })
+                map["rules"] = AppLockJson.encodePolicy(policy)["rules"]!!
+            }
+            map.putAll(extra)
+            JsonObject(map)
+        }
+    }
+
+    private fun buildAppsListJson(onlyGamesSocial: Boolean): JsonObject {
+        val installed = scanInstalledApps(force = true)
+        val detected = installed.associate { it.packageName to it.detectedGroup }
+        val nowMs = System.currentTimeMillis()
+        val protected = protectedPackages()
+        val rows = synchronized(lock) {
+            installed.mapNotNull { meta ->
+                if (meta.packageName in protected) return@mapNotNull null
+                val effGroup = AppLockEvaluator.effectiveGroup(meta.packageName, meta.detectedGroup, policy)
+                val rule = policy.rules[meta.packageName]
+                if (onlyGamesSocial && effGroup == AppGroup.UNGROUPED && rule == null) return@mapNotNull null
+                val dec = AppLockEvaluator.evaluate(meta.packageName, meta.detectedGroup, policy, usageByPackage, detected, nowMs, protected)
+                buildJsonObject {
+                    put("package", JsonPrimitive(meta.packageName))
+                    put("label", JsonPrimitive(meta.label))
+                    put("group", JsonPrimitive(effGroup.wire))
+                    put("detected_group", JsonPrimitive(meta.detectedGroup.wire))
+                    put("mode", JsonPrimitive((rule?.mode ?: AppOverrideMode.INHERIT).wire))
+                    put("used_sec", JsonPrimitive(usageByPackage[meta.packageName] ?: 0))
+                    put("limit_min", dec.limitMinutes?.let(::JsonPrimitive) ?: JsonNull)
+                    put("locked", JsonPrimitive(dec.locked))
+                    put("suspended", JsonPrimitive(meta.packageName in suspendedPackages))
+                }
+            }
+        }
+        return buildJsonObject {
+            put("count", JsonPrimitive(rows.size))
+            put("apps", JsonArray(rows))
+        }
+    }
+
+    private fun reconcileNow() {
+        checkMidnightRollover()
+        val desiredLocked = computeAllLockedPackages()
+        val serverUp = vd.isServerConnected
+
+        val toSuspend: List<String>
+        val toUnsuspend: List<String>
+        synchronized(lock) {
+            toSuspend = desiredLocked.filter { it !in suspendedPackages }
+            toUnsuspend = ((suspendedPackages + pendingUnsuspend) - desiredLocked).toList()
+        }
+
+        if (serverUp) {
+            for (pkg in toSuspend) enforceLockOnPackage(pkg)
+            for (pkg in toUnsuspend) {
+                if (vd.setPackageSuspended(pkg, false)) {
+                    synchronized(lock) {
+                        suspendedPackages.remove(pkg)
+                        pendingUnsuspend.remove(pkg)
+                        overlayBlockedPackages.remove(pkg)
+                    }
+                } else {
+                    synchronized(lock) { pendingUnsuspend += pkg }
+                }
+            }
+            synchronized(lock) { persistSuspensionStateLocked() }
+        } else {
+            synchronized(lock) {
+                for (pkg in toUnsuspend) {
+                    if (pkg in suspendedPackages) pendingUnsuspend += pkg
+                }
+                overlayBlockedPackages.clear()
+                overlayBlockedPackages += (desiredLocked - suspendedPackages)
+                persistSuspensionStateLocked()
+            }
+        }
+        syncWatchdogLockedOrAsync()
+    }
+
+    private fun enforceLockOnPackage(pkg: String) {
+        if (isProtected(pkg)) return
+        if (vd.isServerConnected) {
+            val ok = vd.setPackageSuspended(pkg, true)
+            synchronized(lock) {
+                if (ok) {
+                    suspendedPackages += pkg
+                    pendingUnsuspend.remove(pkg)
+                    overlayBlockedPackages.remove(pkg)
+                } else {
+                    overlayBlockedPackages += pkg
+                }
+                persistSuspensionStateLocked()
+            }
+            if (!ok) {
+                recordAlert("suspend_failed:$pkg", "pm suspend failed for $pkg; using overlay fallback.")
+            }
+        } else {
+            synchronized(lock) { overlayBlockedPackages += pkg }
+        }
+    }
+
+    private fun syncWatchdogAsync() = worker.execute { syncWatchdogLockedOrAsync() }
+
+    private fun syncWatchdogLockedOrAsync() {
+        if (!vd.isServerConnected) return
+        val active = isEnabled() && !isOwnerUnlocked()
+        val locked = if (active) computeAllLockedPackages().toList() else emptyList()
+        val a11yComp = ComponentName(app.packageName, PilotAccessibilityService::class.java.name).flattenToShortString()
+        val svcComp = ComponentName(app.packageName, MuseLinkService::class.java.name).flattenToShortString()
+        vd.configureWatchdog(active, app.packageName, a11yComp, svcComp, locked)
+    }
+
+    private fun checkMidnightRollover() {
+        val today = todayStr()
+        val rolled = synchronized(lock) {
+            if (usageDate == today) return@synchronized false
+            usageDate = today
+            usageByPackage.clear()
+            persistUsageLocked()
+            true
+        }
+        if (rolled) reconcileAsync()
+    }
+
+    private fun evaluatePackage(pkg: String): AppLockDecision {
+        val detected = installedMap()
+        val det = detected[pkg] ?: AppLockClassifier.classify(pkg, -1)
+        return synchronized(lock) {
+            AppLockEvaluator.evaluate(pkg, det, policy, usageByPackage, detected, System.currentTimeMillis(), protectedPackages())
+        }
+    }
+
+    private fun computeAllLockedPackages(): Set<String> {
+        val installed = scanInstalledApps(force = false)
+        val nowMs = System.currentTimeMillis()
+        val protected = protectedPackages()
+        return synchronized(lock) {
+            AppLockEvaluator.lockedPackages(installed, policy, usageByPackage, nowMs, protected)
+        }
+    }
+
+    private fun installedMap(): Map<String, AppGroup> =
+        scanInstalledApps(force = false).associate { it.packageName to it.detectedGroup }
+
+    private fun scanInstalledApps(force: Boolean): List<InstalledAppMeta> {
+        val now = System.currentTimeMillis()
+        if (!force && cachedInstalled.isNotEmpty() && now - cachedInstalledAtMs < 60_000L) {
+            return cachedInstalled
+        }
+        val pm = app.packageManager
+        val list = launcher.apps().map { la ->
+            val group = classifyInstalledPackage(la.packageName, pm)
+            InstalledAppMeta(la.packageName, la.label, group)
+        }
+        cachedInstalled = list
+        cachedInstalledAtMs = now
+        return list
+    }
+
+    private fun classifyInstalledPackage(pkg: String, pm: PackageManager = app.packageManager): AppGroup {
+        val info = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
+        val cat = if (info != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) info.category else -1
+        @Suppress("DEPRECATION")
+        val legacyGame = info != null && (info.flags and ApplicationInfo.FLAG_IS_GAME) != 0
+        return AppLockClassifier.classify(pkg, cat, legacyGame)
+    }
+
+    private fun resolveTargetPackage(params: Params): String? {
+        params.string("package")?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        val name = params.string("name")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val apps = scanInstalledApps(force = false)
+        return apps.firstOrNull { it.label.equals(name, ignoreCase = true) }?.packageName
+            ?: apps.firstOrNull { it.label.contains(name, ignoreCase = true) }?.packageName
+    }
+
+    private fun updateRule(pkg: String, transform: (AppLockRule) -> AppLockRule) {
+        synchronized(lock) {
+            val current = policy.rules[pkg] ?: AppLockRule(pkg)
+            val updated = transform(current)
+            val nextRules = policy.rules.toMutableMap().apply { put(pkg, updated) }
+            policy = policy.copy(rules = nextRules)
+            persistPolicyLocked()
+        }
+    }
+
+    private fun protectedPackages(): Set<String> =
+        AppLockClassifier.PROTECTED_PACKAGES + launcher.homePackages() + app.packageName
+
+    private fun isProtected(pkg: String): Boolean = pkg in protectedPackages()
+
+    private fun persistPolicyLocked() {
+        prefs.saveAppLockPolicyJson(AppLockJson.encodePolicy(policy).toString())
+    }
+
+    private fun persistUsageLocked() {
+        val json = JsonObject(usageByPackage.mapValues { JsonPrimitive(it.value) }).toString()
+        prefs.saveAppLockUsage(usageDate, json)
+    }
+
+    private fun persistSuspensionStateLocked() {
+        prefs.saveSuspendedPackages(suspendedPackages.toSet())
+        prefs.savePendingUnsuspend(pendingUnsuspend.toSet())
+    }
+
+    private fun persistAllLocked() {
+        persistPolicyLocked()
+        persistUsageLocked()
+        persistSuspensionStateLocked()
+    }
+
+    private fun todayStr(): String = LocalDate.now().toString()
+
+    companion object {
+        private const val OWNER_MAINTENANCE_MS = 120_000L
+        private const val MAX_ALERTS = 30
+    }
+}

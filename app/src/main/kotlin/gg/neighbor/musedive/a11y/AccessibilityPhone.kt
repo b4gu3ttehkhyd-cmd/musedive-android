@@ -13,6 +13,7 @@ import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.view.accessibility.AccessibilityWindowInfo
+import gg.neighbor.musedive.core.command.AppLockActions
 import gg.neighbor.musedive.core.command.Clock
 import gg.neighbor.musedive.core.command.DisplayEndpoint
 import gg.neighbor.musedive.core.command.DisplaySelection
@@ -165,6 +166,8 @@ class AccessibilityPhone(context: Context) : PhoneActions {
 
     private fun textEntry(s: AccessibilityService): TextEntry =
         TextEntry(s, targetDisplayId(), activeVirtualDisplay())
+
+    override fun appLock(): AppLockActions = museApp.appLock
 
     override fun readiness() = Readiness(
         accessibility = service != null,

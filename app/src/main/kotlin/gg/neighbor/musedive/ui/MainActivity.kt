@@ -51,6 +51,10 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         resumes.intValue++
         museDive.status.appInFront.value = true
+        runCatching {
+            val am = getSystemService(android.app.ActivityManager::class.java)
+            am?.appTasks?.firstOrNull()?.setExcludeFromRecents(museDive.appLock.shouldHideFromRecents())
+        }
         val shizuku = museDive.virtualDisplay.refreshShizukuStatus()
         if (shizuku == VirtualDisplayController.ShizukuState.READY &&
             museDive.prefs.backgroundDisplay.value &&
