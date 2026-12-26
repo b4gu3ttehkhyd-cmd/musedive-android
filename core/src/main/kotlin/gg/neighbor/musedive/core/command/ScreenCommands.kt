@@ -4,10 +4,12 @@
 package gg.neighbor.musedive.core.command
 
 import gg.neighbor.musedive.core.command.ActionResults.Companion.fail
+import gg.neighbor.musedive.core.link.GadgetTools
 import gg.neighbor.musedive.core.link.LinkResult
 import java.util.Base64
 import kotlin.math.roundToInt
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -17,19 +19,26 @@ internal class ScreenCommands(
     private val results: ActionResults,
     private val owner: () -> OwnerPolicy,
     private val museConnected: () -> Boolean,
-    /** Stores a JPEG in the owner's Muse VM; returns its path there, or null. */
-    private val upload: suspend (ByteArray) -> String?,
+    /** Stores a JPEG at the given VM path; returns its path there, or null. */
+    private val upload: suspend (String, ByteArray) -> String?,
 ) {
     suspend fun screen(p: Params): JsonObject {
         val snap = results.readable() ?: return fail("could not read the screen")
+        val disp = phone.currentDisplay()
         val payload = linkedMapOf<String, JsonElement>(
+            "display" to JsonPrimitive(disp.name),
+            "display_id" to JsonPrimitive(disp.displayId),
             "width" to JsonPrimitive(snap.width.roundToInt()),
             "height" to JsonPrimitive(snap.height.roundToInt()),
             "texts" to ScreenItems.toJson(snap.items),
         )
+        if (disp.isBackground && !disp.trusted && snap.items.isEmpty()) {
+            payload["a11y_tree_available"] = JsonPrimitive(false)
+        }
         if (snap.keyboardVisible) payload["keyboard_visible"] = JsonPrimitive(true)
         val inline = p.flag("include_image") != false
         val toVm = p.flag("upload") != false
+        val uploadPath = if (disp.isBackground) GadgetTools.BACKGROUND_SCREEN_UPLOAD_PATH else GadgetTools.SCREEN_UPLOAD_PATH
         if (inline || toVm) {
             when (val shot = shot(SCREEN_SIDE, SCREEN_QUALITY)) {
                 is Screenshot.Jpeg -> {
@@ -37,7 +46,7 @@ internal class ScreenCommands(
                         payload["format"] = JsonPrimitive("jpeg-base64")
                         payload["data_base64"] = JsonPrimitive(Base64.getEncoder().encodeToString(shot.bytes))
                     }
-                    if (toVm) upload(shot.bytes)?.let { payload["vm_image_path"] = JsonPrimitive(it) }
+                    if (toVm) upload(uploadPath, shot.bytes)?.let { payload["vm_image_path"] = JsonPrimitive(it) }
                 }
                 is Screenshot.Unavailable -> payload["image_unavailable"] = JsonPrimitive(shot.reason)
             }
@@ -47,8 +56,11 @@ internal class ScreenCommands(
 
     suspend fun capture(p: Params): JsonObject {
         val quality = p.number("quality")?.coerceIn(0.3, 0.85) ?: 0.65
+        val disp = phone.currentDisplay()
         return when (val shot = fittedShot(quality)) {
             is Screenshot.Jpeg -> LinkResult.ok(JsonObject(mapOf(
+                "display" to JsonPrimitive(disp.name),
+                "display_id" to JsonPrimitive(disp.displayId),
                 "format" to JsonPrimitive("jpeg-base64"),
                 "data_base64" to JsonPrimitive(Base64.getEncoder().encodeToString(shot.bytes)),
                 "width" to JsonPrimitive(shot.width),
@@ -60,7 +72,9 @@ internal class ScreenCommands(
 
     fun health(): JsonObject {
         val r = phone.readiness()
-        val size = phone.displaySizeDp()
+        val displays = phone.displaysInfo()
+        val defaultDisp = if (displays.background.available) displays.background else displays.front
+        val fallbackSize = phone.displaySizeDp()
         val paused = owner().paused
         return LinkResult.ok(JsonObject(mapOf(
             "ready" to JsonPrimitive(r.accessibility && !paused),
@@ -72,9 +86,27 @@ internal class ScreenCommands(
             "ime_access" to JsonPrimitive(r.imeAccess),
             "muse_connected" to JsonPrimitive(museConnected()),
             "paused" to JsonPrimitive(paused),
-            "screen_width" to JsonPrimitive(size.x.roundToInt()),
-            "screen_height" to JsonPrimitive(size.y.roundToInt()),
+            "screen_width" to JsonPrimitive(defaultDisp.widthDp ?: fallbackSize.x.roundToInt()),
+            "screen_height" to JsonPrimitive(defaultDisp.heightDp ?: fallbackSize.y.roundToInt()),
+            "displays" to JsonObject(mapOf(
+                "front" to endpointJson(displays.front),
+                "background" to endpointJson(displays.background),
+            )),
         )))
+    }
+
+    private fun endpointJson(ep: DisplayEndpoint): JsonObject {
+        val map = linkedMapOf<String, JsonElement>(
+            "available" to JsonPrimitive(ep.available),
+            "state" to JsonPrimitive(ep.state),
+            "trusted" to JsonPrimitive(ep.trusted),
+            "display_id" to (ep.displayId?.let(::JsonPrimitive) ?: JsonNull),
+            "width" to (ep.widthDp?.let(::JsonPrimitive) ?: JsonNull),
+            "height" to (ep.heightDp?.let(::JsonPrimitive) ?: JsonNull),
+            "active_package" to (ep.activePackage?.let(::JsonPrimitive) ?: JsonNull),
+        )
+        ep.error?.takeIf { it.isNotBlank() }?.let { map["error"] = JsonPrimitive(it) }
+        return JsonObject(map)
     }
 
     /** A screenshot while any window of a blocked app is on screen is never taken. */

@@ -66,10 +66,35 @@ internal class ActionCommands(
         val name = p.string("key")?.trim()?.ifEmpty { null }
             ?: return fail("phone.key requires a valid key name (e.g. enter, backspace, back, ctrl+v)")
         val action = KeyMap.resolve(name) ?: return fail(KeyMap.unsupportedMessage(name))
+        val disp = phone.currentDisplay()
+        if (action is KeyAction.Global && disp.isBackground) {
+            when (action.action) {
+                GlobalAction.LOCK_SCREEN,
+                GlobalAction.POWER_DIALOG,
+                GlobalAction.NOTIFICATIONS,
+                GlobalAction.QUICK_SETTINGS,
+                GlobalAction.TAKE_SCREENSHOT,
+                -> return fail(
+                    "front_display_only: $name only works on display=\"front\"",
+                    mapOf("code" to JsonPrimitive("front_display_only"), "display" to JsonPrimitive("background")),
+                )
+                GlobalAction.HOME, GlobalAction.RECENTS -> if (!disp.trusted) {
+                    return fail(
+                        "unsupported_on_background_display: $name is not supported on an untrusted background display; use phone.open with display=\"background\" or target display=\"front\"",
+                        mapOf("code" to JsonPrimitive("unsupported_on_background_display"), "display" to JsonPrimitive("background")),
+                    )
+                }
+                GlobalAction.BACK -> Unit
+            }
+        }
         val before = results.signature()
         val start = clock.nowMs()
         val via = when (action) {
-            is KeyAction.Global -> if (phone.global(action.action)) "global_action" else null
+            is KeyAction.Global -> if (phone.global(action.action)) {
+                if (disp.isBackground) "virtual_key" else "global_action"
+            } else {
+                null
+            }
             KeyAction.Enter -> phone.focusedField()?.let { phone.enter(it) }
             else -> phone.key(action, phone.focusedField())
         } ?: return fail("key failed: $name is not available on this screen (is a text field focused?)")
@@ -107,10 +132,20 @@ internal class ActionCommands(
     }
 
     suspend fun home(): JsonObject {
+        val disp = phone.currentDisplay()
+        if (disp.isBackground && !disp.trusted) {
+            return fail(
+                "background_home_unsupported: untrusted background display has no secondary launcher; use phone.open with display=\"background\" or target display=\"front\"",
+                mapOf("code" to JsonPrimitive("background_home_unsupported"), "display" to JsonPrimitive("background")),
+            )
+        }
         val before = results.signature()
         val start = clock.nowMs()
         val pressed = phone.global(GlobalAction.HOME)
-        val reached = pressed && waitUntil(HOME_WAIT_MS) { phone.activePackage() in phone.homePackages() }
+        val reached = pressed && waitUntil(HOME_WAIT_MS) {
+            val pkg = phone.activePackage()
+            pkg in phone.homePackages() || (disp.isBackground && pkg == null)
+        }
         val report = if (reached) {
             RunReport(RunReport.Outcome.VERIFIED, RunReport.Reason.OK)
         } else {

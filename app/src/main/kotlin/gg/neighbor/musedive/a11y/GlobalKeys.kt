@@ -49,7 +49,12 @@ object GlobalKeys {
         val node = field?.ref as? AccessibilityNodeInfo
         return when (action) {
             is KeyAction.Global -> if (virtualDisplay?.isActive == true) {
-                virtualKeyCode(action.action)?.takeIf(virtualDisplay::keyEvent)?.let { "virtual_key" }
+                val trusted = virtualDisplay.displayState.value == VirtualDisplayController.DisplayState.ACTIVE
+                if (!trusted && (action.action == GlobalAction.HOME || action.action == GlobalAction.RECENTS)) {
+                    null
+                } else {
+                    virtualKeyCode(action.action)?.takeIf(virtualDisplay::keyEvent)?.let { "virtual_key" }
+                }
             } else {
                 id(action.action)?.takeIf(service::performGlobalAction)?.let { "global_action" }
             }

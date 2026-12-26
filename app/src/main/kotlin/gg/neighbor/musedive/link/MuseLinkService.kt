@@ -73,6 +73,7 @@ class MuseLinkService : Service() {
             upload = ::upload,
             listener = work,
             trace = app.status.trace,
+            uploadTo = ::uploadTo,
         )
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
         scope.launch {
@@ -208,9 +209,10 @@ class MuseLinkService : Service() {
         return policy.copy(paused = policy.paused || !app.prefs.agreed.value, blockedPackages = policy.blockedPackages + own)
     }
 
-    private suspend fun upload(jpeg: ByteArray): String? {
+    private suspend fun upload(jpeg: ByteArray): String? = uploadTo(GadgetTools.SCREEN_UPLOAD_PATH, jpeg)
+
+    private suspend fun uploadTo(path: String, jpeg: ByteArray): String? {
         val session = connection?.session ?: return null
-        val path = GadgetTools.SCREEN_UPLOAD_PATH
         return if (session.uploadFile(path, jpeg, path.substringAfterLast('/'), "image/jpeg")) path else null
     }
 

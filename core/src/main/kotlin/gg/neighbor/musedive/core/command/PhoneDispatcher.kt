@@ -39,12 +39,13 @@ class PhoneDispatcher(
     upload: suspend (ByteArray) -> String? = { null },
     private val listener: CommandListener = CommandListener.None,
     val trace: CommandTrace = CommandTrace(),
+    uploadTo: (suspend (String, ByteArray) -> String?)? = null,
 ) {
     private val gate = CommandGate()
     private val results = ActionResults(phone, clock, owner)
     private val actions = ActionCommands(phone, clock, results, owner)
     private val typing = TypeCommand(phone, clock, results, actions)
-    private val screens = ScreenCommands(phone, results, owner, museConnected, upload)
+    private val screens = ScreenCommands(phone, results, owner, museConnected, uploadTo ?: { _, bytes -> upload(bytes) })
     @Volatile private var running: Deferred<JsonObject>? = null
     @Volatile private var stopping = false
 
@@ -52,14 +53,22 @@ class PhoneDispatcher(
         if (command == "device.health") return screens.health()
         if (command !in GadgetTools.names) return fail("unknown command: $command")
         val arrived = clock.nowMs()
+        val p = Params(params)
+        val rawDisplay = p.string("display")
+        val targetDisplay = DisplayTarget.parse(rawDisplay)
+            ?: return done(command, arrived, fail("invalid display: $rawDisplay (use auto, front, or background)"))
         val ticket = gate.reserve(CommandLimits.queueLimitMs(GadgetTools.timeoutSeconds(command), command))
         listener.started(command)
         if (!gate.enter(ticket)) {
             return done(command, arrived, fail("another phone action is still running (queue timeout)"))
         }
         val result = try {
-            notAllowed(command) ?: stoppable { perform(command, Params(params), arrived) }
+            notAllowedBeforeDisplay()
+                ?: selectDisplay(targetDisplay)
+                ?: blockedOnSelectedDisplay(command)
+                ?: stoppable { perform(command, p, arrived) }
         } finally {
+            phone.selectDisplay(DisplayTarget.AUTO)
             gate.leave()
         }
         return done(command, arrived, result)
@@ -83,13 +92,27 @@ class PhoneDispatcher(
         return result
     }
 
-    private fun notAllowed(command: String): JsonObject? {
+    private fun notAllowedBeforeDisplay(): JsonObject? {
         if (!phone.readiness().accessibility) return fail(NOT_READY)
-        val policy = owner()
-        if (policy.paused) return fail("paused by the owner")
+        if (owner().paused) return fail("paused by the owner")
+        return null
+    }
+
+    private fun selectDisplay(target: DisplayTarget): JsonObject? = when (val sel = phone.selectDisplay(target)) {
+        is DisplaySelection.Selected -> null
+        is DisplaySelection.Unavailable -> fail(
+            "${sel.code}: ${sel.message}",
+            mapOf(
+                "code" to JsonPrimitive(sel.code),
+                "requested_display" to JsonPrimitive(target.wire),
+            ),
+        )
+    }
+
+    private fun blockedOnSelectedDisplay(command: String): JsonObject? {
         // Leaving a blocked app is allowed; its screen is still never read (ActionResults.readable).
         val leaves = command == "phone.home" || command == "phone.back" || command == "phone.open"
-        if (!leaves && policy.blocksAny(phone.visiblePackages())) return fail(ActionCommands.BLOCKED)
+        if (!leaves && owner().blocksAny(phone.visiblePackages())) return fail(ActionCommands.BLOCKED)
         return null
     }
 

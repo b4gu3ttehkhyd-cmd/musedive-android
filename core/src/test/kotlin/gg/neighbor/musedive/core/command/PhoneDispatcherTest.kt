@@ -252,4 +252,81 @@ class PhoneDispatcherTest {
         assertEquals("phone.tap", entry.command)
         assertEquals("label not found", entry.code)
     }
+
+    @Test
+    fun dualDisplayRoutesFrontAndBackgroundExplicitlyWithoutFallback() = runTest {
+        val uploadedPaths = mutableListOf<String>()
+        val dual = PhoneDispatcher(
+            phone,
+            clock,
+            owner = { policy },
+            uploadTo = { path, _ -> uploadedPaths += path; path },
+        )
+
+        // 1. Background OFF: explicit display=background MUST fail instead of falling back to front.
+        val unavailable = dual.handle("phone.screen", params("display" to "background"))
+        assertEquals(false, unavailable.ok())
+        assertEquals("background_display_unavailable", unavailable.payload()["code"]!!.jsonPrimitive.content)
+
+        // 2. Background ON (trusted): auto -> background, front -> front, background -> background.
+        phone.backgroundActive = true
+        phone.backgroundTrusted = true
+        phone.pkg = "com.muse.front"
+        phone.show("MuseChat" to (100.0 to 100.0))
+        phone.backgroundPkg = "com.android.settings"
+        phone.showBackground("Wi-Fi" to (100.0 to 100.0))
+
+        val autoScreen = dual.handle("phone.screen", JsonObject(emptyMap())).payload()
+        assertEquals("background", autoScreen["display"]!!.jsonPrimitive.content)
+        assertEquals(2, autoScreen["display_id"]!!.jsonPrimitive.int)
+        assertEquals("gadget-data/android-background-screen.jpg", autoScreen["vm_image_path"]!!.jsonPrimitive.content)
+        assertEquals("Wi-Fi", autoScreen["texts"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content)
+
+        val frontScreen = dual.handle("phone.screen", params("display" to "front")).payload()
+        assertEquals("front", frontScreen["display"]!!.jsonPrimitive.content)
+        assertEquals(0, frontScreen["display_id"]!!.jsonPrimitive.int)
+        assertEquals("gadget-data/android-screen.jpg", frontScreen["vm_image_path"]!!.jsonPrimitive.content)
+        assertEquals("MuseChat", frontScreen["texts"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content)
+        assertEquals(listOf("gadget-data/android-background-screen.jpg", "gadget-data/android-screen.jpg"), uploadedPaths)
+
+        // 3. device.health reports both displays simultaneously.
+        val health = dual.handle("device.health", JsonObject(emptyMap())).payload()
+        val displays = health["displays"]!!.jsonObject
+        assertEquals("com.muse.front", displays["front"]!!.jsonObject["active_package"]!!.jsonPrimitive.content)
+        assertEquals("com.android.settings", displays["background"]!!.jsonObject["active_package"]!!.jsonPrimitive.content)
+        assertEquals(true, displays["background"]!!.jsonObject["trusted"]!!.jsonPrimitive.boolean)
+
+        // 4. Per-display blocked apps: blocked app on front blocks front, NOT background.
+        policy = OwnerPolicy(blockedPackages = setOf("com.muse.front"))
+        assertEquals("blocked by the owner's settings", dual.handle("phone.screen", params("display" to "front")).error())
+        assertTrue(dual.handle("phone.screen", params("display" to "background")).ok())
+        policy = OwnerPolicy()
+
+        // 5. Front-only system keys fail clearly on background.
+        val lockBg = dual.handle("phone.key", params("key" to "lock_screen", "display" to "background"))
+        assertEquals(false, lockBg.ok())
+        assertEquals("front_display_only", lockBg.payload()["code"]!!.jsonPrimitive.content)
+
+        // 6. Background auto typing avoids clipboard paste (uses ime fallback instead of paste).
+        phone.field = TextField("ab", 2, 2)
+        phone.transform = { it.uppercase() }
+        val bgType = dual.handle("phone.type", params("text" to "c", "display" to "background"))
+        assertTrue(bgType.ok(), bgType.toString())
+        assertEquals("ime", bgType.payload()["method"]!!.jsonPrimitive.content)
+
+        // 7. Untrusted compat mode (Huawei HarmonyOS): empty a11y flags a11y_tree_available=false and refuses Home/Recents.
+        phone.backgroundTrusted = false
+        phone.backgroundItems.clear()
+        val compatScreen = dual.handle("phone.screen", params("display" to "background")).payload()
+        assertEquals(false, compatScreen["a11y_tree_available"]!!.jsonPrimitive.boolean)
+        val compatHome = dual.handle("phone.home", params("display" to "background"))
+        assertEquals(false, compatHome.ok())
+        assertEquals("background_home_unsupported", compatHome.payload()["code"]!!.jsonPrimitive.content)
+        val compatRecents = dual.handle("phone.key", params("key" to "recents", "display" to "background"))
+        assertEquals(false, compatRecents.ok())
+        assertEquals("unsupported_on_background_display", compatRecents.payload()["code"]!!.jsonPrimitive.content)
+
+        // 8. Invalid display value fails cleanly.
+        assertTrue(dual.handle("phone.screen", params("display" to "side")).error()!!.startsWith("invalid display"))
+    }
 }

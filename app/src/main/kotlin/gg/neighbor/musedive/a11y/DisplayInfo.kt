@@ -34,6 +34,18 @@ class DisplayInfo(
         return Point(px.x / d, px.y / d)
     }
 
+    fun sizeDpFor(displayId: Int, fallbackVirtual: VirtualDisplayController? = null): Point {
+        val m = metricsFor(displayId)
+        if (m != null) return Point(m.widthPixels / m.density.toDouble(), m.heightPixels / m.density.toDouble())
+        if (displayId == Display.DEFAULT_DISPLAY) {
+            val def = metrics()
+            if (def.density > 0f) return Point(def.widthPixels / def.density.toDouble(), def.heightPixels / def.density.toDouble())
+            return Point(0.0, 0.0)
+        }
+        return fallbackVirtual?.let { Point(it.widthPx / it.density.toDouble(), it.heightPx / it.density.toDouble()) }
+            ?: Point(0.0, 0.0)
+    }
+
     fun toPx(dp: Double): Float = (dp * density()).toFloat()
 
     private fun metricsFor(displayId: Int?): DisplayMetrics? {

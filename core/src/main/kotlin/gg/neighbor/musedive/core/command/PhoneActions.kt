@@ -43,12 +43,101 @@ data class TextField(
     val ref: Any? = null,
 )
 
+/** Which display a command targets. */
+enum class DisplayTarget(val wire: String) {
+    AUTO("auto"),
+    FRONT("front"),
+    BACKGROUND("background");
+
+    companion object {
+        fun parse(raw: String?): DisplayTarget? = when (raw?.trim()?.lowercase()) {
+            null, "", "auto" -> AUTO
+            "front" -> FRONT
+            "background" -> BACKGROUND
+            else -> null
+        }
+    }
+}
+
+/** One display's live status for `device.health`. */
+data class DisplayEndpoint(
+    val name: String,
+    val available: Boolean,
+    val displayId: Int?,
+    val widthDp: Int?,
+    val heightDp: Int?,
+    val activePackage: String? = null,
+    val state: String = if (available) "active" else "off",
+    val trusted: Boolean = true,
+    val error: String? = null,
+)
+
+/** Simultaneous status of both front and background displays. */
+data class DisplaysInfo(
+    val front: DisplayEndpoint,
+    val background: DisplayEndpoint,
+)
+
+/** Result of resolving a requested [DisplayTarget] for the current command. */
+sealed class DisplaySelection {
+    data class Selected(
+        val name: String,
+        val displayId: Int,
+        val isBackground: Boolean,
+        val trusted: Boolean = true,
+    ) : DisplaySelection()
+
+    data class Unavailable(val code: String, val message: String) : DisplaySelection()
+}
+
 /**
  * The Android side of every command, in dp. Implemented by the app over its accessibility service, and by fakes
  * in tests. Every call returns false or null instead of throwing when the phone cannot do it.
  */
 interface PhoneActions {
     fun readiness(): Readiness
+
+    /** Selects the display for the current serialized command; callers reset to AUTO in finally. */
+    fun selectDisplay(target: DisplayTarget): DisplaySelection = when (target) {
+        DisplayTarget.BACKGROUND -> DisplaySelection.Unavailable(
+            "background_display_unavailable",
+            "background display is not active",
+        )
+        DisplayTarget.AUTO, DisplayTarget.FRONT -> DisplaySelection.Selected(
+            name = "front",
+            displayId = 0,
+            isBackground = false,
+            trusted = true,
+        )
+    }
+
+    /** The display selected for the running command. */
+    fun currentDisplay(): DisplaySelection.Selected =
+        DisplaySelection.Selected(name = "front", displayId = 0, isBackground = false, trusted = true)
+
+    /** Simultaneous status of both front and background displays (safe to call outside command lock). */
+    fun displaysInfo(): DisplaysInfo {
+        val size = displaySizeDp()
+        return DisplaysInfo(
+            front = DisplayEndpoint(
+                name = "front",
+                available = readiness().accessibility,
+                displayId = 0,
+                widthDp = size.x.toInt(),
+                heightDp = size.y.toInt(),
+                activePackage = activePackage(),
+            ),
+            background = DisplayEndpoint(
+                name = "background",
+                available = false,
+                displayId = null,
+                widthDp = null,
+                heightDp = null,
+                state = "off",
+                trusted = false,
+            ),
+        )
+    }
 
     /** Monotonic time of the latest window, content or scroll event: the settle wait watches it. */
     fun lastEventMs(): Long

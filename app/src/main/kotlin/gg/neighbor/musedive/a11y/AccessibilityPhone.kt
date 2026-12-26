@@ -14,6 +14,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.view.accessibility.AccessibilityWindowInfo
 import gg.neighbor.musedive.core.command.Clock
+import gg.neighbor.musedive.core.command.DisplayEndpoint
+import gg.neighbor.musedive.core.command.DisplaySelection
+import gg.neighbor.musedive.core.command.DisplayTarget
+import gg.neighbor.musedive.core.command.DisplaysInfo
 import gg.neighbor.musedive.core.command.GlobalAction
 import gg.neighbor.musedive.core.command.KeyAction
 import gg.neighbor.musedive.core.command.LauncherApp
@@ -28,6 +32,7 @@ import gg.neighbor.musedive.core.command.TapKind
 import gg.neighbor.musedive.core.command.TextField
 import gg.neighbor.musedive.museDive
 import gg.neighbor.musedive.vdisplay.VirtualDisplayController
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -38,22 +43,118 @@ object AndroidClock : Clock {
 }
 
 /**
- * core's [PhoneActions] over the accessibility service, optionally targeting the hidden Shizuku virtual display
- * when Background Display mode is enabled and active, falling back cleanly to the real screen otherwise.
+ * core's [PhoneActions] over the accessibility service, supporting simultaneous dual-display control:
+ * `front` (real screen, Display.DEFAULT_DISPLAY) and `background` (hidden Shizuku virtual display).
  */
 class AccessibilityPhone(context: Context) : PhoneActions {
     private val app = context.applicationContext
     private val museApp = app.museDive
+    @Volatile private var selectedTarget: DisplayTarget = DisplayTarget.AUTO
     private val display = DisplayInfo(app, ::activeVirtualDisplay)
     private val launcher = AppLauncher(app)
     private var screenshotter: Pair<AccessibilityService, Screenshotter>? = null
 
     private val service: PilotAccessibilityService? get() = PilotAccessibilityService.current
 
-    private fun activeVirtualDisplay(): VirtualDisplayController? =
+    private fun liveVirtualDisplay(): VirtualDisplayController? =
         museApp.virtualDisplay.takeIf { museApp.prefs.backgroundDisplay.value && it.isActive }
 
+    private fun activeVirtualDisplay(): VirtualDisplayController? = when (selectedTarget) {
+        DisplayTarget.FRONT -> null
+        DisplayTarget.BACKGROUND, DisplayTarget.AUTO -> liveVirtualDisplay()
+    }
+
     private fun targetDisplayId(): Int = activeVirtualDisplay()?.activeDisplayId?.value ?: Display.DEFAULT_DISPLAY
+
+    override fun selectDisplay(target: DisplayTarget): DisplaySelection = when (target) {
+        DisplayTarget.FRONT -> {
+            val frontSize = display.sizeDpFor(Display.DEFAULT_DISPLAY)
+            if (frontSize.x <= 0.0 || frontSize.y <= 0.0) {
+                DisplaySelection.Unavailable("front_display_unavailable", "front display metrics unavailable")
+            } else {
+                selectedTarget = DisplayTarget.FRONT
+                DisplaySelection.Selected("front", Display.DEFAULT_DISPLAY, isBackground = false, trusted = true)
+            }
+        }
+        DisplayTarget.BACKGROUND -> {
+            val vd = liveVirtualDisplay()
+            val id = vd?.activeDisplayId?.value
+            if (vd == null || id == null) {
+                DisplaySelection.Unavailable("background_display_unavailable", backgroundUnavailableReason())
+            } else {
+                selectedTarget = DisplayTarget.BACKGROUND
+                val trusted = vd.displayState.value == VirtualDisplayController.DisplayState.ACTIVE
+                DisplaySelection.Selected("background", id, isBackground = true, trusted = trusted)
+            }
+        }
+        DisplayTarget.AUTO -> {
+            selectedTarget = DisplayTarget.AUTO
+            currentDisplay()
+        }
+    }
+
+    override fun currentDisplay(): DisplaySelection.Selected {
+        val vd = activeVirtualDisplay()
+        val id = vd?.activeDisplayId?.value
+        return if (vd != null && id != null) {
+            val trusted = vd.displayState.value == VirtualDisplayController.DisplayState.ACTIVE
+            DisplaySelection.Selected("background", id, isBackground = true, trusted = trusted)
+        } else {
+            DisplaySelection.Selected("front", Display.DEFAULT_DISPLAY, isBackground = false, trusted = true)
+        }
+    }
+
+    override fun displaysInfo(): DisplaysInfo {
+        val frontSize = display.sizeDpFor(Display.DEFAULT_DISPLAY)
+        val front = DisplayEndpoint(
+            name = "front",
+            available = service != null,
+            displayId = Display.DEFAULT_DISPLAY,
+            widthDp = frontSize.x.roundToInt().takeIf { it > 0 },
+            heightDp = frontSize.y.roundToInt().takeIf { it > 0 },
+            activePackage = activePackageFor(Display.DEFAULT_DISPLAY),
+            state = if (service != null) "active" else "off",
+            trusted = true,
+        )
+
+        val vd = museApp.virtualDisplay
+        val enabled = museApp.prefs.backgroundDisplay.value
+        val dState = vd.displayState.value
+        val liveId = if (enabled && vd.isActive) vd.activeDisplayId.value else null
+        val bgSize = liveId?.let { display.sizeDpFor(it, vd) }
+        val trusted = liveId != null && dState == VirtualDisplayController.DisplayState.ACTIVE
+        val bgState = if (!enabled) "off" else dState.name.lowercase()
+        val bgErr = if (!enabled) null else vd.error.value ?: when (vd.shizuku.value) {
+            VirtualDisplayController.ShizukuState.NOT_INSTALLED -> "shizuku_not_installed"
+            VirtualDisplayController.ShizukuState.NOT_RUNNING -> "shizuku_not_running"
+            VirtualDisplayController.ShizukuState.NEEDS_PERMISSION -> "shizuku_permission_needed"
+            VirtualDisplayController.ShizukuState.READY -> null
+        }
+        val background = DisplayEndpoint(
+            name = "background",
+            available = liveId != null,
+            displayId = liveId,
+            widthDp = bgSize?.x?.roundToInt()?.takeIf { it > 0 },
+            heightDp = bgSize?.y?.roundToInt()?.takeIf { it > 0 },
+            activePackage = liveId?.let { activePackageFor(it) },
+            state = bgState,
+            trusted = trusted,
+            error = bgErr,
+        )
+        return DisplaysInfo(front = front, background = background)
+    }
+
+    private fun backgroundUnavailableReason(): String {
+        if (!museApp.prefs.backgroundDisplay.value) return "Background display is turned off in MuseDive."
+        val vd = museApp.virtualDisplay
+        return when (vd.shizuku.value) {
+            VirtualDisplayController.ShizukuState.NOT_INSTALLED -> "Shizuku is not installed."
+            VirtualDisplayController.ShizukuState.NOT_RUNNING -> "Shizuku is not running."
+            VirtualDisplayController.ShizukuState.NEEDS_PERMISSION -> "Shizuku permission has not been granted."
+            VirtualDisplayController.ShizukuState.READY -> vd.error.value?.takeIf { it.isNotBlank() }
+                ?: "Hidden virtual display is ${vd.displayState.value.name.lowercase()}."
+        }
+    }
 
     private fun windowsFor(s: AccessibilityService, displayId: Int): List<AccessibilityWindowInfo> =
         if (displayId != Display.DEFAULT_DISPLAY && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -75,9 +176,10 @@ class AccessibilityPhone(context: Context) : PhoneActions {
     override fun lastEventMs() = service?.lastEventMs ?: 0L
     override fun displaySizeDp(): Point = display.sizeDp()
 
-    override fun activePackage(): String? {
+    override fun activePackage(): String? = activePackageFor(targetDisplayId())
+
+    private fun activePackageFor(displayId: Int): String? {
         val s = service ?: return null
-        val displayId = targetDisplayId()
         if (displayId == Display.DEFAULT_DISPLAY) return s.rootInActiveWindow?.packageName?.toString()
         return windowsFor(s, displayId)
             .filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD }
@@ -91,7 +193,7 @@ class AccessibilityPhone(context: Context) : PhoneActions {
         val windows = windowsFor(s, displayId)
             .filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD }
             .mapNotNull { it.root?.packageName?.toString() }
-        return windows.toSet() + setOfNotNull(activePackage())
+        return windows.toSet() + setOfNotNull(activePackageFor(displayId))
     }
 
     override suspend fun snapshot(): ScreenSnapshot? = withContext(Dispatchers.Default) {
@@ -136,6 +238,8 @@ class AccessibilityPhone(context: Context) : PhoneActions {
     override suspend fun global(action: GlobalAction): Boolean {
         val vd = activeVirtualDisplay()
         if (vd != null) {
+            val trusted = vd.displayState.value == VirtualDisplayController.DisplayState.ACTIVE
+            if (!trusted && (action == GlobalAction.HOME || action == GlobalAction.RECENTS)) return false
             val keyCode = GlobalKeys.virtualKeyCode(action) ?: return false
             return withContext(Dispatchers.IO) { vd.keyEvent(keyCode) }
         }

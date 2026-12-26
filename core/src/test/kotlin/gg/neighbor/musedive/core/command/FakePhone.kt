@@ -38,9 +38,68 @@ class FakePhone(val clock: FakeClock) : PhoneActions {
     val shotsAsked = mutableListOf<Pair<Int, Double>>()
     /** Packages of every visible window; the active one by default. */
     var visible: Set<String>? = null
+    /** Optional simulated hidden virtual display for dual-display unit tests. */
+    var backgroundActive = false
+    var backgroundTrusted = true
+    var backgroundDisplayId = 2
+    var backgroundPkg: String? = "com.android.settings"
+    var backgroundItems = mutableListOf<ScreenItem>()
+    var backgroundVisible: Set<String>? = null
+    private var selectedTarget: DisplayTarget = DisplayTarget.AUTO
+
+    private fun onBackground(): Boolean = when (selectedTarget) {
+        DisplayTarget.FRONT -> false
+        DisplayTarget.BACKGROUND, DisplayTarget.AUTO -> backgroundActive
+    }
+
+    override fun selectDisplay(target: DisplayTarget): DisplaySelection = when (target) {
+        DisplayTarget.FRONT -> {
+            selectedTarget = DisplayTarget.FRONT
+            DisplaySelection.Selected("front", 0, isBackground = false, trusted = true)
+        }
+        DisplayTarget.BACKGROUND -> if (!backgroundActive) {
+            DisplaySelection.Unavailable("background_display_unavailable", "Background display is turned off in MuseDive.")
+        } else {
+            selectedTarget = DisplayTarget.BACKGROUND
+            DisplaySelection.Selected("background", backgroundDisplayId, isBackground = true, trusted = backgroundTrusted)
+        }
+        DisplayTarget.AUTO -> {
+            selectedTarget = DisplayTarget.AUTO
+            currentDisplay()
+        }
+    }
+
+    override fun currentDisplay(): DisplaySelection.Selected = if (onBackground()) {
+        DisplaySelection.Selected("background", backgroundDisplayId, isBackground = true, trusted = backgroundTrusted)
+    } else {
+        DisplaySelection.Selected("front", 0, isBackground = false, trusted = true)
+    }
+
+    override fun displaysInfo(): DisplaysInfo = DisplaysInfo(
+        front = DisplayEndpoint("front", accessibility, 0, 411, 914, pkg, if (accessibility) "active" else "off", true),
+        background = DisplayEndpoint(
+            name = "background",
+            available = backgroundActive,
+            displayId = if (backgroundActive) backgroundDisplayId else null,
+            widthDp = if (backgroundActive) 360 else null,
+            heightDp = if (backgroundActive) 640 else null,
+            activePackage = if (backgroundActive) backgroundPkg else null,
+            state = when {
+                !backgroundActive -> "off"
+                backgroundTrusted -> "active"
+                else -> "active_compat"
+            },
+            trusted = backgroundActive && backgroundTrusted,
+        ),
+    )
 
     fun show(vararg texts: Pair<String, Pair<Double, Double>>) {
         items = texts.map { (t, c) -> ScreenItem(t, c.first - 40, c.second - 10, c.first + 40, c.second + 10) }.toMutableList()
+        changed()
+    }
+
+    fun showBackground(vararg texts: Pair<String, Pair<Double, Double>>) {
+        backgroundItems = texts.map { (t, c) -> ScreenItem(t, c.first - 40, c.second - 10, c.first + 40, c.second + 10) }.toMutableList()
         changed()
     }
 
@@ -50,10 +109,14 @@ class FakePhone(val clock: FakeClock) : PhoneActions {
 
     override fun readiness() = Readiness(accessibility, 35, true, imeAccess)
     override fun lastEventMs() = lastEvent
-    override fun displaySizeDp() = Point(411.0, 914.0)
-    override fun activePackage() = pkg
-    override fun visiblePackages() = visible ?: setOfNotNull(pkg)
-    override suspend fun snapshot() = ScreenSnapshot(411.0, 914.0, items.toList(), pkg, field != null, visiblePackages())
+    override fun displaySizeDp() = if (onBackground()) Point(360.0, 640.0) else Point(411.0, 914.0)
+    override fun activePackage() = if (onBackground()) backgroundPkg else pkg
+    override fun visiblePackages() = if (onBackground()) (backgroundVisible ?: setOfNotNull(backgroundPkg)) else (visible ?: setOfNotNull(pkg))
+    override suspend fun snapshot(): ScreenSnapshot {
+        val sz = displaySizeDp()
+        val snapItems = if (onBackground()) backgroundItems.toList() else items.toList()
+        return ScreenSnapshot(sz.x, sz.y, snapItems, activePackage(), field != null, visiblePackages())
+    }
 
     override suspend fun tap(x: Double, y: Double, kind: TapKind, target: ScreenItem?): String {
         taps += x to y
@@ -69,6 +132,11 @@ class FakePhone(val clock: FakeClock) : PhoneActions {
 
     override suspend fun global(action: GlobalAction): Boolean {
         globals += action
+        if (onBackground()) {
+            if (!backgroundTrusted && (action == GlobalAction.HOME || action == GlobalAction.RECENTS)) return false
+            if (action == GlobalAction.HOME) backgroundPkg = "com.android.launcher"
+            return true
+        }
         if (action == GlobalAction.HOME) {
             pkg = "com.android.launcher"
             show("Phone" to (50.0 to 800.0))
@@ -82,8 +150,13 @@ class FakePhone(val clock: FakeClock) : PhoneActions {
     override suspend fun launcherApps() = apps
     override suspend fun launch(app: LauncherApp): Boolean {
         launched += app.packageName
-        pkg = app.packageName
-        show(app.label to (200.0 to 60.0))
+        if (onBackground()) {
+            backgroundPkg = app.packageName
+            showBackground(app.label to (180.0 to 60.0))
+        } else {
+            pkg = app.packageName
+            show(app.label to (200.0 to 60.0))
+        }
         return true
     }
 

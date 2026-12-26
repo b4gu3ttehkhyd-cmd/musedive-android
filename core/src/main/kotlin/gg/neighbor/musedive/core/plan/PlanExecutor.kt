@@ -84,7 +84,12 @@ class PlanExecutor(
             is Step.Wait -> clock.sleep(minOf((step.seconds * 1000).toLong(), remaining()))
             is Step.Type -> act(verified = true) {
                 val field = typer.focused() ?: throw Stop(Reason.INPUT_FAILED)
-                typer.type(field, step.text, TypeMethod.chain(null, phone.readiness().imeAccess)!!, clear = false).committed
+                val methods = if (phone.currentDisplay().isBackground) {
+                    if (phone.readiness().imeAccess) listOf(TypeMethod.SET_TEXT, TypeMethod.IME) else listOf(TypeMethod.SET_TEXT)
+                } else {
+                    TypeMethod.chain(null, phone.readiness().imeAccess)!!
+                }
+                typer.type(field, step.text, methods, clear = false).committed
             }
             Step.Enter -> act {
                 val field = typer.focused() ?: throw Stop(Reason.INPUT_FAILED)
