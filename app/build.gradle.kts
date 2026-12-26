@@ -41,6 +41,17 @@ android {
         aidl = true
     }
 
+    packaging {
+        resources {
+            pickFirsts += setOf(
+                "META-INF/LICENSE.md",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+            )
+        }
+    }
+
     testOptions {
         // Robolectric screenshot tests need the merged resources.
         unitTests.isIncludeAndroidResources = true
