@@ -8,3 +8,8 @@ This product includes software translated from the Muse Gadget SDK
 Copyright (c) Meta Platforms, Inc. and affiliates,
 licensed under the Apache License, Version 2.0.
 The translation follows MuseDive for iPhone's Swift port of the same SDK.
+
+This product includes an embedded shell-server binder delivery implementation
+adapted from Shizuku (https://github.com/RikkaApps/Shizuku, forked at
+https://github.com/b4gu3ttehkhyd-cmd/Shizuku), Copyright RikkaW and Shizuku
+contributors, licensed under the Apache License, Version 2.0.

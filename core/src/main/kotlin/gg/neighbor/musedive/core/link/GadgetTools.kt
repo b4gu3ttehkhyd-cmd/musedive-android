@@ -101,8 +101,25 @@ object GadgetTools {
                 "labels. Verify the last action with SEE. Returns final screen texts and settled.", 120000,
             required = { param("plan", "string", "ADVPILOT 1 plan text.") },
             optional = { param("display", "string", DISPLAY_DESC) })
+        tool("phone.app_lock",
+            "Inspect or manage app locking, auto-grouped Games/Social shared daily limits, YouTube daily limit, per-app block/unblock/unlimited overrides, Owner PIN, and tamper alerts.",
+            20000,
+            required = {
+                param("action", "string", "One of: status, list_apps, block, unblock, set_limit, set_unlimited, set_group_limit, move_group, reset_usage, set_enabled, set_pin, set_hide_recents, clear_alerts.")
+            },
+            optional = {
+                param("package", "string", "Target app package name (e.g. com.google.android.youtube).")
+                param("name", "string", "App launcher label when package is not given.")
+                param("group", "string", "Group name: games, social, or ungrouped.")
+                param("minutes", "integer", "Daily limit in minutes (>= 0, or -1 for unlimited).")
+                param("duration_min", "integer", "Temporary unlock duration in minutes for action=unblock.")
+                param("category", "string", "Filter for list_apps: games_social (default) or all.")
+                param("all", "boolean", "Reset usage for all apps when action=reset_usage.")
+                param("enabled", "boolean", "Enable/disable flag for set_enabled or set_hide_recents.")
+                param("pin", "string", "4-8 digit Owner PIN for action=set_pin.")
+            })
         tool("device.health",
-            "Report Android MuseDive status: accessibility service, screenshots, input method access, Muse link, and live status for both front and background displays.", 15000)
+            "Report Android MuseDive status: accessibility service, screenshots, input method access, Muse link, live status for both front and background displays, and app-lock/tamper alerts.", 15000)
         tool("device.guide", "Return the Markdown guide explaining how to see and operate any app on this Android phone.", 15000)
     }
 

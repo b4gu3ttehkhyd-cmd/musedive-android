@@ -16,4 +16,10 @@ interface IVirtualDisplayService {
     byte[] captureJpeg(int maxSide, int qualityPercent) = 9;
     String lastError() = 10;
     boolean isTrustedDisplay() = 11;
+    boolean setPackageSuspended(String packageName, boolean suspended) = 12;
+    boolean isPackageSuspended(String packageName) = 13;
+    boolean forceStopPackage(String packageName) = 14;
+    void configureWatchdog(boolean active, String appPackage, String a11yComponent, String serviceComponent, in String[] lockedPackages) = 15;
+    String[] drainWatchdogEvents() = 16;
+    boolean isEmbeddedServer() = 17;
 }

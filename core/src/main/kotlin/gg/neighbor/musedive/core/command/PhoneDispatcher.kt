@@ -110,8 +110,8 @@ class PhoneDispatcher(
     }
 
     private fun blockedOnSelectedDisplay(command: String): JsonObject? {
-        // Leaving a blocked app is allowed; its screen is still never read (ActionResults.readable).
-        val leaves = command == "phone.home" || command == "phone.back" || command == "phone.open"
+        // Leaving a blocked app or managing app locks is always allowed.
+        val leaves = command == "phone.home" || command == "phone.back" || command == "phone.open" || command == "phone.app_lock"
         if (!leaves && owner().blocksAny(phone.visiblePackages())) return fail(ActionCommands.BLOCKED)
         return null
     }
@@ -141,6 +141,7 @@ class PhoneDispatcher(
         "phone.home" -> actions.home()
         "phone.open" -> actions.open(p)
         "phone.run" -> runPlan(p, arrived)
+        "phone.app_lock" -> phone.appLock()?.handleAppLock(p) ?: fail("app_lock_unavailable")
         else -> fail("unknown command: $command")
     }
 

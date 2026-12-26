@@ -3,7 +3,9 @@
 
 package gg.neighbor.musedive.ui
 
+import android.app.admin.DevicePolicyManager
 import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,20 +18,28 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import gg.neighbor.musedive.AppStatus
 import gg.neighbor.musedive.R
+import gg.neighbor.musedive.applock.MuseDeviceAdminReceiver
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
 import gg.neighbor.musedive.ui.theme.ActionRow
@@ -57,6 +67,67 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit) {
     val shizukuState by app.virtualDisplay.shizuku.collectAsState()
     val displayState by app.virtualDisplay.displayState.collectAsState()
     val virtualError by app.virtualDisplay.error.collectAsState()
+    var showUninstallDialog by remember { mutableStateOf(false) }
+    var pinInput by remember { mutableStateOf("") }
+    var pinError by remember { mutableStateOf<String?>(null) }
+
+    if (showUninstallDialog) {
+        val needsPin = app.appLock.hasOwnerPin()
+        AlertDialog(
+            onDismissRequest = {
+                showUninstallDialog = false
+                pinInput = ""
+                pinError = null
+            },
+            title = { Text("Owner Remove & Uninstall") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                    Text(
+                        if (needsPin) "Enter the Owner PIN to pause protection, unsuspend locked apps, remove Device Admin, and uninstall MuseDive."
+                        else "This will pause protection, unsuspend locked apps, remove Device Admin, and open Uninstall.",
+                        style = MuseType.small,
+                    )
+                    if (needsPin) {
+                        OutlinedTextField(
+                            value = pinInput,
+                            onValueChange = { pinInput = it.filter(Char::isDigit).take(8); pinError = null },
+                            label = { Text("Owner PIN") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                        )
+                    }
+                    pinError?.let { Text(it, style = MuseType.small, color = Signal.stop) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val ok = app.appLock.prepareCleanRemoval(if (needsPin) pinInput else null)
+                    if (!ok) {
+                        pinError = "Incorrect Owner PIN"
+                        pinInput = ""
+                    } else {
+                        showUninstallDialog = false
+                        pinInput = ""
+                        pinError = null
+                        val del = Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { context.startActivity(del) }
+                    }
+                }) {
+                    Text("Remove & Uninstall")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showUninstallDialog = false
+                    pinInput = ""
+                    pinError = null
+                }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
 
     ControllerHome(
         setup = setup,
@@ -67,6 +138,9 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit) {
         shizukuState = shizukuState,
         displayState = displayState,
         virtualError = virtualError,
+        showProtection = true,
+        deviceAdminActive = app.appLock.isDeviceAdminActive(),
+        adbStartCommand = app.virtualDisplay.adbStartCommand,
         onToggle = {
             if (running) {
                 MuseLinkService.quit(context)
@@ -101,6 +175,17 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit) {
                 runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             }
         },
+        onEnableDeviceAdmin = {
+            val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, MuseDeviceAdminReceiver.component(context))
+                putExtra(
+                    DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                    "Prevents uninstalling MuseDive without the Owner PIN.",
+                )
+            }
+            runCatching { context.startActivity(intent) }
+        },
+        onOwnerUninstall = { showUninstallDialog = true },
         onPair = onPair,
         onOpenAccessibility = { SettingsLinks.open(context, SettingsLinks.accessibility()) },
         onOpenAppInfo = { SettingsLinks.open(context, SettingsLinks.appInfo(context)) },
@@ -118,10 +203,15 @@ internal fun ControllerHome(
     shizukuState: ShizukuState = ShizukuState.NOT_RUNNING,
     displayState: DisplayState = DisplayState.OFF,
     virtualError: String? = null,
+    showProtection: Boolean = false,
+    deviceAdminActive: Boolean = false,
+    adbStartCommand: String? = null,
     onToggle: () -> Unit,
     onBackgroundDisplayChange: (Boolean) -> Unit = {},
     onGrantShizuku: () -> Unit = {},
     onOpenShizuku: () -> Unit = {},
+    onEnableDeviceAdmin: () -> Unit = {},
+    onOwnerUninstall: () -> Unit = {},
     onPair: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onOpenAppInfo: () -> Unit,
@@ -279,6 +369,33 @@ internal fun ControllerHome(
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
+                }
+
+                if (showProtection) {
+                    StatusRow(
+                        name = "Uninstall lock (Device Admin)",
+                        ok = deviceAdminActive,
+                        value = if (deviceAdminActive) stringResource(R.string.state_on) else stringResource(R.string.state_off),
+                        onOff = if (deviceAdminActive) stringResource(R.string.state_on) else stringResource(R.string.state_off),
+                    )
+                    if (!deviceAdminActive) {
+                        Key(
+                            text = "Enable Uninstall Lock",
+                            onClick = onEnableDeviceAdmin,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (shizukuState != ShizukuState.READY && !adbStartCommand.isNullOrBlank()) {
+                        Text(
+                            "Embedded server (start via ADB after reboot):\n$adbStartCommand",
+                            style = MuseType.small,
+                            color = palette.ink2,
+                        )
+                    }
+                    ActionRow(
+                        title = "Owner Remove / Uninstall (PIN)",
+                        onClick = onOwnerUninstall,
+                    )
                 }
 
                 if (!setup.agreed) {

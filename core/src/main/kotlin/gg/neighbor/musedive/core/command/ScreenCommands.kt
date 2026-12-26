@@ -76,7 +76,7 @@ internal class ScreenCommands(
         val defaultDisp = if (displays.background.available) displays.background else displays.front
         val fallbackSize = phone.displaySizeDp()
         val paused = owner().paused
-        return LinkResult.ok(JsonObject(mapOf(
+        val health = linkedMapOf<String, JsonElement>(
             "ready" to JsonPrimitive(r.accessibility && !paused),
             "platform" to JsonPrimitive("android"),
             "sdk_int" to JsonPrimitive(r.sdkInt),
@@ -92,7 +92,9 @@ internal class ScreenCommands(
                 "front" to endpointJson(displays.front),
                 "background" to endpointJson(displays.background),
             )),
-        )))
+        )
+        phone.appLock()?.appLockHealthJson()?.let { health["app_lock"] = it }
+        return LinkResult.ok(JsonObject(health))
     }
 
     private fun endpointJson(ep: DisplayEndpoint): JsonObject {

@@ -7,17 +7,22 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
+import gg.neighbor.musedive.applock.AppLockOverlay
+import gg.neighbor.musedive.applock.SettingsGuard
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
 
 /**
- * MuseDive's hands and eyes on Android. It watches for payment windows and times the settle wait;
- * reading and acting happen in [AccessibilityPhone] when a Muse command asks for it.
+ * MuseDive's hands and eyes on Android. Watches for payment windows, times the settle wait, enforces
+ * the Settings-page anti-tamper guard + overlay fallback lock shield, and self-heals MuseLinkService.
  */
 class PilotAccessibilityService : AccessibilityService() {
     val cursor = MuseCursor(this)
+    private val lockOverlay by lazy { AppLockOverlay(this) }
     @Volatile var lastEventMs: Long = 0
         private set
+    @Volatile private var lastWatchdogCheckMs: Long = 0
+    @Volatile private var lastTamperBounceMs: Long = 0
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -29,19 +34,81 @@ class PilotAccessibilityService : AccessibilityService() {
         if (prefs.agreed.value && prefs.shouldRun && !MuseLinkService.running.value) {
             MuseLinkService.start(this)
         }
+        museDive.appLock.reconcileAsync()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        lastEventMs = SystemClock.uptimeMillis()
-        if (current !== this || event == null || !PaymentStop.matches(event.eventType, event.packageName)) return
-        // Preserve shouldRun so the owner can restart the link by re-enabling accessibility.
-        disableSelf()
-        clear()
-        stopService(Intent(this, MuseLinkService::class.java))
-        runCatching { PaymentStop.remind(this) }
+        val now = SystemClock.uptimeMillis()
+        lastEventMs = now
+        if (current !== this || event == null) return
+
+        // Accessibility watchdog: restart MuseLinkService if it was swiped/killed while shouldRun is true.
+        if (now - lastWatchdogCheckMs >= WATCHDOG_CHECK_MS) {
+            lastWatchdogCheckMs = now
+            val prefs = museDive.prefs
+            if (prefs.agreed.value && prefs.shouldRun && !MuseLinkService.running.value) {
+                museDive.appLock.recordAlert("service_restarted", "MuseLinkService restarted by Accessibility watchdog.")
+                MuseLinkService.start(this)
+            }
+        }
+
+        if (PaymentStop.matches(event.eventType, event.packageName)) {
+            // Preserve shouldRun so the owner can restart the link by re-enabling accessibility.
+            disableSelf()
+            clear()
+            stopService(Intent(this, MuseLinkService::class.java))
+            runCatching { PaymentStop.remind(this) }
+            return
+        }
+
+        val type = event.eventType
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
+        val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
+        val lock = museDive.appLock
+
+        // 1. Settings-page anti-tamper guard (blocks uninstall, force-stop, Device Admin, Accessibility & overlay escape).
+        if (lock.isEnabled() && !lock.isOwnerUnlocked() && SettingsGuard.isGuardedHostPackage(pkg)) {
+            val evText = event.text?.joinToString(" ") ?: ""
+            val tamper = runCatching { SettingsGuard.detectTamperTarget(pkg, rootInActiveWindow, evText) }.getOrNull()
+            if (tamper != null && now - lastTamperBounceMs >= 800L) {
+                lastTamperBounceMs = now
+                lock.recordAlert("tamper_attempt:$tamper", "Blocked attempt to open $tamper for MuseDive.")
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                lockOverlay.showTamperPinGate(
+                    targetLabel = tamper.replace('_', ' '),
+                    hasOwnerPin = lock.hasOwnerPin(),
+                    onVerifyPin = lock::verifyOwnerPin,
+                )
+                return
+            }
+        }
+
+        // 2. App-lock foreground tracking & Accessibility overlay fallback when embedded server is offline.
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val decision = lock.onForegroundApp(pkg)
+            if (decision != null && decision.locked && !museDive.virtualDisplay.isServerConnected) {
+                enforceOverlayBlock(pkg, lock.labelFor(pkg), lock.reasonLabel(decision))
+            } else if (decision == null && !SettingsGuard.isGuardedHostPackage(pkg)) {
+                lockOverlay.dismiss()
+            }
+        }
     }
 
-    override fun onInterrupt() = cursor.clear()
+    fun enforceOverlayBlock(packageName: String, label: String, reason: String) {
+        val lock = museDive.appLock
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        lockOverlay.showBlockedApp(
+            appLabel = label,
+            reasonText = reason,
+            hasOwnerPin = lock.hasOwnerPin(),
+            onVerifyPin = lock::verifyOwnerPin,
+        )
+    }
+
+    override fun onInterrupt() {
+        cursor.clear()
+        lockOverlay.dismiss()
+    }
 
     override fun onUnbind(intent: Intent?): Boolean {
         clear()
@@ -55,10 +122,13 @@ class PilotAccessibilityService : AccessibilityService() {
 
     private fun clear() {
         cursor.clear()
+        lockOverlay.dismiss()
         if (current === this) current = null
     }
 
     companion object {
+        private const val WATCHDOG_CHECK_MS = 10_000L
+
         /** The connected service, or null while the owner has it turned off. */
         @Volatile var current: PilotAccessibilityService? = null
             private set

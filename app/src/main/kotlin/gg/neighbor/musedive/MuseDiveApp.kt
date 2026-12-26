@@ -5,6 +5,7 @@ package gg.neighbor.musedive
 
 import android.app.Application
 import android.content.Context
+import gg.neighbor.musedive.applock.AppLockController
 import gg.neighbor.musedive.core.command.CommandTrace
 import gg.neighbor.musedive.cue.Notifications
 import gg.neighbor.musedive.link.PairingStore
@@ -16,11 +17,17 @@ class MuseDiveApp : Application() {
     val prefs by lazy { AppPrefs(this) }
     val pairing by lazy { PairingStore(this) }
     val virtualDisplay by lazy { VirtualDisplayController(this) }
+    val appLock by lazy { AppLockController(this) }
     val status = AppStatus()
 
     override fun onCreate() {
         super.onCreate()
         Notifications.createChannels(this)
+        virtualDisplay.onServerConnected = { appLock.onServerConnected() }
+        virtualDisplay.onServerLost = { appLock.onServerLost(it) }
+        if (appLock.isEnabled()) {
+            virtualDisplay.ensureShellService()
+        }
     }
 }
 
