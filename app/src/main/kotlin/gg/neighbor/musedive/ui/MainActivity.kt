@@ -71,7 +71,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { HOME, PAIRING }
+enum class Screen { HOME, PAIRING, PARENT }
 
 @Composable
 private fun Root(resumes: Int) {
@@ -80,11 +80,16 @@ private fun Root(resumes: Int) {
     val agreed by context.museDive.prefs.agreed.collectAsState()
     val setup = remember(resumes, paired, agreed) { SetupState.read(context) }.copy(paired = paired, agreed = agreed)
     var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
-    BackHandler(enabled = screen == Screen.PAIRING) {
+    BackHandler(enabled = screen != Screen.HOME) {
         screen = Screen.HOME
     }
     when (screen) {
-        Screen.HOME -> HomeScreen(setup, onPair = { screen = Screen.PAIRING })
+        Screen.HOME -> HomeScreen(
+            setup = setup,
+            onPair = { screen = Screen.PAIRING },
+            onParentDashboard = { screen = Screen.PARENT },
+        )
         Screen.PAIRING -> PairingScreen(onBack = { screen = Screen.HOME })
+        Screen.PARENT -> ParentScreen(onBack = { screen = Screen.HOME })
     }
 }

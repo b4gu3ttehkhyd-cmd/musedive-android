@@ -142,6 +142,9 @@ interface PhoneActions {
     /** Optional child app-lock engine for `phone.app_lock` and `device.health`. */
     fun appLock(): AppLockActions? = null
 
+    /** Optional parent-mode sync receiver for `phone.parent_sync` and `device.health`. */
+    fun parentSync(): ParentSyncActions? = null
+
     /** Monotonic time of the latest window, content or scroll event: the settle wait watches it. */
     fun lastEventMs(): Long
 

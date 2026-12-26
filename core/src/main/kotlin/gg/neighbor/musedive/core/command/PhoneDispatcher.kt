@@ -51,6 +51,11 @@ class PhoneDispatcher(
 
     suspend fun handle(command: String, params: JsonObject): JsonObject {
         if (command == "device.health") return screens.health()
+        if (command == "phone.parent_sync") {
+            val arrived = clock.nowMs()
+            val result = phone.parentSync()?.handleParentSync(params) ?: fail("parent_sync_unavailable")
+            return done(command, arrived, result)
+        }
         if (command !in GadgetTools.names) return fail("unknown command: $command")
         val arrived = clock.nowMs()
         val p = Params(params)

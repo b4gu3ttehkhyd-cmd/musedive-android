@@ -65,6 +65,31 @@ class AppPrefs(context: Context) {
     fun loadPendingUnsuspend(): Set<String> = prefs.getStringSet(APP_LOCK_PENDING_UNSUSPEND, emptySet()).orEmpty().toSet()
     fun savePendingUnsuspend(packages: Set<String>) = prefs.edit().putStringSet(APP_LOCK_PENDING_UNSUSPEND, packages).apply()
 
+    private val _parentMode = MutableStateFlow(prefs.getBoolean(PARENT_MODE, false))
+    /** Owner's Parent Mode: remotely monitor and control the child's MuseDive through Tofu/Muse. */
+    val parentMode: StateFlow<Boolean> = _parentMode.asStateFlow()
+
+    private val _parentChildLabel = MutableStateFlow(prefs.getString(PARENT_CHILD_LABEL, DEFAULT_CHILD_LABEL) ?: DEFAULT_CHILD_LABEL)
+    /** Friendly name of the child device targeted by Parent Mode sync prompts. */
+    val parentChildLabel: StateFlow<String> = _parentChildLabel.asStateFlow()
+
+    fun setParentMode(enabled: Boolean) {
+        prefs.edit().putBoolean(PARENT_MODE, enabled).apply()
+        _parentMode.value = enabled
+    }
+
+    fun setParentChildLabel(label: String) {
+        val clean = label.trim().ifEmpty { DEFAULT_CHILD_LABEL }
+        prefs.edit().putString(PARENT_CHILD_LABEL, clean).apply()
+        _parentChildLabel.value = clean
+    }
+
+    fun loadParentSnapshotJson(): String? = prefs.getString(PARENT_SNAPSHOT_JSON, null)
+    fun saveParentSnapshotJson(json: String) = prefs.edit().putString(PARENT_SNAPSHOT_JSON, json).apply()
+
+    fun loadParentLastAlertMs(): Long = prefs.getLong(PARENT_LAST_ALERT_MS, 0L)
+    fun saveParentLastAlertMs(ms: Long) = prefs.edit().putLong(PARENT_LAST_ALERT_MS, ms).apply()
+
     fun loadAppLockAlertsJson(): String? = prefs.getString(APP_LOCK_ALERTS, null)
     fun saveAppLockAlertsJson(json: String) = prefs.edit().putString(APP_LOCK_ALERTS, json).apply()
 
@@ -80,5 +105,10 @@ class AppPrefs(context: Context) {
         private const val APP_LOCK_SUSPENDED = "app_lock_suspended"
         private const val APP_LOCK_PENDING_UNSUSPEND = "app_lock_pending_unsuspend"
         private const val APP_LOCK_ALERTS = "app_lock_alerts"
+        private const val PARENT_MODE = "parent_mode"
+        private const val PARENT_CHILD_LABEL = "parent_child_label"
+        private const val PARENT_SNAPSHOT_JSON = "parent_snapshot_json"
+        private const val PARENT_LAST_ALERT_MS = "parent_last_alert_ms"
+        const val DEFAULT_CHILD_LABEL = "Maeline's Mate 40 Pro"
     }
 }

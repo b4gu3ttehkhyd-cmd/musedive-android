@@ -57,13 +57,15 @@ import gg.neighbor.musedive.vdisplay.VirtualDisplayController.ShizukuState
 
 /** Minimal background controller screen: one Start/Stop button, clear Running/Stopped status, and essential setup. */
 @Composable
-fun HomeScreen(setup: SetupState, onPair: () -> Unit) {
+fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> Unit = {}) {
     val context = LocalContext.current
     val app = context.museDive
     val link by app.status.link.collectAsState()
     val working by app.status.working.collectAsState()
     val running by MuseLinkService.running.collectAsState()
     val backgroundDisplay by app.prefs.backgroundDisplay.collectAsState()
+    val parentMode by app.prefs.parentMode.collectAsState()
+    val parentAlerts by app.parentSync.unreadAlerts.collectAsState()
     val shizukuState by app.virtualDisplay.shizuku.collectAsState()
     val displayState by app.virtualDisplay.displayState.collectAsState()
     val virtualError by app.virtualDisplay.error.collectAsState()
@@ -141,6 +143,8 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit) {
         showProtection = true,
         deviceAdminActive = app.appLock.isDeviceAdminActive(),
         adbStartCommand = app.virtualDisplay.adbStartCommand,
+        parentMode = parentMode,
+        parentAlertCount = parentAlerts,
         onToggle = {
             if (running) {
                 MuseLinkService.quit(context)
@@ -186,6 +190,8 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit) {
             runCatching { context.startActivity(intent) }
         },
         onOwnerUninstall = { showUninstallDialog = true },
+        onParentModeChange = { enabled -> app.prefs.setParentMode(enabled) },
+        onOpenParentDashboard = onParentDashboard,
         onPair = onPair,
         onOpenAccessibility = { SettingsLinks.open(context, SettingsLinks.accessibility()) },
         onOpenAppInfo = { SettingsLinks.open(context, SettingsLinks.appInfo(context)) },
@@ -206,12 +212,16 @@ internal fun ControllerHome(
     showProtection: Boolean = false,
     deviceAdminActive: Boolean = false,
     adbStartCommand: String? = null,
+    parentMode: Boolean = false,
+    parentAlertCount: Int = 0,
     onToggle: () -> Unit,
     onBackgroundDisplayChange: (Boolean) -> Unit = {},
     onGrantShizuku: () -> Unit = {},
     onOpenShizuku: () -> Unit = {},
     onEnableDeviceAdmin: () -> Unit = {},
     onOwnerUninstall: () -> Unit = {},
+    onParentModeChange: (Boolean) -> Unit = {},
+    onOpenParentDashboard: () -> Unit = {},
     onPair: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onOpenAppInfo: () -> Unit,
@@ -226,8 +236,9 @@ internal fun ControllerHome(
         else -> Signal.hero
     }
     val statusTitle = stringResource(if (running) R.string.controller_running else R.string.controller_stopped)
+    val canStart = if (parentMode) setup.agreed && setup.paired else setup.essentials
     val statusDetail = when {
-        !running && !setup.essentials -> stringResource(R.string.controller_setup_hint)
+        !running && !canStart -> stringResource(R.string.controller_setup_hint)
         !running -> stringResource(R.string.controller_stopped_hint)
         working -> stringResource(R.string.controller_working)
         link == AppStatus.Link.Ready -> stringResource(R.string.controller_connected)
@@ -298,7 +309,7 @@ internal fun ControllerHome(
                     onClick = onToggle,
                     modifier = Modifier.fillMaxWidth().height(64.dp),
                     fill = if (running) Signal.stop else Signal.hero,
-                    enabled = running || setup.essentials,
+                    enabled = running || canStart,
                     style = MuseType.button,
                 )
             }
@@ -324,7 +335,7 @@ internal fun ControllerHome(
                     value = stringResource(if (setup.accessibility) R.string.state_on else R.string.state_off),
                     onOff = stringResource(if (setup.accessibility) R.string.state_on else R.string.state_off),
                 )
-                if (!setup.accessibility) {
+                if (!setup.accessibility && !parentMode) {
                     Key(
                         text = stringResource(R.string.controller_open_a11y),
                         onClick = onOpenAccessibility,
@@ -336,66 +347,99 @@ internal fun ControllerHome(
                     )
                 }
 
-                Row(
-                    Modifier.fillMaxWidth().padding(top = Space.xs),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(stringResource(R.string.vdisplay_toggle), style = MuseType.note)
-                        Text(displayModeText, style = MuseType.small, color = palette.ink2)
+                if (!parentMode) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = Space.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(stringResource(R.string.vdisplay_toggle), style = MuseType.note)
+                            Text(displayModeText, style = MuseType.small, color = palette.ink2)
+                        }
+                        Spacer(Modifier.width(Space.m))
+                        Switch(checked = backgroundDisplay, onCheckedChange = onBackgroundDisplayChange)
                     }
-                    Spacer(Modifier.width(Space.m))
-                    Switch(checked = backgroundDisplay, onCheckedChange = onBackgroundDisplayChange)
-                }
 
-                if (backgroundDisplay) {
-                    StatusRow(
-                        name = stringResource(R.string.vdisplay_shizuku_label),
-                        ok = shizukuState == ShizukuState.READY && displayState != DisplayState.ERROR,
-                        value = shizukuValue,
-                        onOff = shizukuValue,
-                        raw = virtualError?.takeIf { displayState == DisplayState.ERROR },
-                    )
-                    if (shizukuState == ShizukuState.NEEDS_PERMISSION) {
-                        Key(
-                            text = stringResource(R.string.vdisplay_grant_shizuku),
-                            onClick = onGrantShizuku,
-                            modifier = Modifier.fillMaxWidth(),
+                    if (backgroundDisplay) {
+                        StatusRow(
+                            name = stringResource(R.string.vdisplay_shizuku_label),
+                            ok = shizukuState == ShizukuState.READY && displayState != DisplayState.ERROR,
+                            value = shizukuValue,
+                            onOff = shizukuValue,
+                            raw = virtualError?.takeIf { displayState == DisplayState.ERROR },
                         )
-                    } else if (shizukuState == ShizukuState.NOT_RUNNING) {
-                        Key(
-                            text = stringResource(R.string.vdisplay_open_shizuku),
-                            onClick = onOpenShizuku,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        if (shizukuState == ShizukuState.NEEDS_PERMISSION) {
+                            Key(
+                                text = stringResource(R.string.vdisplay_grant_shizuku),
+                                onClick = onGrantShizuku,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else if (shizukuState == ShizukuState.NOT_RUNNING) {
+                            Key(
+                                text = stringResource(R.string.vdisplay_open_shizuku),
+                                onClick = onOpenShizuku,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                 }
 
                 if (showProtection) {
-                    StatusRow(
-                        name = "Uninstall lock (Device Admin)",
-                        ok = deviceAdminActive,
-                        value = if (deviceAdminActive) stringResource(R.string.state_on) else stringResource(R.string.state_off),
-                        onOff = if (deviceAdminActive) stringResource(R.string.state_on) else stringResource(R.string.state_off),
-                    )
-                    if (!deviceAdminActive) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = Space.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Parent Mode", style = MuseType.note)
+                            Text(
+                                if (parentMode) "Control & monitor the child's phone via Tofu/Muse"
+                                else "Turn on only on the owner's phone",
+                                style = MuseType.small,
+                                color = palette.ink2,
+                            )
+                        }
+                        Spacer(Modifier.width(Space.m))
+                        Switch(checked = parentMode, onCheckedChange = onParentModeChange)
+                    }
+
+                    if (parentMode) {
+                        val dashLabel = if (parentAlertCount > 0) {
+                            "Open Parent Dashboard ($parentAlertCount alerts)"
+                        } else {
+                            "Open Parent Dashboard"
+                        }
                         Key(
-                            text = "Enable Uninstall Lock",
-                            onClick = onEnableDeviceAdmin,
+                            text = dashLabel,
+                            onClick = onOpenParentDashboard,
                             modifier = Modifier.fillMaxWidth(),
+                            fill = if (parentAlertCount > 0) Signal.stop else Signal.hero,
+                        )
+                    } else {
+                        StatusRow(
+                            name = "Uninstall lock (Device Admin)",
+                            ok = deviceAdminActive,
+                            value = if (deviceAdminActive) stringResource(R.string.state_on) else stringResource(R.string.state_off),
+                            onOff = if (deviceAdminActive) stringResource(R.string.state_on) else stringResource(R.string.state_off),
+                        )
+                        if (!deviceAdminActive) {
+                            Key(
+                                text = "Enable Uninstall Lock",
+                                onClick = onEnableDeviceAdmin,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (shizukuState != ShizukuState.READY && !adbStartCommand.isNullOrBlank()) {
+                            Text(
+                                "Embedded server (start via ADB after reboot):\n$adbStartCommand",
+                                style = MuseType.small,
+                                color = palette.ink2,
+                            )
+                        }
+                        ActionRow(
+                            title = "Owner Remove / Uninstall (PIN)",
+                            onClick = onOwnerUninstall,
                         )
                     }
-                    if (shizukuState != ShizukuState.READY && !adbStartCommand.isNullOrBlank()) {
-                        Text(
-                            "Embedded server (start via ADB after reboot):\n$adbStartCommand",
-                            style = MuseType.small,
-                            color = palette.ink2,
-                        )
-                    }
-                    ActionRow(
-                        title = "Owner Remove / Uninstall (PIN)",
-                        onClick = onOwnerUninstall,
-                    )
                 }
 
                 if (!setup.agreed) {

@@ -105,7 +105,7 @@ object GadgetTools {
             "Inspect or manage app locking, auto-grouped Games/Social shared daily limits, YouTube daily limit, per-app block/unblock/unlimited overrides, Owner PIN, and tamper alerts.",
             20000,
             required = {
-                param("action", "string", "One of: status, list_apps, block, unblock, set_limit, set_unlimited, set_group_limit, move_group, reset_usage, set_enabled, set_pin, set_hide_recents, clear_alerts.")
+                param("action", "string", "One of: status, snapshot, list_apps, block, unblock, set_limit, set_unlimited, set_group_limit, move_group, reset_usage, set_enabled, set_pin, set_hide_recents, clear_alerts.")
             },
             optional = {
                 param("package", "string", "Target app package name (e.g. com.google.android.youtube).")
@@ -118,8 +118,27 @@ object GadgetTools {
                 param("enabled", "boolean", "Enable/disable flag for set_enabled or set_hide_recents.")
                 param("pin", "string", "4-8 digit Owner PIN for action=set_pin.")
             })
+        tool("phone.parent_sync",
+            "Push child app-lock snapshots, front-screen JPEG frames, or immediate tamper/server alerts to an owner's Parent Mode MuseDive device, or query Parent Mode status.",
+            20000,
+            required = {
+                param("action", "string", "One of: status, push_snapshot, push_frame, push_alert.")
+            },
+            optional = {
+                param("req_id", "string", "Correlation ID from a [MUSEDIVE_PARENT_SYNC req=...] request.")
+                param("child_name", "string", "Display label of the child device.")
+                param("status_json", "string", "JSON string (or object) from child phone.app_lock(action=\"snapshot\" or \"status\").")
+                param("apps_json", "string", "Optional JSON string (or array) from child phone.app_lock(action=\"list_apps\", category=\"all\").")
+                param("jpeg_base64", "string", "Base64 JPEG of the child's front screen for action=push_frame.")
+                param("width", "integer", "Frame width in px for action=push_frame.")
+                param("height", "integer", "Frame height in px for action=push_frame.")
+                param("current_app", "string", "Child foreground package name for action=push_frame.")
+                param("code", "string", "Alert code for action=push_alert (e.g. shizuku_server_died, settings_guard_triggered).")
+                param("message", "string", "Alert message for action=push_alert.")
+                param("epoch_ms", "integer", "Alert timestamp in epoch ms for action=push_alert.")
+            })
         tool("device.health",
-            "Report Android MuseDive status: accessibility service, screenshots, input method access, Muse link, live status for both front and background displays, and app-lock/tamper alerts.", 15000)
+            "Report Android MuseDive status: accessibility service, screenshots, input method access, Muse link, live status for both front and background displays, app-lock/tamper alerts, and parent-mode sync state.", 15000)
         tool("device.guide", "Return the Markdown guide explaining how to see and operate any app on this Android phone.", 15000)
     }
 

@@ -20,9 +20,11 @@ object Notifications {
     const val CHANNEL_LINK = "link"
     const val CHANNEL_TALK = "talk"
     const val CHANNEL_RESULT = "result"
+    const val CHANNEL_ALERT = "parent_alert"
     const val ID_LINK = 1
     const val ID_WORK = 2
     const val ID_RESULT = 3
+    const val ID_PARENT_ALERT = 4
 
     fun createChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -31,6 +33,7 @@ object Notifications {
             NotificationChannel(CHANNEL_TALK, context.getString(R.string.channel_talk), NotificationManager.IMPORTANCE_LOW)
                 .apply { setSound(null, null) },
             NotificationChannel(CHANNEL_RESULT, context.getString(R.string.channel_result), NotificationManager.IMPORTANCE_DEFAULT),
+            NotificationChannel(CHANNEL_ALERT, "Child Safety & Tamper Alerts", NotificationManager.IMPORTANCE_HIGH),
         ))
     }
 
@@ -65,6 +68,15 @@ object Notifications {
         .setStyle(Notification.BigTextStyle().bigText(body))
         .setAutoCancel(true)
         .setTimeoutAfter(RESULT_TIMEOUT_MS)
+        .setContentIntent(openApp(context))
+        .build()
+
+    fun parentAlert(context: Context, title: String, body: String): Notification = Notification.Builder(context, CHANNEL_ALERT)
+        .setSmallIcon(R.drawable.ic_talk)
+        .setContentTitle(title)
+        .setContentText(body)
+        .setStyle(Notification.BigTextStyle().bigText(body))
+        .setAutoCancel(true)
         .setContentIntent(openApp(context))
         .build()
 

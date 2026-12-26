@@ -102,9 +102,9 @@ class AppLockController(context: Context) : AppLockActions {
         }
     }
 
-    fun isEnabled(): Boolean = synchronized(lock) { policy.enabled }
+    fun isEnabled(): Boolean = !prefs.parentMode.value && synchronized(lock) { policy.enabled }
 
-    fun shouldHideFromRecents(): Boolean = synchronized(lock) { policy.enabled && policy.hideFromRecents }
+    fun shouldHideFromRecents(): Boolean = !prefs.parentMode.value && synchronized(lock) { policy.enabled && policy.hideFromRecents }
 
     fun hasOwnerPin(): Boolean = synchronized(lock) { !policy.ownerPinHash.isNullOrBlank() }
 
@@ -302,6 +302,18 @@ class AppLockController(context: Context) : AppLockActions {
 
         when (action) {
             "status" -> LinkResult.ok(buildStatusJson())
+            "snapshot" -> {
+                val appsObj = buildAppsListJson(onlyGamesSocial = false)
+                val frontLabel = currentFrontPackage?.let(::labelFor)
+                LinkResult.ok(
+                    buildStatusJson(
+                        extra = mapOf(
+                            "current_app_label" to (frontLabel?.let(::JsonPrimitive) ?: JsonNull),
+                            "apps" to (appsObj["apps"] ?: JsonArray(emptyList())),
+                        ),
+                    ),
+                )
+            }
             "list_apps" -> {
                 val cat = params.string("category")?.trim()?.lowercase() ?: "games_social"
                 LinkResult.ok(buildAppsListJson(onlyGamesSocial = cat != "all"))
@@ -427,7 +439,8 @@ class AppLockController(context: Context) : AppLockActions {
         }
     }
 
-    override fun appLockHealthJson(): JsonObject = buildStatusJson(compact = true)
+    override fun appLockHealthJson(): JsonObject? =
+        if (prefs.parentMode.value) null else buildStatusJson(compact = true)
 
     private fun buildStatusJson(compact: Boolean = false, extra: Map<String, JsonElement> = emptyMap()): JsonObject {
         val serverConnected = vd.isServerConnected

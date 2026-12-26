@@ -20,7 +20,7 @@ class GadgetToolsTest {
     companion object {
         val IPHONE_TOOLS = setOf(
             "camera.capture", "phone.screen", "phone.tap", "phone.type", "phone.key", "phone.swipe", "phone.open",
-            "phone.home", "phone.back", "phone.run", "phone.app_lock", "device.health", "device.guide",
+            "phone.home", "phone.back", "phone.run", "phone.app_lock", "phone.parent_sync", "device.health", "device.guide",
         )
 
         private val IPHONE_PARAMS: Map<String, Triple<Map<String, String>, Map<String, String>, Int>> = mapOf(
@@ -49,6 +49,23 @@ class GadgetToolsTest {
                     "all" to "boolean",
                     "enabled" to "boolean",
                     "pin" to "string",
+                ),
+                20000,
+            ),
+            "phone.parent_sync" to Triple(
+                mapOf("action" to "string"),
+                mapOf(
+                    "req_id" to "string",
+                    "child_name" to "string",
+                    "status_json" to "string",
+                    "apps_json" to "string",
+                    "jpeg_base64" to "string",
+                    "width" to "integer",
+                    "height" to "integer",
+                    "current_app" to "string",
+                    "code" to "string",
+                    "message" to "string",
+                    "epoch_ms" to "integer",
                 ),
                 20000,
             ),

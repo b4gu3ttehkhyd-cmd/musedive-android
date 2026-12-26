@@ -28,8 +28,13 @@ object DeviceGuide {
 
         ## App Locking (`phone.app_lock`)
         - Games and Social apps are auto-detected and grouped with shared daily pools; YouTube defaults to 20 min/day; all other apps are unlimited by default. New installs auto-join their group.
-        - Use `phone.app_lock` with `action`: `status`, `list_apps`, `block`, `unblock` (optional `duration_min`), `set_limit`, `set_unlimited`, `set_group_limit`, `move_group`, `reset_usage`, `set_enabled`, `set_pin`, or `clear_alerts`.
+        - Use `phone.app_lock` with `action`: `status`, `snapshot` (combined status + full app list in one call), `list_apps`, `block`, `unblock` (optional `duration_min`), `set_limit`, `set_unlimited`, `set_group_limit`, `move_group`, `reset_usage`, `set_enabled`, `set_pin`, or `clear_alerts`.
         - Check `device.health` -> `app_lock` for enforcement mode (`shizuku_suspend` vs `overlay_fallback`), `embedded_server_state`, `suspended_packages`, `pending_unsuspend`, and tamper alerts.
+
+        ## Parent Mode Sync (`phone.parent_sync`)
+        - An owner's MuseDive in Parent Mode (`device.health` -> `parent_sync.parent_mode == true`) sends `[MUSEDIVE_PARENT_SYNC req=... target=...]` requests when the owner refreshes or edits rules.
+        - Execute the requested `phone.app_lock` or `camera.capture(display="front")` on the child device and push the result back to the Parent device with `phone.parent_sync(action="push_snapshot" | "push_frame", req_id=..., ...)`.
+        - Whenever a child device reports tamper or server-down alerts in `device.health` -> `app_lock.alerts`, proactively notify the owner's Parent device via `phone.parent_sync(action="push_alert", code=..., message=...)`.
 
         ## Notes
         - Coordinates are dp (density-independent pixels) with origin `(0, 0)` at the top-left of the targeted display (status bar included).
