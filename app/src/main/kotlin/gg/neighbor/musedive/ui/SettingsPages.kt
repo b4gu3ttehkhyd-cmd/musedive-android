@@ -8,6 +8,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -34,6 +36,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -72,6 +76,9 @@ import gg.neighbor.musedive.ui.theme.MuseType
 import gg.neighbor.musedive.ui.theme.Signal
 import gg.neighbor.musedive.ui.theme.Space
 import gg.neighbor.musedive.ui.theme.StatusRow
+import gg.neighbor.musedive.vdisplay.AdbMdnsDiscovery
+import gg.neighbor.musedive.vdisplay.EmbeddedAdbStarter
+import gg.neighbor.musedive.vdisplay.LocalAdbClient
 import gg.neighbor.musedive.vdisplay.VirtualDisplayController
 import gg.neighbor.musedive.vdisplay.VirtualDisplayController.DisplayState
 import gg.neighbor.musedive.vdisplay.VirtualDisplayController.ShizukuState
@@ -624,17 +631,53 @@ fun ParentSettingsPage(onOpenParentDashboard: () -> Unit, onBack: () -> Unit) {
     }
 }
 
-/** Page 5: Built-in Server (Embedded Shizuku) status & plain PC ADB start instructions. */
+/** Page 5: Built-in Server (Embedded Shizuku) — Wireless Debugging, Huawei Wi-Fi ADB, and USB fallback. */
 @Composable
 fun ServerPage(onBack: () -> Unit) {
     val context = LocalContext.current
     val app = context.museDive
     val palette = LocalPalette.current
+    val scope = rememberCoroutineScope()
+
     val shizukuState by app.virtualDisplay.shizuku.collectAsState()
     val embeddedRunning by app.virtualDisplay.embeddedRunning.collectAsState()
     val externalInstalled = remember { app.virtualDisplay.isExternalShizukuInstalled }
     val adbCmd = remember { app.virtualDisplay.adbStartCommand }
-    var copied by remember { mutableStateOf(false) }
+    val supportsWireless = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+    val mdns = remember(context) { AdbMdnsDiscovery(context) }
+    val discoveredPairPort by mdns.pairingPort.collectAsState()
+    val discoveredConnectPort by mdns.connectPort.collectAsState()
+    DisposableEffect(mdns) {
+        if (supportsWireless) mdns.start()
+        onDispose { mdns.stop() }
+    }
+
+    var pairPortInput by remember { mutableStateOf("") }
+    var pairCodeInput by remember { mutableStateOf("") }
+    var connectPortInput by remember { mutableStateOf("") }
+    var wirelessBusy by remember { mutableStateOf(false) }
+    var wirelessOutcome by remember { mutableStateOf<EmbeddedAdbStarter.Outcome?>(null) }
+
+    LaunchedEffect(discoveredPairPort) {
+        if (discoveredPairPort != null) pairPortInput = discoveredPairPort.toString()
+    }
+    LaunchedEffect(discoveredConnectPort) {
+        if (discoveredConnectPort != null) connectPortInput = discoveredConnectPort.toString()
+    }
+
+    val detectedWifiIp = remember { LocalAdbClient.detectLocalWifiIp() }
+    var wifiIpInput by remember { mutableStateOf(detectedWifiIp) }
+    var wifiPortInput by remember { mutableStateOf("5555") }
+    var wifiBusy by remember { mutableStateOf(false) }
+    var wifiOutcome by remember { mutableStateOf<EmbeddedAdbStarter.Outcome?>(null) }
+    var copiedTcpip by remember { mutableStateOf(false) }
+    var copiedUsb by remember { mutableStateOf(false) }
+
+    fun copyText(label: String, value: String) {
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText(label, value))
+    }
 
     val statusText = when {
         embeddedRunning -> "Running (built-in)"
@@ -644,6 +687,7 @@ fun ServerPage(onBack: () -> Unit) {
     }
 
     SubPageFrame(title = "Built-in Server (Shizuku)", onBack = onBack) {
+        // 1. Live Status
         Module {
             Text("Status", style = MuseType.phase)
             Text(
@@ -664,12 +708,172 @@ fun ServerPage(onBack: () -> Unit) {
             )
         }
 
+        // 2. Wireless Debugging (Android 11+ / Samsung — no computer)
+        if (supportsWireless) {
+            Module {
+                Text("Start Wirelessly (No Computer)", style = MuseType.phase)
+                Text(
+                    "For Android 11+ phones (like Samsung). Pair once with Wireless debugging, then after any reboot just turn on Wireless debugging and tap Start Wirelessly.",
+                    style = MuseType.small,
+                    color = palette.ink2,
+                )
+                ActionRow(
+                    title = "Open Developer options > Wireless debugging",
+                    onClick = {
+                        SettingsLinks.open(context, Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                    },
+                )
+
+                Text("Step 1: Pair once (first time only)", style = MuseType.note)
+                Text(
+                    if (discoveredPairPort != null) "Pairing port detected ($discoveredPairPort). Enter the 6-digit code from 'Pair device with pairing code'."
+                    else "In Wireless debugging, tap 'Pair device with pairing code' (split-screen makes this easy), then enter the port and 6-digit code.",
+                    style = MuseType.small,
+                    color = palette.ink2,
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    OutlinedTextField(
+                        value = pairPortInput,
+                        onValueChange = { pairPortInput = it.filter(Char::isDigit).take(5) },
+                        label = { Text("Pairing port") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = pairCodeInput,
+                        onValueChange = { pairCodeInput = it.filter(Char::isDigit).take(6) },
+                        label = { Text("6-digit code") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Key(
+                    text = if (wirelessBusy) "Working…" else "Pair with Code",
+                    enabled = !wirelessBusy && pairPortInput.isNotBlank() && pairCodeInput.length == 6,
+                    onClick = {
+                        val port = pairPortInput.toIntOrNull() ?: 0
+                        wirelessBusy = true
+                        wirelessOutcome = null
+                        scope.launch {
+                            wirelessOutcome = EmbeddedAdbStarter.pairWireless(context, port, pairCodeInput)
+                            wirelessBusy = false
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Spacer(Modifier.height(Space.xs))
+                Text("Step 2: Start built-in server", style = MuseType.note)
+                Text(
+                    if (discoveredConnectPort != null) "Wireless debugging port detected ($discoveredConnectPort). Tap Start Wirelessly."
+                    else "Make sure Wireless debugging is switched On (port appears under IP address & Port).",
+                    style = MuseType.small,
+                    color = palette.ink2,
+                )
+                OutlinedTextField(
+                    value = connectPortInput,
+                    onValueChange = { connectPortInput = it.filter(Char::isDigit).take(5) },
+                    label = { Text("Wireless debugging port") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Key(
+                    text = if (wirelessBusy) "Starting…" else "Start Wirelessly",
+                    enabled = !wirelessBusy && connectPortInput.isNotBlank(),
+                    fill = Signal.hero,
+                    onClick = {
+                        val port = connectPortInput.toIntOrNull() ?: 0
+                        wirelessBusy = true
+                        wirelessOutcome = null
+                        scope.launch {
+                            wirelessOutcome = EmbeddedAdbStarter.startOverWireless(context, port)
+                            wirelessBusy = false
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                wirelessOutcome?.let { res ->
+                    Text(
+                        res.message,
+                        style = MuseType.small,
+                        color = if (res.ok) Signal.done else Signal.stop,
+                    )
+                }
+            }
+        }
+
+        // 3. Huawei / HarmonyOS Wi-Fi ADB (adb tcpip 5555)
         Module {
-            Text("How to Start (After a Phone Reboot)", style = MuseType.phase)
+            Text("Huawei / HarmonyOS (Wi-Fi ADB)", style = MuseType.phase)
             Text(
-                "1. Turn on USB debugging on this phone and plug it into a computer.\n" +
-                    "2. Copy and run this command on the computer:\n" +
-                    "3. Once it says running, unplug the cable — everything keeps working on its own.",
+                "Huawei phones don't have Wireless debugging pairing. Enabling Wi-Fi ADB keeps the built-in server running after you unplug the cable:\n" +
+                    "1. Plug the phone into a computer once and run:  adb tcpip 5555\n" +
+                    "2. Unplug the USB cable (keep Wi-Fi on).\n" +
+                    "3. Check the IP and port below and tap Start over Wi-Fi (tap Allow on the first-time prompt).",
+                style = MuseType.small,
+                color = palette.ink2,
+            )
+            Key(
+                text = if (copiedTcpip) "Copied: adb tcpip 5555" else "Copy: adb tcpip 5555",
+                onClick = {
+                    copyText("ADB tcpip command", "adb tcpip 5555")
+                    copiedTcpip = true
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                OutlinedTextField(
+                    value = wifiIpInput,
+                    onValueChange = { wifiIpInput = it.trim() },
+                    label = { Text("Phone Wi-Fi IP") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1.6f),
+                )
+                OutlinedTextField(
+                    value = wifiPortInput,
+                    onValueChange = { wifiPortInput = it.filter(Char::isDigit).take(5) },
+                    label = { Text("Port") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                PageChip("Wi-Fi IP ($detectedWifiIp)", wifiIpInput == detectedWifiIp) {
+                    wifiIpInput = LocalAdbClient.detectLocalWifiIp()
+                }
+                PageChip("127.0.0.1", wifiIpInput == "127.0.0.1") {
+                    wifiIpInput = "127.0.0.1"
+                }
+            }
+            Key(
+                text = if (wifiBusy) "Starting over Wi-Fi…" else "Start over Wi-Fi",
+                enabled = !wifiBusy && wifiIpInput.isNotBlank() && wifiPortInput.isNotBlank(),
+                fill = Signal.hero,
+                onClick = {
+                    val port = wifiPortInput.toIntOrNull() ?: 5555
+                    wifiBusy = true
+                    wifiOutcome = null
+                    scope.launch {
+                        wifiOutcome = EmbeddedAdbStarter.startOverWifiTcpip(context, wifiIpInput, port)
+                        wifiBusy = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            wifiOutcome?.let { res ->
+                Text(
+                    res.message,
+                    style = MuseType.small,
+                    color = if (res.ok) Signal.done else Signal.stop,
+                )
+            }
+        }
+
+        // 4. USB Cable Fallback
+        Module {
+            Text("USB Cable Fallback (Computer)", style = MuseType.phase)
+            Text(
+                "You can also start the built-in server directly over USB from a computer:",
                 style = MuseType.small,
                 color = palette.ink2,
             )
@@ -682,14 +886,12 @@ fun ServerPage(onBack: () -> Unit) {
                 Text(adbCmd, style = MuseType.mono, color = palette.ink)
             }
             Key(
-                text = if (copied) "Copied ADB Command" else "Copy ADB Start Command",
+                text = if (copiedUsb) "Copied USB Command" else "Copy USB Start Command",
                 onClick = {
-                    val cm = context.getSystemService(ClipboardManager::class.java)
-                    cm?.setPrimaryClip(ClipData.newPlainText("MuseDive ADB command", adbCmd))
-                    copied = true
+                    copyText("MuseDive USB ADB command", adbCmd)
+                    copiedUsb = true
                 },
                 modifier = Modifier.fillMaxWidth(),
-                fill = Signal.hero,
             )
 
             if (externalInstalled && shizukuState == ShizukuState.NEEDS_PERMISSION) {

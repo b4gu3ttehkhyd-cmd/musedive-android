@@ -118,7 +118,7 @@ fun HomeScreen(
     val serverSummary = when {
         embeddedRunning -> "Running (built-in)"
         shizukuState == ShizukuState.READY -> "Running"
-        else -> "Not running — tap for PC start steps"
+        else -> "Not running — tap to start wirelessly or by USB"
     }
     val otherSummary = if (parentMode) {
         "Owner removal & app info"
