@@ -69,6 +69,7 @@ class AppLockController(context: Context) : AppLockActions {
 
     @Volatile private var currentFrontPackage: String? = null
     @Volatile private var ownerUnlockedUntilMs: Long = 0L
+    @Volatile private var deviceAdminActivationUntilMs: Long = 0L
     @Volatile private var consecutivePinFailures: Int = 0
     @Volatile private var ticksSinceFlush: Int = 0
     @Volatile private var cachedInstalled: List<InstalledAppMeta> = emptyList()
@@ -113,6 +114,20 @@ class AppLockController(context: Context) : AppLockActions {
         val dpm = app.getSystemService(DevicePolicyManager::class.java) ?: return false
         return dpm.isAdminActive(MuseDeviceAdminReceiver.component(app))
     }
+
+    /** Temporarily permits Android's Device Admin activation prompt while Device Admin is not yet active. */
+    fun allowDeviceAdminActivation() {
+        if (!isDeviceAdminActive()) {
+            deviceAdminActivationUntilMs = System.currentTimeMillis() + 60_000L
+        }
+    }
+
+    fun clearDeviceAdminActivation() {
+        deviceAdminActivationUntilMs = 0L
+    }
+
+    fun isDeviceAdminActivationAllowed(): Boolean =
+        !isDeviceAdminActive() && System.currentTimeMillis() < deviceAdminActivationUntilMs
 
     fun verifyOwnerPin(pin: String): Boolean {
         val trimmed = pin.trim()

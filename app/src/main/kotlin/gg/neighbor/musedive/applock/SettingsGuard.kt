@@ -25,7 +25,7 @@ object SettingsGuard {
 
     private val UNINSTALL_WORDS = listOf("uninstall", "delete app", "卸载")
     private val FORCE_STOP_WORDS = listOf("force stop", "clear data", "clear storage", "强行停止", "清除数据", "停用")
-    private val DEVICE_ADMIN_WORDS = listOf("device admin", "deactivate", "设备管理器", "取消激活", "设备管理应用")
+    private val DEVICE_ADMIN_WORDS = listOf("device admin", "admin app", "deactivate", "设备管理", "取消激活")
     private val ACCESSIBILITY_WORDS = listOf("accessibility", "use musedive", "无障碍", "辅助功能", "已安装的服务")
     private val OVERLAY_WORDS = listOf("appear on top", "display over", "draw over", "app launch", "悬浮窗", "应用启动管理")
 

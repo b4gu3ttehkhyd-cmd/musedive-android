@@ -68,8 +68,9 @@ class PilotAccessibilityService : AccessibilityService() {
 
         // 1. Settings-page anti-tamper guard (blocks uninstall, force-stop, Device Admin, Accessibility & overlay escape).
         if (lock.isEnabled() && !lock.isOwnerUnlocked() && SettingsGuard.isGuardedHostPackage(pkg)) {
-            val evText = event.text?.joinToString(" ") ?: ""
+            val evText = event.text.joinToString(" ")
             val tamper = runCatching { SettingsGuard.detectTamperTarget(pkg, rootInActiveWindow, evText) }.getOrNull()
+            if (tamper == "device_admin" && lock.isDeviceAdminActivationAllowed()) return
             if (tamper != null && now - lastTamperBounceMs >= 800L) {
                 lastTamperBounceMs = now
                 lock.recordAlert("tamper_attempt:$tamper", "Blocked attempt to open $tamper for MuseDive.")

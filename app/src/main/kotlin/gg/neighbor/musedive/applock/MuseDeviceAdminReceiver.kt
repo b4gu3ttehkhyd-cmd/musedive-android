@@ -14,6 +14,10 @@ import gg.neighbor.musedive.museDive
  * Not a Device Owner — activates with a normal prompt and requires no factory reset.
  */
 class MuseDeviceAdminReceiver : DeviceAdminReceiver() {
+    override fun onEnabled(context: Context, intent: Intent) {
+        context.museDive.appLock.clearDeviceAdminActivation()
+    }
+
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
         val lock = context.museDive.appLock
         if (!lock.isOwnerUnlocked()) {

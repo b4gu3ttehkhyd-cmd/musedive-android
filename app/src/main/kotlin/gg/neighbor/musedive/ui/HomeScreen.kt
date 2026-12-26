@@ -6,6 +6,8 @@ package gg.neighbor.musedive.ui
 import android.app.admin.DevicePolicyManager
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -69,9 +71,17 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> U
     val shizukuState by app.virtualDisplay.shizuku.collectAsState()
     val displayState by app.virtualDisplay.displayState.collectAsState()
     val virtualError by app.virtualDisplay.error.collectAsState()
+    var deviceAdminActive by remember(setup) { mutableStateOf(app.appLock.isDeviceAdminActive()) }
     var showUninstallDialog by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
+
+    val deviceAdminLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        app.appLock.clearDeviceAdminActivation()
+        deviceAdminActive = app.appLock.isDeviceAdminActive()
+    }
 
     if (showUninstallDialog) {
         val needsPin = app.appLock.hasOwnerPin()
@@ -141,7 +151,7 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> U
         displayState = displayState,
         virtualError = virtualError,
         showProtection = true,
-        deviceAdminActive = app.appLock.isDeviceAdminActive(),
+        deviceAdminActive = deviceAdminActive,
         adbStartCommand = app.virtualDisplay.adbStartCommand,
         parentMode = parentMode,
         parentAlertCount = parentAlerts,
@@ -180,14 +190,16 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> U
             }
         },
         onEnableDeviceAdmin = {
+            app.appLock.allowDeviceAdminActivation()
             val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
                 putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, MuseDeviceAdminReceiver.component(context))
                 putExtra(
                     DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                    "Prevents uninstalling MuseDive without the Owner PIN.",
+                    "Protects MuseDive from accidental removal without the Owner PIN.",
                 )
             }
-            runCatching { context.startActivity(intent) }
+            runCatching { deviceAdminLauncher.launch(intent) }
+                .onFailure { app.appLock.clearDeviceAdminActivation() }
         },
         onOwnerUninstall = { showUninstallDialog = true },
         onParentModeChange = { enabled -> app.prefs.setParentMode(enabled) },
