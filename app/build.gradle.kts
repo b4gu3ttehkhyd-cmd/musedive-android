@@ -12,9 +12,24 @@ android {
         // 26: notification channels, startForegroundService and continued gestures (DESIGN.md "SDK levels").
         minSdk = 26
         targetSdk = 36
-        versionCode = 107
-        versionName = "0.3.2"
+        versionCode = providers.environmentVariable("MUSEDIVE_VERSION_CODE").orNull
+            ?.toIntOrNull()?.coerceAtLeast(108) ?: 108
+        versionName = providers.environmentVariable("MUSEDIVE_VERSION_NAME").orNull
+            ?.takeIf { it.isNotBlank() } ?: "0.3.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        val ksPath = providers.environmentVariable("MUSEDIVE_KEYSTORE_FILE").orNull?.takeIf { it.isNotBlank() }
+        if (ksPath != null) {
+            getByName("debug") {
+                storeFile = file(ksPath)
+                storeType = "PKCS12"
+                storePassword = providers.environmentVariable("MUSEDIVE_KEYSTORE_PASSWORD").orNull
+                keyAlias = providers.environmentVariable("MUSEDIVE_KEY_ALIAS").orNull
+                keyPassword = providers.environmentVariable("MUSEDIVE_KEY_PASSWORD").orNull
+            }
+        }
     }
 
     buildTypes {
