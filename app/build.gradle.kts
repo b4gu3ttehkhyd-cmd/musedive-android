@@ -84,3 +84,12 @@ dependencies {
     androidTestImplementation(libs.androidx.test.core)
     androidTestImplementation(libs.androidx.test.ext.junit)
 }
+
+configurations.configureEach {
+    // Robolectric runs on the host JVM and loads Conscrypt during sandbox init;
+    // conscrypt-android only bundles Android .so binaries and throws UnsatisfiedLinkError on Linux/macOS/Windows.
+    if (name.endsWith("UnitTestRuntimeClasspath") || name == "testRuntimeClasspath") {
+        exclude(group = "org.conscrypt", module = "conscrypt-android")
+    }
+}
+
