@@ -120,9 +120,19 @@ class AppLockController(context: Context) : AppLockActions {
         }
     }
 
-    fun isEnabled(): Boolean = !prefs.parentMode.value && synchronized(lock) { policy.enabled }
+    fun isParentDevice(): Boolean =
+        prefs.parentMode.value || prefs.deviceRole.value == gg.neighbor.musedive.AppPrefs.DeviceRole.PARENT
 
-    fun shouldHideFromRecents(): Boolean = !prefs.parentMode.value && synchronized(lock) { policy.enabled && policy.hideFromRecents }
+    fun isEnabled(): Boolean = !isParentDevice() && synchronized(lock) { policy.enabled }
+
+    fun shouldHideFromRecents(): Boolean = !isParentDevice() && synchronized(lock) { policy.enabled && policy.hideFromRecents }
+
+    fun hasSuspendedPackages(): Boolean = synchronized(lock) { suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty() }
+
+    /** Immediately stops watchdog, clears local counters/overlays, and unsuspends any local apps when entering Parent Mode. */
+    fun onSwitchedToParentMode() {
+        reconcileAsync()
+    }
 
     fun hasOwnerPin(): Boolean = synchronized(lock) { !policy.ownerPinHash.isNullOrBlank() }
 
@@ -345,27 +355,69 @@ class AppLockController(context: Context) : AppLockActions {
         syncWatchdogAsync()
     }
 
+    data class CleanRemovalResult(
+        val ok: Boolean,
+        val serverWasOffline: Boolean = false,
+        val remainingSuspendedCount: Int = 0,
+    )
+
     /**
-     * PIN-gated clean removal flow for the owner: pauses UID 2000 watchdog, unsuspends locked apps,
-     * deactivates Device Admin, and disables protection so Android allows uninstall cleanly.
+     * PIN-gated clean removal flow for the owner: awaits UID 2000 watchdog stop + full unsuspension of
+     * every MuseDive-suspended app BEFORE deactivating Device Admin so nothing stays blocked after uninstall.
      */
+    suspend fun prepareCleanRemovalSuspend(pin: String?): CleanRemovalResult = withContext(Dispatchers.IO) {
+        if (!isParentDevice() && hasOwnerPin() && (pin == null || !verifyOwnerPin(pin))) {
+            return@withContext CleanRemovalResult(ok = false)
+        }
+        ownerUnlockedUntilMs = System.currentTimeMillis() + 10 * 60_000L
+        val knownSuspended: List<String>
+        val hadSuspended: Boolean
+        synchronized(lock) {
+            policy = policy.copy(enabled = false, hideFromRecents = false)
+            hadSuspended = suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty()
+            knownSuspended = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
+            overlayBlockedPackages.clear()
+            persistPolicyLocked()
+        }
+        val serverUp = vd.isServerConnected
+        if (serverUp) {
+            runCatching { vd.configureWatchdog(false, app.packageName, "", "", emptyList()) }
+            runCatching { vd.unsuspendAll(knownSuspended) }
+            synchronized(lock) {
+                suspendedPackages.clear()
+                pendingUnsuspend.clear()
+                persistSuspensionStateLocked()
+            }
+        }
+        runCatching {
+            val dpm = app.getSystemService(DevicePolicyManager::class.java)
+            val comp = MuseDeviceAdminReceiver.component(app)
+            if (dpm?.isAdminActive(comp) == true) dpm.removeActiveAdmin(comp)
+        }
+        val remaining = synchronized(lock) { (suspendedPackages + pendingUnsuspend).size }
+        CleanRemovalResult(
+            ok = true,
+            serverWasOffline = !serverUp && hadSuspended,
+            remainingSuspendedCount = remaining,
+        )
+    }
+
+    /** Synchronous wrapper retained for callers that cannot suspend. */
     fun prepareCleanRemoval(pin: String?): Boolean {
-        if (hasOwnerPin() && (pin == null || !verifyOwnerPin(pin))) return false
+        if (!isParentDevice() && hasOwnerPin() && (pin == null || !verifyOwnerPin(pin))) return false
         ownerUnlockedUntilMs = System.currentTimeMillis() + 10 * 60_000L
         val toUnsuspend: List<String>
         synchronized(lock) {
             policy = policy.copy(enabled = false, hideFromRecents = false)
-            toUnsuspend = (suspendedPackages + pendingUnsuspend).toList()
+            toUnsuspend = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
             suspendedPackages.clear()
             pendingUnsuspend.clear()
             overlayBlockedPackages.clear()
             persistAllLocked()
         }
         worker.execute {
-            vd.configureWatchdog(false, app.packageName, "", "", emptyList())
-            for (pkg in toUnsuspend) {
-                runCatching { vd.setPackageSuspended(pkg, false) }
-            }
+            runCatching { vd.configureWatchdog(false, app.packageName, "", "", emptyList()) }
+            runCatching { vd.unsuspendAll(toUnsuspend) }
         }
         runCatching {
             val dpm = app.getSystemService(DevicePolicyManager::class.java)
@@ -453,9 +505,10 @@ class AppLockController(context: Context) : AppLockActions {
     }
 
     fun onPackageInstalled(packageName: String) {
-        if (packageName == app.packageName) return
+        if (isParentDevice() || packageName == app.packageName) return
         cachedInstalledAtMs = 0L // Force refresh of installed app list.
         worker.execute {
+            if (isParentDevice()) return@execute
             val installed = scanInstalledApps(force = true)
             val meta = installed.firstOrNull { it.packageName == packageName }
             val detected = meta?.detectedGroup ?: classifyInstalledPackage(packageName)
@@ -476,6 +529,7 @@ class AppLockController(context: Context) : AppLockActions {
      */
     fun onForegroundApp(packageName: String): AppLockDecision? {
         currentFrontPackage = packageName
+        if (isParentDevice()) return null
         val decision = evaluatePackage(packageName)
         if (!decision.locked) {
             synchronized(lock) { overlayBlockedPackages.remove(packageName) }
@@ -492,6 +546,7 @@ class AppLockController(context: Context) : AppLockActions {
 
     /** Called every ~1 second by MuseLinkService to track usage, roll midnight, and drain UID 2000 watchdog events. */
     fun tickOneSecond() {
+        if (isParentDevice()) return
         val nowMs = System.currentTimeMillis()
         checkMidnightRollover()
 
@@ -511,6 +566,7 @@ class AppLockController(context: Context) : AppLockActions {
         val front = currentFrontPackage
         if (screenActive && !front.isNullOrBlank() && front != app.packageName && front !in protectedPackages()) {
             val newlyLocked: AppLockDecision? = synchronized(lock) {
+                if (isParentDevice() || !policy.enabled) return@synchronized null
                 val prev = usageByPackage[front] ?: 0
                 usageByPackage[front] = prev + 1
                 ticksSinceFlush++
@@ -562,6 +618,24 @@ class AppLockController(context: Context) : AppLockActions {
     override suspend fun handleAppLock(params: Params): JsonObject = withContext(Dispatchers.IO) {
         val action = params.string("action")?.trim()?.lowercase()
             ?: return@withContext LinkResult.error("phone.app_lock requires action")
+
+        if (isParentDevice()) {
+            return@withContext when (action) {
+                "status" -> LinkResult.ok(buildStatusJson(extra = mapOf("parent_mode" to JsonPrimitive(true))))
+                "unsuspend_all" -> {
+                    reconcileNow()
+                    LinkResult.ok(buildStatusJson(extra = mapOf("parent_mode" to JsonPrimitive(true))))
+                }
+                "clear_alerts" -> {
+                    synchronized(lock) {
+                        alerts.clear()
+                        prefs.saveAppLockAlertsJson("[]")
+                    }
+                    LinkResult.ok(buildStatusJson(extra = mapOf("parent_mode" to JsonPrimitive(true))))
+                }
+                else -> LinkResult.error("parent_mode_device: this device is in Parent Mode and does not enforce local app limits.")
+            }
+        }
 
         when (action) {
             "status" -> LinkResult.ok(buildStatusJson())
@@ -789,6 +863,33 @@ class AppLockController(context: Context) : AppLockActions {
     }
 
     private fun reconcileNow() {
+        if (isParentDevice()) {
+            val toUnsuspend: List<String>
+            synchronized(lock) {
+                toUnsuspend = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
+                overlayBlockedPackages.clear()
+                if (usageByPackage.isNotEmpty()) {
+                    usageByPackage.clear()
+                    persistUsageLocked()
+                }
+            }
+            if (vd.isServerConnected) {
+                runCatching { vd.configureWatchdog(false, app.packageName, "", "", emptyList()) }
+                runCatching { vd.unsuspendAll(toUnsuspend) }
+                synchronized(lock) {
+                    suspendedPackages.clear()
+                    pendingUnsuspend.clear()
+                    persistSuspensionStateLocked()
+                }
+            } else {
+                synchronized(lock) {
+                    pendingUnsuspend += suspendedPackages
+                    persistSuspensionStateLocked()
+                }
+            }
+            return
+        }
+
         checkMidnightRollover()
         val desiredLocked = computeAllLockedPackages()
         val serverUp = vd.isServerConnected
@@ -828,7 +929,7 @@ class AppLockController(context: Context) : AppLockActions {
     }
 
     private fun enforceLockOnPackage(pkg: String) {
-        if (isProtected(pkg)) return
+        if (isParentDevice() || isProtected(pkg)) return
         if (vd.isServerConnected) {
             val ok = vd.setPackageSuspended(pkg, true)
             synchronized(lock) {
@@ -873,6 +974,9 @@ class AppLockController(context: Context) : AppLockActions {
     }
 
     private fun evaluatePackage(pkg: String): AppLockDecision {
+        if (isParentDevice()) {
+            return AppLockDecision(false, null, AppGroup.UNGROUPED, 0, null, false)
+        }
         val detected = installedMap()
         val det = detected[pkg] ?: AppLockClassifier.classify(pkg, -1)
         return synchronized(lock) {
@@ -881,6 +985,7 @@ class AppLockController(context: Context) : AppLockActions {
     }
 
     private fun computeAllLockedPackages(): Set<String> {
+        if (isParentDevice()) return emptySet()
         val installed = scanInstalledApps(force = false)
         val nowMs = System.currentTimeMillis()
         val protected = protectedPackages()

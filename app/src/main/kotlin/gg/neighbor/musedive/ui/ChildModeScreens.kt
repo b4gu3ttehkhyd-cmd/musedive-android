@@ -122,6 +122,7 @@ fun RolePickerScreen(
                         app.appLock.grantOwnerMaintenanceWindow(10 * 60_000L)
                         onPickedChild()
                     } else {
+                        app.appLock.onSwitchedToParentMode()
                         onPickedParent()
                     }
                 }
@@ -187,6 +188,7 @@ fun RolePickerScreen(
                     onClick = {
                         if (PinAuth.hasPin(app)) {
                             app.prefs.setDeviceRole(DeviceRole.PARENT)
+                            app.appLock.onSwitchedToParentMode()
                             onPickedParent()
                         } else {
                             pendingRole = DeviceRole.PARENT

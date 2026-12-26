@@ -22,4 +22,5 @@ interface IVirtualDisplayService {
     void configureWatchdog(boolean active, String appPackage, String a11yComponent, String serviceComponent, in String[] lockedPackages) = 15;
     String[] drainWatchdogEvents() = 16;
     boolean isEmbeddedServer() = 17;
+    int unsuspendAll(in String[] knownPackages) = 18;
 }

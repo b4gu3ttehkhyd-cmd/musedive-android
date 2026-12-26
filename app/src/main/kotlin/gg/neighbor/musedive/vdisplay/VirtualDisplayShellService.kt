@@ -50,6 +50,9 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     constructor(embedded: Boolean) : super() {
         injectedContext = null
         embeddedMode = embedded
+        if (embedded) {
+            ensureWatchdogThreadLockedOrAsync()
+        }
     }
 
     private val displayLock = Any()
@@ -65,12 +68,14 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     @Volatile private var trustedUnsupported: Boolean = false
 
     @Volatile private var watchdogActive: Boolean = false
-    @Volatile private var watchdogAppPackage: String = ""
+    @Volatile private var watchdogAppPackage: String = DEFAULT_APP_PACKAGE
     @Volatile private var watchdogA11yComponent: String = ""
     @Volatile private var watchdogServiceComponent: String = ""
     @Volatile private var watchdogLockedPackages: List<String> = emptyList()
     private var watchdogThread: Thread? = null
     private val watchdogEvents = ArrayDeque<String>()
+    private val suspendedByUs = linkedSetOf<String>()
+    private var trackedLoaded: Boolean = false
 
     override fun destroy() {
         watchdogActive = false
@@ -454,10 +459,41 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             lastErr = "${cmd}_failed:$pkg"
             return false
         }
+        synchronized(watchdogLock) {
+            loadTrackedSuspendedLocked()
+            if (suspended) suspendedByUs += pkg else suspendedByUs.remove(pkg)
+            saveTrackedSuspendedLocked()
+        }
         if (suspended) {
             runCmd("am", "force-stop", pkg)
+            ensureWatchdogThreadLockedOrAsync()
         }
         return true
+    }
+
+    override fun unsuspendAll(knownPackages: Array<String>?): Int {
+        val targets = linkedSetOf<String>()
+        synchronized(watchdogLock) {
+            loadTrackedSuspendedLocked()
+            targets += suspendedByUs
+            targets += watchdogLockedPackages
+        }
+        knownPackages?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }?.let { targets += it }
+        var unsuspendedCount = 0
+        val cleared = linkedSetOf<String>()
+        for (pkg in targets) {
+            val ok = runCmd("cmd", "package", "unsuspend", "--user", "0", pkg) || runCmd("pm", "unsuspend", pkg)
+            if (ok) {
+                unsuspendedCount++
+                cleared += pkg
+            }
+        }
+        synchronized(watchdogLock) {
+            suspendedByUs.removeAll(cleared)
+            watchdogLockedPackages = watchdogLockedPackages.filterNot { it in cleared }
+            saveTrackedSuspendedLocked()
+        }
+        return unsuspendedCount
     }
 
     override fun isPackageSuspended(packageName: String?): Boolean {
@@ -486,15 +522,14 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     ) {
         synchronized(watchdogLock) {
             watchdogActive = active
-            watchdogAppPackage = appPackage?.trim().orEmpty()
+            val cleanPkg = appPackage?.trim().orEmpty()
+            if (cleanPkg.isNotEmpty()) watchdogAppPackage = cleanPkg
             watchdogA11yComponent = a11yComponent?.trim().orEmpty()
             watchdogServiceComponent = serviceComponent?.trim().orEmpty()
             watchdogLockedPackages = lockedPackages?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.orEmpty()
-            if (active && (watchdogThread == null || watchdogThread?.isAlive != true)) {
-                watchdogThread = Thread(::runWatchdogLoop, "musedive-uid2000-watchdog").apply {
-                    isDaemon = true
-                    start()
-                }
+            loadTrackedSuspendedLocked()
+            if (active || suspendedByUs.isNotEmpty() || embeddedMode) {
+                startWatchdogThreadLocked()
             }
         }
     }
@@ -506,6 +541,44 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         copy
     }
 
+    private fun ensureWatchdogThreadLockedOrAsync() = synchronized(watchdogLock) {
+        startWatchdogThreadLocked()
+    }
+
+    private fun startWatchdogThreadLocked() {
+        if (watchdogThread == null || watchdogThread?.isAlive != true) {
+            watchdogThread = Thread(::runWatchdogLoop, "musedive-uid2000-watchdog").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun loadTrackedSuspendedLocked() {
+        if (trackedLoaded) return
+        trackedLoaded = true
+        runCatching {
+            val file = java.io.File(SUSPENDED_TRACK_FILE)
+            if (file.exists()) {
+                file.readLines()
+                    .map(String::trim)
+                    .filter(String::isNotEmpty)
+                    .forEach(suspendedByUs::add)
+            }
+        }
+    }
+
+    private fun saveTrackedSuspendedLocked() {
+        runCatching {
+            val file = java.io.File(SUSPENDED_TRACK_FILE)
+            if (suspendedByUs.isEmpty()) {
+                if (file.exists()) file.delete()
+            } else {
+                file.writeText(suspendedByUs.joinToString("\n") + "\n")
+            }
+        }
+    }
+
     private fun queueWatchdogEvent(code: String) = synchronized(watchdogLock) {
         if (watchdogEvents.lastOrNull() == code) return@synchronized
         if (watchdogEvents.size >= 32) watchdogEvents.removeFirst()
@@ -514,14 +587,31 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
 
     private fun runWatchdogLoop() {
         var tick = 0
+        var missingInstallTicks = 0
         while (true) {
             try {
                 Thread.sleep(WATCHDOG_INTERVAL_MS)
             } catch (_: InterruptedException) {
                 return
             }
+            val appPkg = watchdogAppPackage.ifBlank { DEFAULT_APP_PACKAGE }
+
+            // 0. Detect if MuseDive itself was uninstalled: unsuspend everything we ever suspended and exit cleanly.
+            val installedPath = runCmdOutput("pm", "path", appPkg).trim()
+            if (installedPath.isEmpty()) {
+                missingInstallTicks++
+                if (missingInstallTicks >= 2) {
+                    watchdogActive = false
+                    runCatching { unsuspendAll(null) }
+                    runCatching { releaseDisplay() }
+                    exitProcess(0)
+                }
+                continue
+            } else {
+                missingInstallTicks = 0
+            }
+
             if (!watchdogActive) continue
-            val appPkg = watchdogAppPackage
             val a11yComp = watchdogA11yComponent
             val svcComp = watchdogServiceComponent
             val locked = watchdogLockedPackages
@@ -591,6 +681,8 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     private companion object {
         const val DISPLAY_NAME = "MuseDiveVirtual"
         const val SHELL_PACKAGE = "com.android.shell"
+        const val DEFAULT_APP_PACKAGE = "gg.neighbor.musedive"
+        const val SUSPENDED_TRACK_FILE = "/data/local/tmp/musedive_suspended.txt"
         const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
         const val MAX_BINDER_JPEG_BYTES = 400_000
         const val WATCHDOG_INTERVAL_MS = 6_000L

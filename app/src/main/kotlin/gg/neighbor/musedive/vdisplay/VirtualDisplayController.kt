@@ -321,6 +321,28 @@ class VirtualDisplayController(context: Context) {
         it.setPackageSuspended(packageName, suspended)
     }
 
+    /**
+     * Unsuspends every package tracked by MuseDive (both knownPackages and UID 2000's persistent list).
+     * Falls back to per-package unsuspend if talking to an older running embedded server process.
+     */
+    fun unsuspendAll(knownPackages: Collection<String>): Int {
+        val arr = knownPackages.map(String::trim).filter(String::isNotEmpty).distinct().toTypedArray()
+        val stub = remote ?: EmbeddedServerProvider.service()?.also {
+            remote = it
+            usingEmbedded = true
+            _embeddedRunning.value = true
+        } ?: return 0
+        val bulk = runCatching { stub.unsuspendAll(arr) }.getOrNull()
+        if (bulk != null && bulk >= 0) return bulk
+        var count = 0
+        for (pkg in arr) {
+            if (runCatching { stub.setPackageSuspended(pkg, false) }.getOrDefault(false)) {
+                count++
+            }
+        }
+        return count
+    }
+
     fun isPackageSuspended(packageName: String): Boolean = callShellRemote(false) {
         it.isPackageSuspended(packageName)
     }
