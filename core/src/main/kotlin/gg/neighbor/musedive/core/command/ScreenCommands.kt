@@ -94,6 +94,7 @@ internal class ScreenCommands(
             )),
         )
         phone.appLock()?.appLockHealthJson()?.let { health["app_lock"] = it }
+        phone.parentSync()?.parentSyncHealthJson()?.let { health["parent_sync"] = it }
         return LinkResult.ok(JsonObject(health))
     }
 

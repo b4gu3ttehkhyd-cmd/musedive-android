@@ -169,6 +169,23 @@ class MuseLinkService : Service() {
         }
     }
 
+    /** Sends a Parent Mode relay prompt through the live Muse session. */
+    suspend fun sendParentRelay(
+        chatId: java.util.UUID,
+        message: String,
+        isSatisfied: () -> Boolean,
+        onReply: (String) -> Unit,
+    ): gg.neighbor.musedive.core.link.ParentRelayTurn.Outcome {
+        val conn = connection ?: return gg.neighbor.musedive.core.link.ParentRelayTurn.Outcome.Failed("not_connected")
+        val session = conn.session?.takeIf { it.isRegistered }
+            ?: return gg.neighbor.musedive.core.link.ParentRelayTurn.Outcome.Failed("session_not_ready")
+        return gg.neighbor.musedive.core.link.ParentRelayTurn(
+            session = session,
+            onReply = onReply,
+            isSatisfied = isSatisfied,
+        ).run(chatId, conn.record.nodeId, message)
+    }
+
     // Started only after startForeground: its notification would otherwise overwrite a newer one posted from here.
     private fun followStatusInNotification() {
         if (notificationJob != null) return

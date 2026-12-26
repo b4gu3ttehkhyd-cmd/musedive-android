@@ -9,6 +9,7 @@ import gg.neighbor.musedive.applock.AppLockController
 import gg.neighbor.musedive.core.command.CommandTrace
 import gg.neighbor.musedive.cue.Notifications
 import gg.neighbor.musedive.link.PairingStore
+import gg.neighbor.musedive.parent.ParentSyncController
 import gg.neighbor.musedive.vdisplay.VirtualDisplayController
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -18,6 +19,7 @@ class MuseDiveApp : Application() {
     val pairing by lazy { PairingStore(this) }
     val virtualDisplay by lazy { VirtualDisplayController(this) }
     val appLock by lazy { AppLockController(this) }
+    val parentSync by lazy { ParentSyncController(this) }
     val status = AppStatus()
 
     override fun onCreate() {
@@ -25,7 +27,7 @@ class MuseDiveApp : Application() {
         Notifications.createChannels(this)
         virtualDisplay.onServerConnected = { appLock.onServerConnected() }
         virtualDisplay.onServerLost = { appLock.onServerLost(it) }
-        if (appLock.isEnabled()) {
+        if (!prefs.parentMode.value && appLock.isEnabled()) {
             virtualDisplay.ensureShellService()
         }
     }

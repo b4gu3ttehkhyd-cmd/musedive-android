@@ -169,6 +169,8 @@ class AccessibilityPhone(context: Context) : PhoneActions {
 
     override fun appLock(): AppLockActions = museApp.appLock
 
+    override fun parentSync(): gg.neighbor.musedive.core.command.ParentSyncActions = museApp.parentSync
+
     override fun readiness() = Readiness(
         accessibility = service != null,
         sdkInt = Build.VERSION.SDK_INT,
