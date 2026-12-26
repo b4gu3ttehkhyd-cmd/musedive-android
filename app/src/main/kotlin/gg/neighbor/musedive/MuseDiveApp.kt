@@ -25,7 +25,15 @@ class MuseDiveApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Notifications.createChannels(this)
-        virtualDisplay.onServerConnected = { appLock.onServerConnected() }
+        virtualDisplay.onServerConnected = {
+            appLock.onServerConnected()
+            if (prefs.agreed.value && prefs.shouldRun && !gg.neighbor.musedive.link.MuseLinkService.running.value) {
+                gg.neighbor.musedive.link.MuseLinkService.start(this)
+            }
+            if (!prefs.parentMode.value && prefs.backgroundDisplay.value && !virtualDisplay.isActive) {
+                virtualDisplay.start()
+            }
+        }
         virtualDisplay.onServerLost = { appLock.onServerLost(it) }
         if (!prefs.parentMode.value && appLock.isEnabled()) {
             virtualDisplay.ensureShellService()

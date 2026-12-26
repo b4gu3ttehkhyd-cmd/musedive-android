@@ -13,6 +13,7 @@ import android.graphics.drawable.Icon
 import gg.neighbor.musedive.AppStatus
 import gg.neighbor.musedive.R
 import gg.neighbor.musedive.link.MuseLinkService
+import gg.neighbor.musedive.museDive
 import gg.neighbor.musedive.ui.MainActivity
 
 /** Channels and the notifications MuseDive posts. */
@@ -37,18 +38,23 @@ object Notifications {
         ))
     }
 
-    /** The foreground-service notification: link state and Stop action. */
+    /** The foreground-service notification: link state and Stop action (hidden in Child Mode). */
     fun link(context: Context, link: AppStatus.Link): Notification {
         val title = context.getString(linkText(link))
         val reason = (link as? AppStatus.Link.Retrying)?.reason
+        val isChild = runCatching { context.museDive.prefs.isChildRole() }.getOrDefault(false)
         return Notification.Builder(context, CHANNEL_LINK)
             .setSmallIcon(R.drawable.ic_talk)
             .setContentTitle(title)
-            .apply { if (reason != null) setContentText(context.getString(R.string.link_retrying_reason, reason)) }
+            .apply {
+                if (reason != null) setContentText(context.getString(R.string.link_retrying_reason, reason))
+                if (!isChild) {
+                    addAction(action(context, R.string.action_stop, MuseLinkService.pendingAction(context, MuseLinkService.ACTION_QUIT)))
+                }
+            }
             .setContentIntent(openApp(context))
             .setOngoing(true)
             .setShowWhen(false)
-            .addAction(action(context, R.string.action_stop, MuseLinkService.pendingAction(context, MuseLinkService.ACTION_QUIT)))
             .build()
     }
 

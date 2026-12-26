@@ -29,7 +29,10 @@ class EmbeddedServerProvider : ContentProvider() {
         // Only accept binder delivery from UID 0 (root) or UID 2000 (ADB shell).
         if (uid != 0 && uid != 2000) return null
         receiveBinder(binder)
-        return Bundle().apply { putBoolean("ok", true) }
+        return Bundle().apply {
+            putBoolean("ok", true)
+            putBinder(EXTRA_CLIENT_TOKEN, clientProcessToken)
+        }
     }
 
     override fun query(u: Uri, p: Array<out String>?, s: String?, sa: Array<out String>?, so: String?): Cursor? = null
@@ -47,7 +50,9 @@ class EmbeddedServerProvider : ContentProvider() {
         const val AUTHORITY_SUFFIX = ".embedded_shizuku"
         const val METHOD_SEND_BINDER = "sendBinder"
         const val EXTRA_BINDER = "musedive.embedded.BINDER"
+        const val EXTRA_CLIENT_TOKEN = "musedive.embedded.CLIENT_TOKEN"
 
+        private val clientProcessToken = Binder()
         private val lock = Any()
         private val listeners = CopyOnWriteArraySet<Listener>()
         @Volatile private var currentBinder: IBinder? = null

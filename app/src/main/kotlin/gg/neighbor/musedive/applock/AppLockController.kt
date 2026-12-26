@@ -24,15 +24,22 @@ import gg.neighbor.musedive.core.command.AppLockJson
 import gg.neighbor.musedive.core.command.AppLockPolicy
 import gg.neighbor.musedive.core.command.AppLockRule
 import gg.neighbor.musedive.core.command.AppOverrideMode
+import gg.neighbor.musedive.core.command.ChildRelayPrompt
 import gg.neighbor.musedive.core.command.InstalledAppMeta
 import gg.neighbor.musedive.core.command.OwnerPinCrypto
 import gg.neighbor.musedive.core.command.Params
 import gg.neighbor.musedive.core.link.LinkResult
+import gg.neighbor.musedive.core.link.ParentRelayTurn
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
 import java.time.LocalDate
+import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -57,6 +64,8 @@ class AppLockController(context: Context) : AppLockActions {
     private val vd by lazy { museApp.virtualDisplay }
     private val launcher = AppLauncher(app)
     private val worker = Executors.newSingleThreadExecutor()
+    private val relayScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val flushingAlerts = AtomicBoolean(false)
     private val lock = Any()
 
     private var policy: AppLockPolicy
@@ -66,10 +75,13 @@ class AppLockController(context: Context) : AppLockActions {
     private val pendingUnsuspend = linkedSetOf<String>()
     private val overlayBlockedPackages = linkedSetOf<String>()
     private val alerts = ArrayDeque<AppLockAlert>()
+    private val pendingPushAlerts = ArrayDeque<AppLockAlert>()
+    private val lastPushMsByCode = hashMapOf<String, Long>()
 
     @Volatile private var currentFrontPackage: String? = null
     @Volatile private var ownerUnlockedUntilMs: Long = 0L
     @Volatile private var deviceAdminActivationUntilMs: Long = 0L
+    @Volatile private var lastTimeRequestMs: Long = 0L
     @Volatile private var consecutivePinFailures: Int = 0
     @Volatile private var ticksSinceFlush: Int = 0
     @Volatile private var cachedInstalled: List<InstalledAppMeta> = emptyList()
@@ -100,6 +112,12 @@ class AppLockController(context: Context) : AppLockActions {
                 AppLockJson.decodeAlerts(Json.parseToJsonElement(rawAlerts)).takeLast(MAX_ALERTS).forEach(alerts::addLast)
             }
         }
+        runCatching {
+            val rawPending = prefs.loadPendingPushAlertsJson()
+            if (!rawPending.isNullOrBlank()) {
+                AppLockJson.decodeAlerts(Json.parseToJsonElement(rawPending)).takeLast(MAX_PENDING_PUSH).forEach(pendingPushAlerts::addLast)
+            }
+        }
     }
 
     fun isEnabled(): Boolean = !prefs.parentMode.value && synchronized(lock) { policy.enabled }
@@ -128,6 +146,180 @@ class AppLockController(context: Context) : AppLockActions {
 
     fun isDeviceAdminActivationAllowed(): Boolean =
         !isDeviceAdminActive() && System.currentTimeMillis() < deviceAdminActivationUntilMs
+
+    data class LocalSummary(
+        val enabled: Boolean,
+        val gamesLimitMin: Int?,
+        val gamesUsedSec: Int,
+        val socialLimitMin: Int?,
+        val socialUsedSec: Int,
+        val youtubeLimitMin: Int?,
+        val youtubeMode: AppOverrideMode,
+        val youtubeUsedSec: Int,
+        val alerts: List<AppLockAlert>,
+    )
+
+    fun readLocalSummary(): LocalSummary {
+        val detected = installedMap()
+        return synchronized(lock) {
+            val ytRule = policy.rules[AppLockPolicy.YOUTUBE_PACKAGE]
+            LocalSummary(
+                enabled = policy.enabled,
+                gamesLimitMin = policy.gamesLimitMinutes,
+                gamesUsedSec = AppLockEvaluator.groupUsedSeconds(AppGroup.GAMES, usageByPackage, detected, policy),
+                socialLimitMin = policy.socialLimitMinutes,
+                socialUsedSec = AppLockEvaluator.groupUsedSeconds(AppGroup.SOCIAL, usageByPackage, detected, policy),
+                youtubeLimitMin = ytRule?.dailyLimitMinutes,
+                youtubeMode = ytRule?.mode ?: AppOverrideMode.INHERIT,
+                youtubeUsedSec = usageByPackage[AppLockPolicy.YOUTUBE_PACKAGE] ?: 0,
+                alerts = alerts.toList(),
+            )
+        }
+    }
+
+    data class ChildTimeItem(
+        val key: String,
+        val label: String,
+        val usedSec: Int,
+        val limitMin: Int?,
+        val blocked: Boolean,
+        val isGroup: Boolean,
+    ) {
+        val remainingSec: Int?
+            get() = limitMin?.let { (it * 60 - usedSec).coerceAtLeast(0) }
+    }
+
+    data class ChildTimeSummary(
+        val enabled: Boolean,
+        val pools: List<ChildTimeItem>,
+        val limitedApps: List<ChildTimeItem>,
+        val requestTargets: List<ChildTimeItem>,
+    )
+
+    fun readChildTimeSummary(): ChildTimeSummary {
+        val installed = scanInstalledApps(force = false)
+        val detected = installed.associate { it.packageName to it.detectedGroup }
+        val labels = installed.associate { it.packageName to it.label }
+        return synchronized(lock) {
+            val gamesUsed = AppLockEvaluator.groupUsedSeconds(AppGroup.GAMES, usageByPackage, detected, policy)
+            val socialUsed = AppLockEvaluator.groupUsedSeconds(AppGroup.SOCIAL, usageByPackage, detected, policy)
+            val gamesItem = ChildTimeItem(
+                key = "group:games",
+                label = "Games",
+                usedSec = gamesUsed,
+                limitMin = policy.gamesLimitMinutes,
+                blocked = policy.gamesLimitMinutes == 0,
+                isGroup = true,
+            )
+            val socialItem = ChildTimeItem(
+                key = "group:social",
+                label = "Social Media",
+                usedSec = socialUsed,
+                limitMin = policy.socialLimitMinutes,
+                blocked = policy.socialLimitMinutes == 0,
+                isGroup = true,
+            )
+            val pools = listOf(gamesItem, socialItem)
+
+            val limited = mutableListOf<ChildTimeItem>()
+            val blocked = mutableListOf<ChildTimeItem>()
+            for ((pkg, rule) in policy.rules) {
+                val appLabel = labels[pkg] ?: if (pkg == AppLockPolicy.YOUTUBE_PACKAGE) "YouTube" else pkg.substringAfterLast('.')
+                val used = usageByPackage[pkg] ?: 0
+                when (rule.mode) {
+                    AppOverrideMode.LIMIT -> {
+                        limited += ChildTimeItem(
+                            key = pkg,
+                            label = appLabel,
+                            usedSec = used,
+                            limitMin = rule.dailyLimitMinutes,
+                            blocked = (rule.dailyLimitMinutes ?: 0) <= 0,
+                            isGroup = false,
+                        )
+                    }
+                    AppOverrideMode.BLOCK -> {
+                        blocked += ChildTimeItem(
+                            key = pkg,
+                            label = appLabel,
+                            usedSec = used,
+                            limitMin = 0,
+                            blocked = true,
+                            isGroup = false,
+                        )
+                    }
+                    else -> Unit
+                }
+            }
+            val sortedLimited = limited.sortedBy { it.label.lowercase() }
+            val sortedBlocked = blocked.sortedBy { it.label.lowercase() }.take(12)
+            ChildTimeSummary(
+                enabled = policy.enabled,
+                pools = pools,
+                limitedApps = sortedLimited,
+                requestTargets = pools + sortedLimited + sortedBlocked,
+            )
+        }
+    }
+
+    /** Sets the 4–8 digit Owner PIN directly from local setup UI. */
+    fun setOwnerPin(pin: String): Boolean {
+        val trimmed = pin.trim()
+        if (trimmed.length !in 4..8 || !trimmed.all(Char::isDigit)) return false
+        val salt = OwnerPinCrypto.createSaltHex()
+        val hash = OwnerPinCrypto.hashPin(trimmed, salt)
+        synchronized(lock) {
+            policy = policy.copy(ownerPinSalt = salt, ownerPinHash = hash)
+            persistPolicyLocked()
+        }
+        return true
+    }
+
+    /** Grants a temporary Owner maintenance window (e.g. right after setting up a new Child device). */
+    fun grantOwnerMaintenanceWindow(durationMs: Long = OWNER_MAINTENANCE_MS) {
+        ownerUnlockedUntilMs = System.currentTimeMillis() + durationMs
+        syncWatchdogAsync()
+    }
+
+    /**
+     * Sends a child's "Request More Time" message to the parent via the live Muse/Tofu session.
+     * Returns null on success or a plain-language message if offline or in cooldown.
+     */
+    suspend fun sendTimeRequest(
+        targetKey: String,
+        targetLabel: String,
+        minutes: Int,
+        note: String,
+    ): String? = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val waitSec = ((TIME_REQUEST_COOLDOWN_MS - (now - lastTimeRequestMs)) / 1000L).toInt()
+        if (waitSec > 0) {
+            return@withContext "Please wait ${waitSec}s before sending another request."
+        }
+        val svc = MuseLinkService.instance
+            ?: return@withContext "Not connected right now. Ask your parent directly."
+        val prompt = ChildRelayPrompt.timeRequest(
+            targetKey = targetKey,
+            targetLabel = targetLabel,
+            minutes = minutes.coerceIn(5, 120),
+            note = note,
+            epochMs = now,
+        )
+        val outcome = svc.sendParentRelay(
+            chatId = CHILD_ALERT_CHAT_UUID,
+            message = prompt,
+            isSatisfied = { false },
+            onReply = {},
+        )
+        when (outcome) {
+            is ParentRelayTurn.Outcome.Completed -> {
+                lastTimeRequestMs = System.currentTimeMillis()
+                null
+            }
+            is ParentRelayTurn.Outcome.Failed -> {
+                "Could not reach parent right now (${outcome.reason})."
+            }
+        }
+    }
 
     fun verifyOwnerPin(pin: String): Boolean {
         val trimmed = pin.trim()
@@ -184,15 +376,72 @@ class AppLockController(context: Context) : AppLockActions {
     }
 
     fun recordAlert(code: String, message: String) {
+        var shouldFlush = false
         synchronized(lock) {
             val now = System.currentTimeMillis()
             val last = alerts.lastOrNull()
             if (last != null && last.code == code && now - last.epochMs < 5_000L) return
+            val alert = AppLockAlert(code, message, now)
             if (alerts.size >= MAX_ALERTS) alerts.removeFirst()
-            alerts.addLast(AppLockAlert(code, message, now))
+            alerts.addLast(alert)
             prefs.saveAppLockAlertsJson(AppLockJson.encodeAlerts(alerts.toList()).toString())
+
+            if (!prefs.parentMode.value && !isOwnerUnlocked() && isPushWorthyAlert(code)) {
+                val lastPush = lastPushMsByCode[code] ?: 0L
+                if (now - lastPush >= ALERT_PUSH_COOLDOWN_MS) {
+                    lastPushMsByCode[code] = now
+                    if (pendingPushAlerts.size >= MAX_PENDING_PUSH) pendingPushAlerts.removeFirst()
+                    pendingPushAlerts.addLast(alert)
+                    prefs.savePendingPushAlertsJson(AppLockJson.encodeAlerts(pendingPushAlerts.toList()).toString())
+                    shouldFlush = true
+                }
+            }
+        }
+        if (shouldFlush) flushPendingPushAlertsAsync()
+    }
+
+    fun flushPendingPushAlertsAsync() {
+        if (prefs.parentMode.value) return
+        if (!flushingAlerts.compareAndSet(false, true)) return
+        relayScope.launch {
+            try {
+                while (true) {
+                    val next = synchronized(lock) { pendingPushAlerts.firstOrNull() } ?: break
+                    val svc = MuseLinkService.instance ?: break
+                    val prompt = ChildRelayPrompt.tamperAlert(next.code, next.message, next.epochMs)
+                    val outcome = svc.sendParentRelay(
+                        chatId = CHILD_ALERT_CHAT_UUID,
+                        message = prompt,
+                        isSatisfied = { false },
+                        onReply = {},
+                    )
+                    if (outcome is ParentRelayTurn.Outcome.Completed) {
+                        synchronized(lock) {
+                            if (pendingPushAlerts.firstOrNull() == next) {
+                                pendingPushAlerts.removeFirst()
+                                prefs.savePendingPushAlertsJson(AppLockJson.encodeAlerts(pendingPushAlerts.toList()).toString())
+                            }
+                        }
+                    } else {
+                        break
+                    }
+                }
+            } finally {
+                flushingAlerts.set(false)
+            }
         }
     }
+
+    private fun isPushWorthyAlert(code: String): Boolean =
+        code.startsWith("tamper_attempt") ||
+            code == "accessibility_disabled" ||
+            code == "device_admin_disabled" ||
+            code == "shizuku_server_died" ||
+            code == "owner_pin_failed" ||
+            code == "recents_swiped" ||
+            code == "force_stop_recovered" ||
+            code == "a11y_reasserted" ||
+            code == "a11y_reassert_failed"
 
     fun onServerConnected() {
         reconcileAsync()
@@ -714,5 +963,9 @@ class AppLockController(context: Context) : AppLockActions {
     companion object {
         private const val OWNER_MAINTENANCE_MS = 120_000L
         private const val MAX_ALERTS = 30
+        private const val MAX_PENDING_PUSH = 20
+        private const val ALERT_PUSH_COOLDOWN_MS = 30_000L
+        private const val TIME_REQUEST_COOLDOWN_MS = 60_000L
+        private val CHILD_ALERT_CHAT_UUID: UUID = UUID.fromString("4d757365-4368-496c-8441-6c6572740001")
     }
 }

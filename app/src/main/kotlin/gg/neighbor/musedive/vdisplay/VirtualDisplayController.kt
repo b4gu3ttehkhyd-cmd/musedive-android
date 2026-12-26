@@ -40,6 +40,10 @@ class VirtualDisplayController(context: Context) {
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
+    private val _embeddedRunning = MutableStateFlow(false)
+    /** True when connected directly to MuseDive's own embedded UID 2000 server (no separate Shizuku app). */
+    val embeddedRunning: StateFlow<Boolean> = _embeddedRunning.asStateFlow()
+
     @Volatile private var remote: IVirtualDisplayService? = null
     @Volatile private var boundExternal = false
     @Volatile private var usingEmbedded = false
@@ -57,6 +61,8 @@ class VirtualDisplayController(context: Context) {
     val isActive: Boolean get() = _activeDisplayId.value != null && remote != null
     val isServerConnected: Boolean get() = remote != null
     val isEmbeddedServer: Boolean get() = usingEmbedded && remote != null
+    val isExternalShizukuInstalled: Boolean
+        get() = runCatching { app.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE) != null }.getOrDefault(false)
 
     val adbStartCommand: String by lazy { EmbeddedShizukuServer.ensureStartScript(app) }
 
@@ -73,6 +79,7 @@ class VirtualDisplayController(context: Context) {
         override fun onEmbeddedBinderReceived(service: IVirtualDisplayService) {
             remote = service
             usingEmbedded = true
+            _embeddedRunning.value = true
             _shizuku.value = ShizukuState.READY
             _error.value = null
             worker.execute {
@@ -84,6 +91,7 @@ class VirtualDisplayController(context: Context) {
         override fun onEmbeddedBinderDead() {
             if (!usingEmbedded) return
             usingEmbedded = false
+            _embeddedRunning.value = false
             remote = null
             _activeDisplayId.value = null
             _displayState.value = if (wantDisplay) DisplayState.ERROR else DisplayState.OFF
@@ -216,6 +224,7 @@ class VirtualDisplayController(context: Context) {
         EmbeddedServerProvider.service()?.let { emb ->
             remote = emb
             usingEmbedded = true
+            _embeddedRunning.value = true
             _shizuku.value = ShizukuState.READY
             return
         }
@@ -230,6 +239,7 @@ class VirtualDisplayController(context: Context) {
         EmbeddedServerProvider.service()?.let { emb ->
             remote = emb
             usingEmbedded = true
+            _embeddedRunning.value = true
             _shizuku.value = ShizukuState.READY
         }
         val state = refreshShizukuStatus()
@@ -344,6 +354,7 @@ class VirtualDisplayController(context: Context) {
         val stub = remote ?: EmbeddedServerProvider.service()?.also {
             remote = it
             usingEmbedded = true
+            _embeddedRunning.value = true
         } ?: return fallback
         return try {
             block(stub)
@@ -359,6 +370,7 @@ class VirtualDisplayController(context: Context) {
     private fun handleRemoteLost() {
         val reason = if (usingEmbedded) "embedded_server_lost" else "shizuku_lost"
         usingEmbedded = false
+        _embeddedRunning.value = false
         remote = null
         boundExternal = false
         _activeDisplayId.value = null
