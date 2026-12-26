@@ -120,11 +120,19 @@ class PilotAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        val lock = museDive.appLock
+        if (lock.isEnabled() && !lock.isOwnerUnlocked()) {
+            lock.recordAlert("accessibility_disabled", "MuseDive Accessibility service was turned off without Owner PIN.")
+        }
         clear()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        val lock = museDive.appLock
+        if (current === this && lock.isEnabled() && !lock.isOwnerUnlocked()) {
+            lock.recordAlert("accessibility_disabled", "MuseDive Accessibility service was stopped without Owner PIN.")
+        }
         clear()
         super.onDestroy()
     }

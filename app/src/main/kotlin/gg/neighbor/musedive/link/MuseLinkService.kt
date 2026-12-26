@@ -109,6 +109,11 @@ class MuseLinkService : Service() {
                 work.stopped()
             }
             ACTION_QUIT -> {
+                val authorized = intent.getBooleanExtra(EXTRA_PIN_AUTHORIZED, false) || app.appLock.isOwnerUnlocked()
+                if (app.prefs.isChildRole() && !authorized) {
+                    app.appLock.recordAlert("tamper_attempt:stop_service", "Blocked attempt to stop MuseDive without Owner PIN.")
+                    return START_STICKY
+                }
                 app.prefs.shouldRun = false
                 stopSelf()
             }
@@ -190,10 +195,11 @@ class MuseLinkService : Service() {
     private fun followStatusInNotification() {
         if (notificationJob != null) return
         notificationJob = scope.launch {
-            app.status.link.collect { link ->
-                getSystemService(NotificationManager::class.java)
-                    .notify(Notifications.ID_LINK, Notifications.link(this@MuseLinkService, link))
-            }
+            combine(app.status.link, app.prefs.deviceRole) { link, _ -> link }
+                .collect { link ->
+                    getSystemService(NotificationManager::class.java)
+                        .notify(Notifications.ID_LINK, Notifications.link(this@MuseLinkService, link))
+                }
         }
     }
 
@@ -240,7 +246,11 @@ class MuseLinkService : Service() {
             is LinkState.Retrying -> AppStatus.Link.Retrying(state.reason)
             else -> AppStatus.Link.Connecting
         }
-        if (state != LinkState.Connected) dispatcher.museGone()
+        if (state == LinkState.Connected) {
+            app.appLock.flushPendingPushAlertsAsync()
+        } else {
+            dispatcher.museGone()
+        }
     }
 
     /**
@@ -279,6 +289,7 @@ class MuseLinkService : Service() {
         const val ACTION_START = "gg.neighbor.musedive.START"
         const val ACTION_STOP_WORK = "gg.neighbor.musedive.STOP_WORK"
         const val ACTION_QUIT = "gg.neighbor.musedive.QUIT"
+        private const val EXTRA_PIN_AUTHORIZED = "pin_authorized"
         private const val TICK_MS = 500L
         private const val LOAD_RETRY_MS = 5_000L
 
@@ -297,8 +308,11 @@ class MuseLinkService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        fun quit(context: Context) {
-            context.startService(Intent(context, MuseLinkService::class.java).setAction(ACTION_QUIT))
+        fun quit(context: Context, pinAuthorized: Boolean = false) {
+            val intent = Intent(context, MuseLinkService::class.java)
+                .setAction(ACTION_QUIT)
+                .putExtra(EXTRA_PIN_AUTHORIZED, pinAuthorized)
+            context.startService(intent)
         }
     }
 }

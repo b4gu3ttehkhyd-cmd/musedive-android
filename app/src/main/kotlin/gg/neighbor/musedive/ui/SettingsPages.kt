@@ -189,6 +189,7 @@ fun ConnectionPage(setup: SetupState, onPair: () -> Unit, onBack: () -> Unit) {
     val working by app.status.working.collectAsState()
     val running by MuseLinkService.running.collectAsState()
     val parentMode by app.prefs.parentMode.collectAsState()
+    var showServicePinDialog by remember { mutableStateOf(false) }
 
     val canStart = if (parentMode) setup.agreed && setup.paired else setup.essentials
     val needsPair = !setup.paired || link == AppStatus.Link.PairAgain
@@ -201,6 +202,23 @@ fun ConnectionPage(setup: SetupState, onPair: () -> Unit, onBack: () -> Unit) {
     }
     val connectionOk = !needsPair && (!running || link == AppStatus.Link.Ready)
     val retryReason = (link as? AppStatus.Link.Retrying)?.reason.takeIf { running }
+
+    if (showServicePinDialog) {
+        PinGateDialog(
+            title = if (running) "Stop MuseDive (Owner PIN)" else "Start MuseDive (Owner PIN)",
+            subtitle = "Enter the Owner PIN to ${if (running) "stop" else "start"} MuseDive on this child phone.",
+            onDismiss = { showServicePinDialog = false },
+            onVerify = { pin ->
+                val ok = PinAuth.verifyPin(app, pin, failAlertCode = "tamper_attempt:stop_attempt")
+                if (ok) {
+                    showServicePinDialog = false
+                    if (running) MuseLinkService.quit(context, pinAuthorized = true)
+                    else MuseLinkService.start(context)
+                }
+                ok
+            },
+        )
+    }
 
     SubPageFrame(title = "Connection & Start", onBack = onBack) {
         Module {
@@ -237,7 +255,13 @@ fun ConnectionPage(setup: SetupState, onPair: () -> Unit, onBack: () -> Unit) {
             Key(
                 text = stringResource(if (running) R.string.controller_stop else R.string.controller_start),
                 onClick = {
-                    if (running) MuseLinkService.quit(context) else MuseLinkService.start(context)
+                    if (app.prefs.isChildRole() && PinAuth.hasPin(app)) {
+                        showServicePinDialog = true
+                    } else if (running) {
+                        MuseLinkService.quit(context, pinAuthorized = true)
+                    } else {
+                        MuseLinkService.start(context)
+                    }
                 },
                 modifier = Modifier.fillMaxWidth().height(56.dp),
                 fill = if (running) Signal.stop else Signal.hero,
@@ -570,7 +594,7 @@ private fun LocalLimitGroupCard(
     }
 }
 
-/** Page 4: Parent Mode toggle & entry to the remote Parent Dashboard. */
+/** Page 4: Parent Mode toggle, PIN change, & entry to the remote Parent Dashboard. */
 @Composable
 fun ParentSettingsPage(onOpenParentDashboard: () -> Unit, onBack: () -> Unit) {
     val context = LocalContext.current
@@ -581,11 +605,45 @@ fun ParentSettingsPage(onOpenParentDashboard: () -> Unit, onBack: () -> Unit) {
     val unreadAlerts by app.parentSync.unreadAlerts.collectAsState()
     val snapshot by app.parentSync.snapshot.collectAsState()
 
+    var showSwitchToParentPin by remember { mutableStateOf(false) }
+    var showChangePin by remember { mutableStateOf(false) }
+    var pinNotice by remember { mutableStateOf<String?>(null) }
+
+    if (showSwitchToParentPin) {
+        PinGateDialog(
+            title = "Switch to Parent Mode",
+            subtitle = "Enter the Owner PIN to switch this Child phone into Parent Mode.",
+            onDismiss = { showSwitchToParentPin = false },
+            onVerify = { pin ->
+                val ok = PinAuth.verifyPin(app, pin, failAlertCode = "tamper_attempt:switch_to_parent")
+                if (ok) {
+                    showSwitchToParentPin = false
+                    app.prefs.setParentMode(true)
+                }
+                ok
+            },
+        )
+    }
+
+    if (showChangePin) {
+        PinSetupDialog(
+            title = "Change Owner PIN",
+            description = "Set a new 4–8 digit PIN for Parent Mode and Child Mode controls on this phone.",
+            onDismiss = { showChangePin = false },
+            onSave = { pin ->
+                if (PinAuth.savePin(app, pin)) {
+                    showChangePin = false
+                    pinNotice = "Owner PIN updated."
+                }
+            },
+        )
+    }
+
     SubPageFrame(title = "Parent Mode", onBack = onBack) {
         Module {
             Text("Device Role", style = MuseType.phase)
             Text(
-                "Turn Parent Mode on only on your own phone. It connects through Tofu/Muse to view the child's screen, app usage, and limits without locking apps on your phone.",
+                "Turn Parent Mode on only on your own phone. Switching a Child phone to Parent Mode requires the owner PIN.",
                 style = MuseType.small,
                 color = palette.ink2,
             )
@@ -593,7 +651,7 @@ fun ParentSettingsPage(onOpenParentDashboard: () -> Unit, onBack: () -> Unit) {
                 Column(Modifier.weight(1f)) {
                     Text("Use this phone as Parent phone", style = MuseType.note)
                     Text(
-                        if (parentMode) "Parent Mode is On" else "Off — this phone is a Child / controlled phone",
+                        if (parentMode) "Parent Mode is On (PIN required on every open)" else "Off — this phone is a locked Child phone",
                         style = MuseType.small,
                         color = palette.ink2,
                     )
@@ -601,9 +659,21 @@ fun ParentSettingsPage(onOpenParentDashboard: () -> Unit, onBack: () -> Unit) {
                 Spacer(Modifier.width(Space.m))
                 Switch(
                     checked = parentMode,
-                    onCheckedChange = { enabled -> app.prefs.setParentMode(enabled) },
+                    onCheckedChange = { enabled ->
+                        if (enabled && !parentMode && PinAuth.hasPin(app)) {
+                            showSwitchToParentPin = true
+                        } else {
+                            app.prefs.setParentMode(enabled)
+                        }
+                    },
                 )
             }
+            ActionRow(
+                title = if (PinAuth.hasPin(app)) "Change Owner PIN" else "Set Owner PIN",
+                onClick = { showChangePin = true },
+                outward = false,
+            )
+            pinNotice?.let { Text(it, style = MuseType.small, color = Signal.done) }
         }
 
         if (parentMode) {

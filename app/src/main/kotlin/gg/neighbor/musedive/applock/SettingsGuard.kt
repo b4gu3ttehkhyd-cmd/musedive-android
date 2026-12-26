@@ -19,9 +19,15 @@ object SettingsGuard {
         "com.google.android.packageinstaller",
         "com.samsung.android.lool",
         "com.samsung.android.packageinstaller",
+        "moe.shizuku.privileged.api",
     )
 
     private val APP_IDENTIFIERS = listOf("musedive", "gg.neighbor.musedive")
+    private val SHIZUKU_IDENTIFIERS = listOf("shizuku", "moe.shizuku.privileged.api")
+    private val SHIZUKU_STOP_WORDS = listOf(
+        "wireless debugging", "usb debugging", "developer options", "revoke usb",
+        "stop shizuku", "stop service", "无线调试", "usb调试", "开发人员选项", "停止服务", "撤销usb",
+    )
 
     private val UNINSTALL_WORDS = listOf("uninstall", "delete app", "卸载")
     private val FORCE_STOP_WORDS = listOf("force stop", "clear data", "clear storage", "强行停止", "清除数据", "停用")
@@ -33,12 +39,13 @@ object SettingsGuard {
         packageName != null && packageName in GUARDED_PACKAGES
 
     /**
-     * Inspects up to 120 visible nodes in the active Settings/Installer window.
-     * Returns a tamper tag (`uninstall`, `force_stop`, `device_admin`, `accessibility_settings`, `overlay_settings`)
-     * or null if this page does not threaten MuseDive.
+     * Inspects up to 120 visible nodes in the active Settings/Installer/Shizuku window.
+     * Returns a tamper tag (`uninstall`, `force_stop`, `device_admin`, `accessibility_settings`, `overlay_settings`,
+     * or `shizuku_tamper`) or null if this page does not threaten MuseDive.
      */
     fun detectTamperTarget(packageName: String?, root: AccessibilityNodeInfo?, eventText: String = ""): String? {
         if (!isGuardedHostPackage(packageName)) return null
+        if (packageName == "moe.shizuku.privileged.api") return "shizuku_tamper"
         val collected = StringBuilder(eventText.lowercase())
         if (root != null) {
             val budget = intArrayOf(120)
@@ -49,11 +56,13 @@ object SettingsGuard {
 
         val mentionsMuseDive = APP_IDENTIFIERS.any { it in text }
         if (!mentionsMuseDive) {
-            // Also guard the top-level Device Admin deactivation dialog if a PackageInstaller / Admin prompt omits full name.
-            if (packageName in setOf("com.android.packageinstaller", "com.google.android.packageinstaller", "com.samsung.android.packageinstaller") &&
-                UNINSTALL_WORDS.any { it in text } && "musedive" in text
+            if (SHIZUKU_IDENTIFIERS.any { it in text } &&
+                (UNINSTALL_WORDS.any { it in text } || FORCE_STOP_WORDS.any { it in text })
             ) {
-                return "uninstall"
+                return "shizuku_tamper"
+            }
+            if (SHIZUKU_STOP_WORDS.any { it in text }) {
+                return "shizuku_tamper"
             }
             return null
         }

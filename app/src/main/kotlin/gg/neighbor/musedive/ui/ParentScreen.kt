@@ -304,24 +304,60 @@ fun ParentScreen(onBack: () -> Unit) {
                 }
             }
 
-            // Tamper & Server Alerts
+            // Tamper, Health & Time Request Alerts
             if (snap != null && snap.alerts.isNotEmpty()) {
                 Module {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Lamp(color = Signal.stop, lit = true, size = 10.dp)
                         Spacer(Modifier.width(Space.s))
-                        Text("Tamper & Health Alerts (${snap.alerts.size})", style = MuseType.phase, modifier = Modifier.weight(1f))
+                        Text("Alerts & Time Requests (${snap.alerts.size})", style = MuseType.phase, modifier = Modifier.weight(1f))
                         SmallChip(text = "Clear", selected = false, onClick = { controller.clearChildAlerts() })
                     }
                     snap.alerts.asReversed().take(8).forEach { alert ->
+                        val parsedReq = if (alert.code == gg.neighbor.musedive.core.command.ChildRelayPrompt.TIME_REQUEST_CODE) {
+                            gg.neighbor.musedive.core.command.ChildRelayPrompt.parseTimeRequestMessage(alert.message)
+                        } else {
+                            null
+                        }
                         Column(
                             Modifier
                                 .fillMaxWidth()
                                 .background(palette.paper, ContinuousShape(8.dp))
                                 .padding(Space.s),
+                            verticalArrangement = Arrangement.spacedBy(Space.xs),
                         ) {
-                            Text("${formatClock(alert.epochMs)}  ${alert.code}", style = MuseType.mono, color = Signal.stop)
-                            Text(alert.message, style = MuseType.small, color = palette.ink)
+                            Text(
+                                "${formatClock(alert.epochMs)}  ${if (parsedReq != null) "TIME REQUEST" else alert.code}",
+                                style = MuseType.mono,
+                                color = if (parsedReq != null) Signal.hero else Signal.stop,
+                            )
+                            Text(
+                                parsedReq?.displayText ?: alert.message,
+                                style = MuseType.small,
+                                color = palette.ink,
+                            )
+                            if (parsedReq != null) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                                    SmallChip("Approve +${parsedReq.minutes}m", selected = true) {
+                                        when (parsedReq.targetKey) {
+                                            "group:games" -> {
+                                                val base = snap.gamesGroup.limitMinutes ?: 0
+                                                controller.setGroupLimit(AppGroup.GAMES, base + parsedReq.minutes)
+                                            }
+                                            "group:social" -> {
+                                                val base = snap.socialGroup.limitMinutes ?: 0
+                                                controller.setGroupLimit(AppGroup.SOCIAL, base + parsedReq.minutes)
+                                            }
+                                            else -> {
+                                                controller.unblockApp(parsedReq.targetKey, durationMin = parsedReq.minutes)
+                                            }
+                                        }
+                                    }
+                                    SmallChip("Dismiss", selected = false) {
+                                        controller.clearChildAlerts()
+                                    }
+                                }
+                            }
                         }
                     }
                 }

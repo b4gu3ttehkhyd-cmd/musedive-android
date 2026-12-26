@@ -20,7 +20,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -50,6 +52,7 @@ fun HomeScreen(
     setup: SetupState,
     onPair: () -> Unit,
     onOpenPage: (Screen) -> Unit = {},
+    onLockChildMode: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val app = context.museDive
@@ -65,6 +68,7 @@ fun HomeScreen(
     val displayState by app.virtualDisplay.displayState.collectAsState()
     val deviceAdminActive = remember(setup) { app.appLock.isDeviceAdminActive() }
     val lockSummary = remember(setup, parentMode) { app.appLock.readLocalSummary() }
+    var showServicePinDialog by remember { mutableStateOf(false) }
 
     val canStart = if (parentMode) setup.agreed && setup.paired else setup.essentials
     val needsPair = !setup.paired || link == AppStatus.Link.PairAgain
@@ -111,9 +115,9 @@ fun HomeScreen(
         }
     }
     val parentSummary = when {
-        parentMode && parentAlerts > 0 -> "On • $parentAlerts new alerts"
-        parentMode -> "On • Open Parent Dashboard"
-        else -> "Off (Child phone)"
+        parentMode && parentAlerts > 0 -> "On • $parentAlerts new alerts (PIN required)"
+        parentMode -> "On • Open Parent Dashboard (PIN required)"
+        else -> "Off (Child phone • PIN required)"
     }
     val serverSummary = when {
         embeddedRunning -> "Running (built-in)"
@@ -124,6 +128,23 @@ fun HomeScreen(
         "Owner removal & app info"
     } else {
         "Uninstall lock: ${if (deviceAdminActive) "On" else "Off"}"
+    }
+
+    if (showServicePinDialog) {
+        PinGateDialog(
+            title = if (running) "Stop MuseDive (Owner PIN)" else "Start MuseDive (Owner PIN)",
+            subtitle = "Enter the Owner PIN to ${if (running) "stop" else "start"} MuseDive on this child phone.",
+            onDismiss = { showServicePinDialog = false },
+            onVerify = { pin ->
+                val ok = PinAuth.verifyPin(app, pin, failAlertCode = "tamper_attempt:stop_attempt")
+                if (ok) {
+                    showServicePinDialog = false
+                    if (running) MuseLinkService.quit(context, pinAuthorized = true)
+                    else MuseLinkService.start(context)
+                }
+                ok
+            },
+        )
     }
 
     Column(
@@ -145,6 +166,25 @@ fun HomeScreen(
                 )
                 if (parentMode) {
                     Text("Parent", style = MuseType.mono, color = Signal.hero)
+                } else if (onLockChildMode != null) {
+                    Text("Owner Unlocked", style = MuseType.mono, color = Signal.stop)
+                }
+            }
+
+            if (onLockChildMode != null) {
+                Module {
+                    Text("Child Mode Unlocked (Parent Setup)", style = MuseType.phase)
+                    Text(
+                        "Settings are visible only until you lock Child Mode or leave the app.",
+                        style = MuseType.small,
+                        color = palette.ink2,
+                    )
+                    Key(
+                        text = "Finish & Lock Child Mode",
+                        onClick = onLockChildMode,
+                        modifier = Modifier.fillMaxWidth(),
+                        fill = Signal.hero,
+                    )
                 }
             }
 
@@ -160,7 +200,13 @@ fun HomeScreen(
                 Key(
                     text = stringResource(if (running) R.string.controller_stop else R.string.controller_start),
                     onClick = {
-                        if (running) MuseLinkService.quit(context) else MuseLinkService.start(context)
+                        if (app.prefs.isChildRole() && PinAuth.hasPin(app)) {
+                            showServicePinDialog = true
+                        } else if (running) {
+                            MuseLinkService.quit(context, pinAuthorized = true)
+                        } else {
+                            MuseLinkService.start(context)
+                        }
                     },
                     modifier = Modifier.fillMaxWidth().height(64.dp),
                     fill = if (running) Signal.stop else Signal.hero,
