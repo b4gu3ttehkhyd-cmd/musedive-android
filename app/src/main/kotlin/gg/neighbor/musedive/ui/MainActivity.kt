@@ -22,9 +22,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
 import gg.neighbor.musedive.ui.theme.LocalPalette
 import gg.neighbor.musedive.ui.theme.MuseDiveTheme
+import gg.neighbor.musedive.vdisplay.VirtualDisplayController
 
 /** The app's one activity: minimal background controller home and pairing. */
 class MainActivity : ComponentActivity() {
@@ -49,6 +51,14 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         resumes.intValue++
         museDive.status.appInFront.value = true
+        val shizuku = museDive.virtualDisplay.refreshShizukuStatus()
+        if (shizuku == VirtualDisplayController.ShizukuState.READY &&
+            museDive.prefs.backgroundDisplay.value &&
+            MuseLinkService.running.value &&
+            !museDive.virtualDisplay.isActive
+        ) {
+            museDive.virtualDisplay.start()
+        }
     }
 
     override fun onPause() {

@@ -12,8 +12,8 @@ android {
         // 26: notification channels, startForegroundService and continued gestures (DESIGN.md "SDK levels").
         minSdk = 26
         targetSdk = 36
-        versionCode = 103
-        versionName = "0.2.0"
+        versionCode = 107
+        versionName = "0.3.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -38,6 +38,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true
     }
 
     testOptions {
@@ -51,6 +52,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.material3)

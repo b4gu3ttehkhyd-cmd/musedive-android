@@ -22,8 +22,12 @@ internal class TypeCommand(
     suspend fun run(p: Params): JsonObject {
         val text = p.string("text")?.takeIf { it.isNotEmpty() } ?: return fail("phone.type requires non-empty text")
         val requested = p.string("method")?.trim()?.ifEmpty { null } ?: "auto"
-        val methods = TypeMethod.chain(requested, phone.readiness().imeAccess)
-            ?: return fail("unknown method: $requested (use auto, set_text, paste or ime)")
+        val methods = if (requested.equals("auto", ignoreCase = true) && phone.currentDisplay().isBackground) {
+            if (phone.readiness().imeAccess) listOf(TypeMethod.SET_TEXT, TypeMethod.IME) else listOf(TypeMethod.SET_TEXT)
+        } else {
+            TypeMethod.chain(requested, phone.readiness().imeAccess)
+                ?: return fail("unknown method: $requested (use auto, set_text, paste or ime)")
+        }
         val fields = linkedMapOf<String, JsonElement>("requested_method" to JsonPrimitive(requested))
         val before = results.signature()
         val start = clock.nowMs()

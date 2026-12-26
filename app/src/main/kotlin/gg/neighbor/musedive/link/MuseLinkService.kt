@@ -73,12 +73,18 @@ class MuseLinkService : Service() {
             upload = ::upload,
             listener = work,
             trace = app.status.trace,
+            uploadTo = ::uploadTo,
         )
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
         scope.launch {
             combine(app.prefs.policy, app.prefs.agreed) { policy, agreed -> policy.paused || !agreed }
                 .distinctUntilChanged()
                 .collect { paused -> if (paused) dispatcher.stopAll() }
+        }
+        scope.launch {
+            app.prefs.backgroundDisplay.collect { enabled ->
+                if (enabled) app.virtualDisplay.start() else app.virtualDisplay.stop()
+            }
         }
         scope.launch {
             while (isActive) {
@@ -107,6 +113,7 @@ class MuseLinkService : Service() {
                 }
                 if (app.prefs.policy.value.paused) app.prefs.setPaused(false)
                 app.prefs.shouldRun = true
+                if (app.prefs.backgroundDisplay.value) app.virtualDisplay.start()
                 followStatusInNotification()
                 ensureLink()
             }
@@ -118,6 +125,7 @@ class MuseLinkService : Service() {
         instance = null
         running.value = false
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network) }
+        app.virtualDisplay.stop()
         dispatcher.stopAll()
         scope.cancel()
         app.status.link.value = AppStatus.Link.Off
@@ -201,9 +209,10 @@ class MuseLinkService : Service() {
         return policy.copy(paused = policy.paused || !app.prefs.agreed.value, blockedPackages = policy.blockedPackages + own)
     }
 
-    private suspend fun upload(jpeg: ByteArray): String? {
+    private suspend fun upload(jpeg: ByteArray): String? = uploadTo(GadgetTools.SCREEN_UPLOAD_PATH, jpeg)
+
+    private suspend fun uploadTo(path: String, jpeg: ByteArray): String? {
         val session = connection?.session ?: return null
-        val path = GadgetTools.SCREEN_UPLOAD_PATH
         return if (session.uploadFile(path, jpeg, path.substringAfterLast('/'), "image/jpeg")) path else null
     }
 

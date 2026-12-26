@@ -49,7 +49,10 @@ internal class ActionResults(
             Settle.waitForQuiet(phone, clock, startMs, verified)
         }
         val snap = readable()
+        val disp = phone.currentDisplay()
         val payload = LinkedHashMap(fields)
+        payload["display"] = JsonPrimitive(disp.name)
+        payload["display_id"] = JsonPrimitive(disp.displayId)
         payload["texts"] = ScreenItems.toJson(snap?.items.orEmpty())
         payload["settled"] = JsonPrimitive(settled)
         if (before != null && snap != null) payload["screen_changed"] = JsonPrimitive(TreeSignature.of(snap) != before)

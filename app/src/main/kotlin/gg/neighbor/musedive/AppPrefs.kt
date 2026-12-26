@@ -27,6 +27,10 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean(SHOULD_RUN, false)
         set(value) = prefs.edit().putBoolean(SHOULD_RUN, value).apply()
 
+    private val _backgroundDisplay = MutableStateFlow(prefs.getBoolean(BACKGROUND_DISPLAY, false))
+    /** Run controlled apps on a hidden Shizuku virtual display instead of the real screen. */
+    val backgroundDisplay: StateFlow<Boolean> = _backgroundDisplay.asStateFlow()
+
     fun setPaused(paused: Boolean) {
         prefs.edit().putBoolean(PAUSED, paused).apply()
         _policy.value = _policy.value.copy(paused = paused)
@@ -42,10 +46,16 @@ class AppPrefs(context: Context) {
         _agreed.value = agreed
     }
 
+    fun setBackgroundDisplay(enabled: Boolean) {
+        prefs.edit().putBoolean(BACKGROUND_DISPLAY, enabled).apply()
+        _backgroundDisplay.value = enabled
+    }
+
     companion object {
         private const val PAUSED = "paused"
         private const val BLOCKED = "blocked_packages"
         private const val AGREED = "disclosure_agreed"
         private const val SHOULD_RUN = "should_run"
+        private const val BACKGROUND_DISPLAY = "background_display"
     }
 }

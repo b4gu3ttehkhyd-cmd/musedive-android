@@ -15,16 +15,19 @@ class AppPrefsTest {
         val prefs = AppPrefs(app)
         assertFalse(prefs.agreed.value)
         assertFalse(prefs.shouldRun)
+        assertFalse(prefs.backgroundDisplay.value)
 
         prefs.setAgreed(true)
         prefs.shouldRun = true
         prefs.setPaused(true)
         prefs.setBlocked(setOf("com.example.bank"))
+        prefs.setBackgroundDisplay(true)
 
         val reloaded = AppPrefs(app)
         assertTrue(reloaded.agreed.value)
         assertTrue(reloaded.shouldRun)
         assertTrue(reloaded.policy.value.paused)
         assertEquals(setOf("com.example.bank"), reloaded.policy.value.blockedPackages)
+        assertTrue(reloaded.backgroundDisplay.value)
     }
 }

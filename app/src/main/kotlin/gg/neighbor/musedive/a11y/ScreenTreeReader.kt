@@ -6,6 +6,7 @@ package gg.neighbor.musedive.a11y
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
 import android.os.Build
+import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import gg.neighbor.musedive.core.command.ScreenItem
@@ -17,15 +18,25 @@ import gg.neighbor.musedive.core.command.ScreenSnapshot
  * Password fields are never read; texts under a window that covers them (a dialog, the notification shade) are
  * left out, as they are not visible.
  */
-class ScreenTreeReader(private val service: AccessibilityService, private val display: DisplayInfo) {
+class ScreenTreeReader(
+    private val service: AccessibilityService,
+    private val display: DisplayInfo,
+    private val displayId: Int = Display.DEFAULT_DISPLAY,
+) {
     fun read(): ScreenSnapshot {
         val size = display.sizeDp()
         val raw = mutableListOf<ScreenItem>()
         val covering = mutableListOf<Rect>()
         val packages = mutableSetOf<String>()
         var keyboard = false
+        var topAppPackage: String? = null
+        val windows = if (displayId != Display.DEFAULT_DISPLAY && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { service.windowsOnAllDisplays.get(displayId) }.getOrNull().orEmpty()
+        } else {
+            service.windows
+        }
         // Topmost first, so each window knows what lies above it.
-        for (window in service.windows.sortedByDescending { it.layer }) {
+        for (window in windows.sortedByDescending { it.layer }) {
             when (window.type) {
                 AccessibilityWindowInfo.TYPE_INPUT_METHOD -> {
                     // Its keys are not read, but what lies under them is hidden all the same.
@@ -38,11 +49,16 @@ class ScreenTreeReader(private val service: AccessibilityService, private val di
             val bounds = Rect().also(window::getBoundsInScreen)
             val root = window.root ?: continue
             val app = root.packageName?.toString()?.also(packages::add)
+            if (topAppPackage == null && app != null) topAppPackage = app
             val budget = intArrayOf(MAX_NODES)
             collect(root, Scope(bounds, covering.toList(), app), raw, budget)
             covering += bounds
         }
-        val active = service.rootInActiveWindow?.packageName?.toString()
+        val active = if (displayId == Display.DEFAULT_DISPLAY) {
+            service.rootInActiveWindow?.packageName?.toString()
+        } else {
+            topAppPackage
+        }
         return ScreenSnapshot(size.x, size.y, ScreenItems.arrange(raw, size.x, size.y), active, keyboard, packages)
     }
 

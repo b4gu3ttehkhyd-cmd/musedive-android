@@ -21,4 +21,21 @@
     <string name="controller_restricted_help">Switch greyed out? Open App info</string>
     <string name="controller_pair_action">Pair with Muse</string>
     <string name="controller_disclosure_summary">MuseDive uses Android Accessibility to read the screen and perform taps, swipes, typing, and app launches requested by your Muse.</string>
+
+    <string name="vdisplay_toggle">Background display</string>
+    <string name="vdisplay_mode_real">Using real screen</string>
+    <string name="vdisplay_mode_active">Hidden virtual display active</string>
+    <string name="vdisplay_mode_active_compat">Hidden display active (compat mode)</string>
+    <string name="vdisplay_mode_starting">Starting hidden display…</string>
+    <string name="vdisplay_mode_needs_perm">Grant Shizuku permission (using real screen)</string>
+    <string name="vdisplay_mode_not_running">Start Shizuku via Wireless Debugging (using real screen)</string>
+    <string name="vdisplay_mode_not_installed">Install Shizuku for hidden display (using real screen)</string>
+    <string name="vdisplay_mode_error">Hidden display unavailable — using real screen</string>
+    <string name="vdisplay_shizuku_label">Shizuku</string>
+    <string name="vdisplay_shizuku_ready">Ready</string>
+    <string name="vdisplay_shizuku_needs_perm">Needs permission</string>
+    <string name="vdisplay_shizuku_not_running">Not running</string>
+    <string name="vdisplay_shizuku_not_installed">Not installed</string>
+    <string name="vdisplay_grant_shizuku">Grant Shizuku permission</string>
+    <string name="vdisplay_open_shizuku">Open Shizuku</string>
 </resources>
