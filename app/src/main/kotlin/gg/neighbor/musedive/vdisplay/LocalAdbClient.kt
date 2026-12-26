@@ -130,8 +130,9 @@ object LocalAdbClient {
                     msg = readAdb(input)
                 }
                 A_AUTH -> {
-                    check(msg.arg0 == ADB_AUTH_TOKEN && msg.data != null) { "Unexpected ADB auth challenge" }
-                    writeAdb(output, AdbPacket(A_AUTH, ADB_AUTH_SIGNATURE, 0, key.sign(msg.data)))
+                    val token = msg.data
+                    check(msg.arg0 == ADB_AUTH_TOKEN && token != null) { "Unexpected ADB auth challenge" }
+                    writeAdb(output, AdbPacket(A_AUTH, ADB_AUTH_SIGNATURE, 0, key.sign(token)))
                     msg = readAdb(input)
                     if (msg.command != A_CNXN) {
                         // First time on this phone: sends RSA pubkey and waits for user to tap Allow.
@@ -155,7 +156,8 @@ object LocalAdbClient {
                         val remoteId = next.arg0
                         when (next.command) {
                             A_WRTE -> {
-                                if (next.data != null && next.dataLength > 0) collected.write(next.data, 0, next.dataLength)
+                                val chunk = next.data
+                                if (chunk != null && next.dataLength > 0) collected.write(chunk, 0, next.dataLength)
                                 writeAdb(output, AdbPacket(A_OKAY, localId, remoteId))
                             }
                             A_CLSE -> {
