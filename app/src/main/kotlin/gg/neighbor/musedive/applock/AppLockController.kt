@@ -14,7 +14,6 @@ import android.os.Build
 import android.os.PowerManager
 import gg.neighbor.musedive.a11y.AppLauncher
 import gg.neighbor.musedive.a11y.PilotAccessibilityService
-import gg.neighbor.musedive.core.command.ActionResults.Companion.fail
 import gg.neighbor.musedive.core.command.AppGroup
 import gg.neighbor.musedive.core.command.AppLockActions
 import gg.neighbor.musedive.core.command.AppLockAlert
@@ -298,7 +297,7 @@ class AppLockController(context: Context) : AppLockActions {
 
     override suspend fun handleAppLock(params: Params): JsonObject = withContext(Dispatchers.IO) {
         val action = params.string("action")?.trim()?.lowercase()
-            ?: return@withContext fail("phone.app_lock requires action")
+            ?: return@withContext LinkResult.error("phone.app_lock requires action")
 
         when (action) {
             "status" -> LinkResult.ok(buildStatusJson())
@@ -319,14 +318,14 @@ class AppLockController(context: Context) : AppLockActions {
                 LinkResult.ok(buildAppsListJson(onlyGamesSocial = cat != "all"))
             }
             "block" -> {
-                val pkg = resolveTargetPackage(params) ?: return@withContext fail("package or name is required")
-                if (isProtected(pkg)) return@withContext fail("protected_package: cannot lock $pkg")
+                val pkg = resolveTargetPackage(params) ?: return@withContext LinkResult.error("package or name is required")
+                if (isProtected(pkg)) return@withContext LinkResult.error("protected_package: cannot lock $pkg")
                 updateRule(pkg) { it.copy(mode = AppOverrideMode.BLOCK, tempUnlockUntilMs = null) }
                 reconcileNow()
                 LinkResult.ok(buildStatusJson(extra = mapOf("updated_package" to JsonPrimitive(pkg), "mode" to JsonPrimitive("block"))))
             }
             "unblock" -> {
-                val pkg = resolveTargetPackage(params) ?: return@withContext fail("package or name is required")
+                val pkg = resolveTargetPackage(params) ?: return@withContext LinkResult.error("package or name is required")
                 val durMin = params.int("duration_min")?.takeIf { it > 0 }
                 if (durMin != null) {
                     val until = System.currentTimeMillis() + durMin * 60_000L
@@ -341,8 +340,8 @@ class AppLockController(context: Context) : AppLockActions {
                 LinkResult.ok(buildStatusJson(extra = mapOf("updated_package" to JsonPrimitive(pkg))))
             }
             "set_limit" -> {
-                val pkg = resolveTargetPackage(params) ?: return@withContext fail("package or name is required")
-                if (isProtected(pkg)) return@withContext fail("protected_package: cannot limit $pkg")
+                val pkg = resolveTargetPackage(params) ?: return@withContext LinkResult.error("package or name is required")
+                if (isProtected(pkg)) return@withContext LinkResult.error("protected_package: cannot limit $pkg")
                 val mins = params.int("minutes")
                 if (mins == null || mins < 0) {
                     updateRule(pkg) { it.copy(mode = AppOverrideMode.UNLIMITED, dailyLimitMinutes = null, tempUnlockUntilMs = null) }
@@ -353,15 +352,15 @@ class AppLockController(context: Context) : AppLockActions {
                 LinkResult.ok(buildStatusJson(extra = mapOf("updated_package" to JsonPrimitive(pkg), "minutes" to (mins?.let(::JsonPrimitive) ?: JsonNull))))
             }
             "set_unlimited" -> {
-                val pkg = resolveTargetPackage(params) ?: return@withContext fail("package or name is required")
+                val pkg = resolveTargetPackage(params) ?: return@withContext LinkResult.error("package or name is required")
                 updateRule(pkg) { it.copy(mode = AppOverrideMode.UNLIMITED, dailyLimitMinutes = null, tempUnlockUntilMs = null) }
                 reconcileNow()
                 LinkResult.ok(buildStatusJson(extra = mapOf("updated_package" to JsonPrimitive(pkg), "mode" to JsonPrimitive("unlimited"))))
             }
             "set_group_limit" -> {
                 val group = AppGroup.parse(params.string("group"))
-                    ?: return@withContext fail("group must be games or social")
-                if (group == AppGroup.UNGROUPED) return@withContext fail("ungrouped apps are unlimited by default; use set_limit per app")
+                    ?: return@withContext LinkResult.error("group must be games or social")
+                if (group == AppGroup.UNGROUPED) return@withContext LinkResult.error("ungrouped apps are unlimited by default; use set_limit per app")
                 val rawMins = params.int("minutes")
                 val limit = rawMins?.takeIf { it >= 0 }
                 synchronized(lock) {
@@ -376,10 +375,10 @@ class AppLockController(context: Context) : AppLockActions {
                 LinkResult.ok(buildStatusJson(extra = mapOf("group" to JsonPrimitive(group.wire), "minutes" to (limit?.let(::JsonPrimitive) ?: JsonNull))))
             }
             "move_group" -> {
-                val pkg = resolveTargetPackage(params) ?: return@withContext fail("package or name is required")
+                val pkg = resolveTargetPackage(params) ?: return@withContext LinkResult.error("package or name is required")
                 val group = AppGroup.parse(params.string("group"))
-                    ?: return@withContext fail("group must be games, social, or ungrouped")
-                if (group != AppGroup.UNGROUPED && isProtected(pkg)) return@withContext fail("protected_package: cannot move $pkg into $group")
+                    ?: return@withContext LinkResult.error("group must be games, social, or ungrouped")
+                if (group != AppGroup.UNGROUPED && isProtected(pkg)) return@withContext LinkResult.error("protected_package: cannot move $pkg into $group")
                 updateRule(pkg) { it.copy(manualGroup = group, mode = AppOverrideMode.INHERIT, tempUnlockUntilMs = null) }
                 reconcileNow()
                 LinkResult.ok(buildStatusJson(extra = mapOf("updated_package" to JsonPrimitive(pkg), "group" to JsonPrimitive(group.wire))))
@@ -390,7 +389,7 @@ class AppLockController(context: Context) : AppLockActions {
                     if (all) {
                         usageByPackage.clear()
                     } else {
-                        val pkg = resolveTargetPackage(params) ?: return@withContext fail("specify package/name or all=true")
+                        val pkg = resolveTargetPackage(params) ?: return@withContext LinkResult.error("specify package/name or all=true")
                         usageByPackage.remove(pkg)
                     }
                     persistUsageLocked()
@@ -399,7 +398,7 @@ class AppLockController(context: Context) : AppLockActions {
                 LinkResult.ok(buildStatusJson())
             }
             "set_enabled" -> {
-                val enabled = params.flag("enabled") ?: return@withContext fail("enabled boolean is required")
+                val enabled = params.flag("enabled") ?: return@withContext LinkResult.error("enabled boolean is required")
                 synchronized(lock) {
                     policy = policy.copy(enabled = enabled)
                     persistPolicyLocked()
@@ -408,7 +407,7 @@ class AppLockController(context: Context) : AppLockActions {
                 LinkResult.ok(buildStatusJson())
             }
             "set_hide_recents" -> {
-                val enabled = params.flag("enabled") ?: return@withContext fail("enabled boolean is required")
+                val enabled = params.flag("enabled") ?: return@withContext LinkResult.error("enabled boolean is required")
                 synchronized(lock) {
                     policy = policy.copy(hideFromRecents = enabled)
                     persistPolicyLocked()
@@ -418,7 +417,7 @@ class AppLockController(context: Context) : AppLockActions {
             "set_pin" -> {
                 val pin = params.string("pin")?.trim().orEmpty()
                 if (pin.length !in 4..8 || !pin.all(Char::isDigit)) {
-                    return@withContext fail("pin must be 4 to 8 digits")
+                    return@withContext LinkResult.error("pin must be 4 to 8 digits")
                 }
                 val salt = OwnerPinCrypto.createSaltHex()
                 val hash = OwnerPinCrypto.hashPin(pin, salt)
@@ -435,7 +434,7 @@ class AppLockController(context: Context) : AppLockActions {
                 }
                 LinkResult.ok(buildStatusJson())
             }
-            else -> fail("unknown app_lock action: $action")
+            else -> LinkResult.error("unknown app_lock action: $action")
         }
     }
 
