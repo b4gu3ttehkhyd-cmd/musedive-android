@@ -71,7 +71,17 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { HOME, PAIRING, PARENT }
+enum class Screen {
+    HOME,
+    PAIRING,
+    CONNECTION,
+    DISPLAY,
+    APP_LOCK,
+    PARENT_SETTINGS,
+    PARENT,
+    SERVER,
+    OTHER,
+}
 
 @Composable
 private fun Root(resumes: Int) {
@@ -80,16 +90,47 @@ private fun Root(resumes: Int) {
     val agreed by context.museDive.prefs.agreed.collectAsState()
     val setup = remember(resumes, paired, agreed) { SetupState.read(context) }.copy(paired = paired, agreed = agreed)
     var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
+    var pairReturn by rememberSaveable { mutableStateOf(Screen.HOME) }
     BackHandler(enabled = screen != Screen.HOME) {
-        screen = Screen.HOME
+        screen = when (screen) {
+            Screen.PARENT -> Screen.PARENT_SETTINGS
+            Screen.PAIRING -> pairReturn
+            else -> Screen.HOME
+        }
     }
     when (screen) {
         Screen.HOME -> HomeScreen(
             setup = setup,
-            onPair = { screen = Screen.PAIRING },
-            onParentDashboard = { screen = Screen.PARENT },
+            onPair = {
+                pairReturn = Screen.HOME
+                screen = Screen.PAIRING
+            },
+            onOpenPage = { screen = it },
         )
-        Screen.PAIRING -> PairingScreen(onBack = { screen = Screen.HOME })
-        Screen.PARENT -> ParentScreen(onBack = { screen = Screen.HOME })
+        Screen.PAIRING -> PairingScreen(onBack = { screen = pairReturn })
+        Screen.CONNECTION -> ConnectionPage(
+            setup = setup,
+            onPair = {
+                pairReturn = Screen.CONNECTION
+                screen = Screen.PAIRING
+            },
+            onBack = { screen = Screen.HOME },
+        )
+        Screen.DISPLAY -> DisplayPage(
+            onOpenServer = { screen = Screen.SERVER },
+            onBack = { screen = Screen.HOME },
+        )
+        Screen.APP_LOCK -> AppLockPage(
+            onOpenParentDashboard = { screen = Screen.PARENT },
+            onOpenServer = { screen = Screen.SERVER },
+            onBack = { screen = Screen.HOME },
+        )
+        Screen.PARENT_SETTINGS -> ParentSettingsPage(
+            onOpenParentDashboard = { screen = Screen.PARENT },
+            onBack = { screen = Screen.HOME },
+        )
+        Screen.PARENT -> ParentScreen(onBack = { screen = Screen.PARENT_SETTINGS })
+        Screen.SERVER -> ServerPage(onBack = { screen = Screen.HOME })
+        Screen.OTHER -> OtherSettingsPage(setup = setup, onBack = { screen = Screen.HOME })
     }
 }

@@ -3,11 +3,6 @@
 
 package gg.neighbor.musedive.ui
 
-import android.app.admin.DevicePolicyManager
-import android.content.Intent
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,28 +15,21 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import gg.neighbor.musedive.AppStatus
 import gg.neighbor.musedive.R
-import gg.neighbor.musedive.applock.MuseDeviceAdminReceiver
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
 import gg.neighbor.musedive.ui.theme.ActionRow
@@ -53,15 +41,19 @@ import gg.neighbor.musedive.ui.theme.MuseType
 import gg.neighbor.musedive.ui.theme.Signal
 import gg.neighbor.musedive.ui.theme.Space
 import gg.neighbor.musedive.ui.theme.StatusRow
-import gg.neighbor.musedive.vdisplay.VirtualDisplayController
 import gg.neighbor.musedive.vdisplay.VirtualDisplayController.DisplayState
 import gg.neighbor.musedive.vdisplay.VirtualDisplayController.ShizukuState
 
-/** Minimal background controller screen: one Start/Stop button, clear Running/Stopped status, and essential setup. */
+/** Simple home screen: easy-to-find Start/Stop button and clean menu entries into each settings page. */
 @Composable
-fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> Unit = {}) {
+fun HomeScreen(
+    setup: SetupState,
+    onPair: () -> Unit,
+    onOpenPage: (Screen) -> Unit = {},
+) {
     val context = LocalContext.current
     val app = context.museDive
+    val palette = LocalPalette.current
     val link by app.status.link.collectAsState()
     val working by app.status.working.collectAsState()
     val running by MuseLinkService.running.collectAsState()
@@ -69,146 +61,177 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> U
     val parentMode by app.prefs.parentMode.collectAsState()
     val parentAlerts by app.parentSync.unreadAlerts.collectAsState()
     val shizukuState by app.virtualDisplay.shizuku.collectAsState()
+    val embeddedRunning by app.virtualDisplay.embeddedRunning.collectAsState()
     val displayState by app.virtualDisplay.displayState.collectAsState()
-    val virtualError by app.virtualDisplay.error.collectAsState()
-    var deviceAdminActive by remember(setup) { mutableStateOf(app.appLock.isDeviceAdminActive()) }
-    var showUninstallDialog by remember { mutableStateOf(false) }
-    var pinInput by remember { mutableStateOf("") }
-    var pinError by remember { mutableStateOf<String?>(null) }
+    val deviceAdminActive = remember(setup) { app.appLock.isDeviceAdminActive() }
+    val lockSummary = remember(setup, parentMode) { app.appLock.readLocalSummary() }
 
-    val deviceAdminLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
+    val canStart = if (parentMode) setup.agreed && setup.paired else setup.essentials
+    val needsPair = !setup.paired || link == AppStatus.Link.PairAgain
+    val lampColor = when {
+        !running -> Signal.socket
+        link == AppStatus.Link.Ready -> Signal.done
+        link == AppStatus.Link.PairAgain || link == AppStatus.Link.NotPaired -> Signal.stop
+        else -> Signal.hero
+    }
+    val statusTitle = stringResource(if (running) R.string.controller_running else R.string.controller_stopped)
+    val statusDetail = when {
+        !running && !setup.agreed -> "Tap Agree below to finish setup."
+        !running && !canStart -> "Open Connection & Start to finish setup."
+        !running -> stringResource(R.string.controller_stopped_hint)
+        working -> stringResource(R.string.controller_working)
+        link == AppStatus.Link.Ready -> stringResource(R.string.controller_connected)
+        link is AppStatus.Link.Retrying -> stringResource(R.string.controller_reconnecting)
+        link == AppStatus.Link.PairAgain -> stringResource(R.string.link_pair_again)
+        link == AppStatus.Link.NotPaired -> stringResource(R.string.link_not_paired)
+        else -> stringResource(R.string.controller_connecting)
+    }
+
+    val connectionSummary = when {
+        needsPair -> "Not paired — tap to pair"
+        !setup.accessibility && !parentMode -> "Paired • Accessibility is off"
+        running && link == AppStatus.Link.Ready -> "Connected to Muse"
+        running -> "Connecting…"
+        else -> "Paired • Ready to start"
+    }
+    val displaySummary = when {
+        !backgroundDisplay -> "Real screen only"
+        displayState == DisplayState.ACTIVE -> "Hidden screen active"
+        displayState == DisplayState.ACTIVE_COMPAT -> "Hidden screen active (compat)"
+        shizukuState != ShizukuState.READY -> "On • Needs Built-in Server"
+        else -> "Hidden screen enabled"
+    }
+    val appLockSummary = when {
+        parentMode -> "Managed from Parent Mode"
+        !lockSummary.enabled -> "Paused"
+        else -> {
+            val g = lockSummary.gamesLimitMin?.let { "${it}m" } ?: "Unlimited"
+            val s = lockSummary.socialLimitMin?.let { "${it}m" } ?: "Unlimited"
+            "On • Games $g, Social $s"
+        }
+    }
+    val parentSummary = when {
+        parentMode && parentAlerts > 0 -> "On • $parentAlerts new alerts"
+        parentMode -> "On • Open Parent Dashboard"
+        else -> "Off (Child phone)"
+    }
+    val serverSummary = when {
+        embeddedRunning -> "Running (built-in)"
+        shizukuState == ShizukuState.READY -> "Running"
+        else -> "Not running — tap to start wirelessly or by USB"
+    }
+    val otherSummary = if (parentMode) {
+        "Owner removal & app info"
+    } else {
+        "Uninstall lock: ${if (deviceAdminActive) "On" else "Off"}"
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        app.appLock.clearDeviceAdminActivation()
-        deviceAdminActive = app.appLock.isDeviceAdminActive()
-    }
+        Column(
+            Modifier
+                .widthIn(max = 520.dp)
+                .fillMaxWidth()
+                .padding(horizontal = Space.side, vertical = Space.xl),
+            verticalArrangement = Arrangement.spacedBy(Space.l),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    stringResource(R.string.app_name),
+                    style = MuseType.brand,
+                    modifier = Modifier.weight(1f).semantics { heading() },
+                )
+                if (parentMode) {
+                    Text("Parent", style = MuseType.mono, color = Signal.hero)
+                }
+            }
 
-    if (showUninstallDialog) {
-        val needsPin = app.appLock.hasOwnerPin()
-        AlertDialog(
-            onDismissRequest = {
-                showUninstallDialog = false
-                pinInput = ""
-                pinError = null
-            },
-            title = { Text("Owner Remove & Uninstall") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
+            // Easy-to-find Start / Stop card
+            Module {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Lamp(color = lampColor, lit = running, size = 12.dp)
+                    Spacer(Modifier.width(Space.m))
+                    Text(statusTitle, style = MuseType.phase)
+                }
+                Text(statusDetail, style = MuseType.note, color = palette.ink2)
+                Spacer(Modifier.height(Space.s))
+                Key(
+                    text = stringResource(if (running) R.string.controller_stop else R.string.controller_start),
+                    onClick = {
+                        if (running) MuseLinkService.quit(context) else MuseLinkService.start(context)
+                    },
+                    modifier = Modifier.fillMaxWidth().height(64.dp),
+                    fill = if (running) Signal.stop else Signal.hero,
+                    enabled = running || canStart,
+                    style = MuseType.button,
+                )
+                if (!setup.agreed) {
                     Text(
-                        if (needsPin) "Enter the Owner PIN to pause protection, unsuspend locked apps, remove Device Admin, and uninstall MuseDive."
-                        else "This will pause protection, unsuspend locked apps, remove Device Admin, and open Uninstall.",
+                        stringResource(R.string.controller_disclosure_summary),
                         style = MuseType.small,
+                        color = palette.ink2,
+                        modifier = Modifier.padding(top = Space.s),
                     )
-                    if (needsPin) {
-                        OutlinedTextField(
-                            value = pinInput,
-                            onValueChange = { pinInput = it.filter(Char::isDigit).take(8); pinError = null },
-                            label = { Text("Owner PIN") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                        )
-                    }
-                    pinError?.let { Text(it, style = MuseType.small, color = Signal.stop) }
+                    Key(
+                        text = stringResource(R.string.agree),
+                        onClick = { app.prefs.setAgreed(true) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val ok = app.appLock.prepareCleanRemoval(if (needsPin) pinInput else null)
-                    if (!ok) {
-                        pinError = "Incorrect Owner PIN"
-                        pinInput = ""
-                    } else {
-                        showUninstallDialog = false
-                        pinInput = ""
-                        pinError = null
-                        val del = Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}"))
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        runCatching { context.startActivity(del) }
-                    }
-                }) {
-                    Text("Remove & Uninstall")
+                if (setup.agreed && needsPair) {
+                    Key(
+                        text = stringResource(R.string.controller_pair_action),
+                        onClick = onPair,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    showUninstallDialog = false
-                    pinInput = ""
-                    pinError = null
-                }) {
-                    Text("Cancel")
-                }
-            },
-        )
-    }
+            }
 
-    ControllerHome(
-        setup = setup,
-        running = running,
-        link = link,
-        working = working,
-        backgroundDisplay = backgroundDisplay,
-        shizukuState = shizukuState,
-        displayState = displayState,
-        virtualError = virtualError,
-        showProtection = true,
-        deviceAdminActive = deviceAdminActive,
-        adbStartCommand = app.virtualDisplay.adbStartCommand,
-        parentMode = parentMode,
-        parentAlertCount = parentAlerts,
-        onToggle = {
-            if (running) {
-                MuseLinkService.quit(context)
-            } else {
-                MuseLinkService.start(context)
-            }
-        },
-        onBackgroundDisplayChange = { enabled ->
-            app.prefs.setBackgroundDisplay(enabled)
-            if (enabled) {
-                val state = app.virtualDisplay.refreshShizukuStatus()
-                if (state == ShizukuState.NEEDS_PERMISSION || state == ShizukuState.NOT_RUNNING) {
-                    app.virtualDisplay.requestPermission()
-                } else if (state == ShizukuState.READY && running) {
-                    app.virtualDisplay.start()
-                }
-            } else {
-                app.virtualDisplay.stop()
-            }
-        },
-        onGrantShizuku = {
-            if (!app.virtualDisplay.requestPermission()) {
-                val intent = context.packageManager.getLaunchIntentForPackage(VirtualDisplayController.SHIZUKU_PACKAGE)
-                if (intent != null) {
-                    runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                }
-            }
-        },
-        onOpenShizuku = {
-            val intent = context.packageManager.getLaunchIntentForPackage(VirtualDisplayController.SHIZUKU_PACKAGE)
-            if (intent != null) {
-                runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-            }
-        },
-        onEnableDeviceAdmin = {
-            app.appLock.allowDeviceAdminActivation()
-            val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
-                putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, MuseDeviceAdminReceiver.component(context))
-                putExtra(
-                    DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                    "Protects MuseDive from accidental removal without the Owner PIN.",
+            // Clean settings menu: tap into each area
+            Module {
+                HomeMenuRow(
+                    title = "Connection & Start",
+                    summary = connectionSummary,
+                    ok = !needsPair && (parentMode || setup.accessibility),
+                    onClick = { onOpenPage(Screen.CONNECTION) },
+                )
+                HomeMenuRow(
+                    title = "Display Control",
+                    summary = displaySummary,
+                    ok = !backgroundDisplay || displayState == DisplayState.ACTIVE || displayState == DisplayState.ACTIVE_COMPAT,
+                    onClick = { onOpenPage(Screen.DISPLAY) },
+                )
+                HomeMenuRow(
+                    title = "App Locking & Groups",
+                    summary = appLockSummary,
+                    ok = parentMode || lockSummary.enabled,
+                    alert = !parentMode && lockSummary.alerts.isNotEmpty(),
+                    onClick = { onOpenPage(Screen.APP_LOCK) },
+                )
+                HomeMenuRow(
+                    title = "Parent Mode",
+                    summary = parentSummary,
+                    ok = parentMode,
+                    alert = parentMode && parentAlerts > 0,
+                    onClick = { onOpenPage(Screen.PARENT_SETTINGS) },
+                )
+                HomeMenuRow(
+                    title = "Built-in Server (Shizuku)",
+                    summary = serverSummary,
+                    ok = shizukuState == ShizukuState.READY,
+                    onClick = { onOpenPage(Screen.SERVER) },
+                )
+                HomeMenuRow(
+                    title = "Other Settings",
+                    summary = otherSummary,
+                    ok = parentMode || deviceAdminActive,
+                    onClick = { onOpenPage(Screen.OTHER) },
                 )
             }
-            runCatching { deviceAdminLauncher.launch(intent) }
-                .onFailure { app.appLock.clearDeviceAdminActivation() }
-        },
-        onOwnerUninstall = { showUninstallDialog = true },
-        onParentModeChange = { enabled -> app.prefs.setParentMode(enabled) },
-        onOpenParentDashboard = onParentDashboard,
-        onPair = onPair,
-        onOpenAccessibility = { SettingsLinks.open(context, SettingsLinks.accessibility()) },
-        onOpenAppInfo = { SettingsLinks.open(context, SettingsLinks.appInfo(context)) },
-        onAgree = { app.prefs.setAgreed(true) },
-    )
+        }
+    }
 }
 
 @Composable
@@ -223,13 +246,18 @@ internal fun ControllerHome(
     virtualError: String? = null,
     showProtection: Boolean = false,
     deviceAdminActive: Boolean = false,
+    deviceAdminNotice: String? = null,
+    embeddedRunning: Boolean = false,
+    externalShizukuInstalled: Boolean = true,
     adbStartCommand: String? = null,
+    adbCopied: Boolean = false,
     parentMode: Boolean = false,
     parentAlertCount: Int = 0,
     onToggle: () -> Unit,
     onBackgroundDisplayChange: (Boolean) -> Unit = {},
     onGrantShizuku: () -> Unit = {},
     onOpenShizuku: () -> Unit = {},
+    onCopyAdbCommand: () -> Unit = {},
     onEnableDeviceAdmin: () -> Unit = {},
     onOwnerUninstall: () -> Unit = {},
     onParentModeChange: (Boolean) -> Unit = {},
@@ -373,11 +401,20 @@ internal fun ControllerHome(
                     }
 
                     if (backgroundDisplay) {
+                        val serverRowLabel = if (showProtection && !externalShizukuInstalled) {
+                            "Embedded server"
+                        } else {
+                            stringResource(R.string.vdisplay_shizuku_label)
+                        }
+                        val serverRowValue = when {
+                            showProtection && embeddedRunning -> "Running (embedded)"
+                            else -> shizukuValue
+                        }
                         StatusRow(
-                            name = stringResource(R.string.vdisplay_shizuku_label),
+                            name = serverRowLabel,
                             ok = shizukuState == ShizukuState.READY && displayState != DisplayState.ERROR,
-                            value = shizukuValue,
-                            onOff = shizukuValue,
+                            value = serverRowValue,
+                            onOff = serverRowValue,
                             raw = virtualError?.takeIf { displayState == DisplayState.ERROR },
                         )
                         if (shizukuState == ShizukuState.NEEDS_PERMISSION) {
@@ -386,7 +423,7 @@ internal fun ControllerHome(
                                 onClick = onGrantShizuku,
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                        } else if (shizukuState == ShizukuState.NOT_RUNNING) {
+                        } else if (shizukuState == ShizukuState.NOT_RUNNING && (!showProtection || externalShizukuInstalled)) {
                             Key(
                                 text = stringResource(R.string.vdisplay_open_shizuku),
                                 onClick = onOpenShizuku,
@@ -427,24 +464,49 @@ internal fun ControllerHome(
                             fill = if (parentAlertCount > 0) Signal.stop else Signal.hero,
                         )
                     } else {
+                        if (!backgroundDisplay) {
+                            val embValue = when {
+                                embeddedRunning -> "Running (embedded)"
+                                shizukuState == ShizukuState.READY -> "Running"
+                                else -> "Not running (ADB once)"
+                            }
+                            StatusRow(
+                                name = "Embedded server",
+                                ok = shizukuState == ShizukuState.READY,
+                                value = embValue,
+                                onOff = embValue,
+                            )
+                        }
+                        if (shizukuState != ShizukuState.READY && !adbStartCommand.isNullOrBlank()) {
+                            Text(
+                                "Start built-in server once via PC ADB (unplug after):\n$adbStartCommand",
+                                style = MuseType.small,
+                                color = palette.ink2,
+                            )
+                            Key(
+                                text = if (adbCopied) "Copied ADB Command" else "Copy ADB Start Command",
+                                onClick = onCopyAdbCommand,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                         StatusRow(
                             name = "Uninstall lock (Device Admin)",
                             ok = deviceAdminActive,
                             value = if (deviceAdminActive) stringResource(R.string.state_on) else stringResource(R.string.state_off),
                             onOff = if (deviceAdminActive) stringResource(R.string.state_on) else stringResource(R.string.state_off),
                         )
+                        deviceAdminNotice?.let { notice ->
+                            Text(
+                                notice,
+                                style = MuseType.small,
+                                color = if (deviceAdminActive) Signal.done else Signal.stop,
+                            )
+                        }
                         if (!deviceAdminActive) {
                             Key(
                                 text = "Enable Uninstall Lock",
                                 onClick = onEnableDeviceAdmin,
                                 modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                        if (shizukuState != ShizukuState.READY && !adbStartCommand.isNullOrBlank()) {
-                            Text(
-                                "Embedded server (start via ADB after reboot):\n$adbStartCommand",
-                                style = MuseType.small,
-                                color = palette.ink2,
                             )
                         }
                         ActionRow(

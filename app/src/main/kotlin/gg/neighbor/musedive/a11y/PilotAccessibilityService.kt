@@ -66,11 +66,19 @@ class PilotAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
         val lock = museDive.appLock
 
+        // Clear Device Admin activation grace immediately once the user leaves MuseDive & Settings (e.g. Home).
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            pkg != packageName &&
+            !SettingsGuard.isGuardedHostPackage(pkg)
+        ) {
+            lock.clearDeviceAdminActivation()
+        }
+
         // 1. Settings-page anti-tamper guard (blocks uninstall, force-stop, Device Admin, Accessibility & overlay escape).
         if (lock.isEnabled() && !lock.isOwnerUnlocked() && SettingsGuard.isGuardedHostPackage(pkg)) {
+            if (lock.isDeviceAdminActivationAllowed()) return
             val evText = event.text.joinToString(" ")
             val tamper = runCatching { SettingsGuard.detectTamperTarget(pkg, rootInActiveWindow, evText) }.getOrNull()
-            if (tamper == "device_admin" && lock.isDeviceAdminActivationAllowed()) return
             if (tamper != null && now - lastTamperBounceMs >= 800L) {
                 lastTamperBounceMs = now
                 lock.recordAlert("tamper_attempt:$tamper", "Blocked attempt to open $tamper for MuseDive.")

@@ -129,6 +129,36 @@ class AppLockController(context: Context) : AppLockActions {
     fun isDeviceAdminActivationAllowed(): Boolean =
         !isDeviceAdminActive() && System.currentTimeMillis() < deviceAdminActivationUntilMs
 
+    data class LocalSummary(
+        val enabled: Boolean,
+        val gamesLimitMin: Int?,
+        val gamesUsedSec: Int,
+        val socialLimitMin: Int?,
+        val socialUsedSec: Int,
+        val youtubeLimitMin: Int?,
+        val youtubeMode: AppOverrideMode,
+        val youtubeUsedSec: Int,
+        val alerts: List<AppLockAlert>,
+    )
+
+    fun readLocalSummary(): LocalSummary {
+        val detected = installedMap()
+        return synchronized(lock) {
+            val ytRule = policy.rules[AppLockPolicy.YOUTUBE_PACKAGE]
+            LocalSummary(
+                enabled = policy.enabled,
+                gamesLimitMin = policy.gamesLimitMinutes,
+                gamesUsedSec = AppLockEvaluator.groupUsedSeconds(AppGroup.GAMES, usageByPackage, detected, policy),
+                socialLimitMin = policy.socialLimitMinutes,
+                socialUsedSec = AppLockEvaluator.groupUsedSeconds(AppGroup.SOCIAL, usageByPackage, detected, policy),
+                youtubeLimitMin = ytRule?.dailyLimitMinutes,
+                youtubeMode = ytRule?.mode ?: AppOverrideMode.INHERIT,
+                youtubeUsedSec = usageByPackage[AppLockPolicy.YOUTUBE_PACKAGE] ?: 0,
+                alerts = alerts.toList(),
+            )
+        }
+    }
+
     fun verifyOwnerPin(pin: String): Boolean {
         val trimmed = pin.trim()
         val ok = synchronized(lock) {

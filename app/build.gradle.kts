@@ -41,6 +41,17 @@ android {
         aidl = true
     }
 
+    packaging {
+        resources {
+            pickFirsts += setOf(
+                "META-INF/LICENSE.md",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+            )
+        }
+    }
+
     testOptions {
         // Robolectric screenshot tests need the merged resources.
         unitTests.isIncludeAndroidResources = true
@@ -54,6 +65,9 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
+    implementation(libs.bouncycastle.prov)
+    implementation(libs.bouncycastle.pkix)
+    implementation(libs.conscrypt.android)
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.material3)
@@ -70,3 +84,12 @@ dependencies {
     androidTestImplementation(libs.androidx.test.core)
     androidTestImplementation(libs.androidx.test.ext.junit)
 }
+
+configurations.configureEach {
+    // Robolectric runs on the host JVM and loads Conscrypt during sandbox init;
+    // conscrypt-android only bundles Android .so binaries and throws UnsatisfiedLinkError on Linux/macOS/Windows.
+    if (name.endsWith("UnitTestRuntimeClasspath") || name == "testRuntimeClasspath") {
+        exclude(group = "org.conscrypt", module = "conscrypt-android")
+    }
+}
+
