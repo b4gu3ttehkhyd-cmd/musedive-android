@@ -23,8 +23,47 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Prepare stable signing keystore and version
+        env:
+          KEYSTORE_B64: ${{ secrets.MUSEDIVE_KEYSTORE_BASE64 }}
+        run: |
+          VERSION_CODE=$((200 + GITHUB_RUN_NUMBER))
+          echo "MUSEDIVE_VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "MUSEDIVE_VERSION_NAME=0.3.3+${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          if [ -n "${KEYSTORE_B64}" ]; then
+            KS_FILE="${RUNNER_TEMP}/musedive-stable.p12"
+            printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${KS_FILE}"
+            echo "MUSEDIVE_KEYSTORE_FILE=${KS_FILE}" >> "$GITHUB_ENV"
+            echo "USING_STABLE_KEYSTORE=true" >> "$GITHUB_ENV"
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_NAME}" = "main" ]; then
+            echo "::error::Missing MUSEDIVE_KEYSTORE_BASE64 secret on main; refusing to ship an un-updatable ephemeral-signed APK."
+            exit 1
+          else
+            echo "USING_STABLE_KEYSTORE=false" >> "$GITHUB_ENV"
+          fi
+
       - name: Run tests and build debug APK
+        env:
+          MUSEDIVE_KEYSTORE_PASSWORD: ${{ secrets.MUSEDIVE_KEYSTORE_PASSWORD }}
+          MUSEDIVE_KEY_ALIAS: ${{ secrets.MUSEDIVE_KEY_ALIAS }}
+          MUSEDIVE_KEY_PASSWORD: ${{ secrets.MUSEDIVE_KEY_PASSWORD }}
         run: ./gradlew test assembleDebug --no-daemon
+
+      - name: Verify stable APK signature
+        if: env.USING_STABLE_KEYSTORE == 'true'
+        run: |
+          EXPECTED_SHA256="f75dfa94ede2674778eb560c21906cd9aab19d9afbb7c4f9e891702e7ea75319"
+          APKSIGNER="$(ls -1 "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/*/apksigner | sort -V | tail -n1)"
+          CERTS="$("${APKSIGNER}" verify --print-certs app/build/outputs/apk/debug/app-debug.apk)"
+          echo "${CERTS}"
+          if ! echo "${CERTS}" | grep -qi "${EXPECTED_SHA256}"; then
+            echo "::error::APK signing certificate does not match pinned stable SHA-256!"
+            exit 1
+          fi
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/musedive-stable.p12"
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
