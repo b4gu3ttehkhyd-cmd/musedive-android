@@ -619,6 +619,7 @@ fun ParentSettingsPage(onOpenParentDashboard: () -> Unit, onBack: () -> Unit) {
                 if (ok) {
                     showSwitchToParentPin = false
                     app.prefs.setParentMode(true)
+                    app.appLock.onSwitchedToParentMode()
                 }
                 ok
             },
@@ -664,6 +665,7 @@ fun ParentSettingsPage(onOpenParentDashboard: () -> Unit, onBack: () -> Unit) {
                             showSwitchToParentPin = true
                         } else {
                             app.prefs.setParentMode(enabled)
+                            if (enabled) app.appLock.onSwitchedToParentMode()
                         }
                     },
                 )
@@ -991,10 +993,13 @@ fun OtherSettingsPage(setup: SetupState, onBack: () -> Unit) {
     val context = LocalContext.current
     val app = context.museDive
     val palette = LocalPalette.current
+    val scope = rememberCoroutineScope()
     val parentMode by app.prefs.parentMode.collectAsState()
     var deviceAdminActive by remember(setup) { mutableStateOf(app.appLock.isDeviceAdminActive()) }
     var deviceAdminNotice by remember { mutableStateOf<String?>(null) }
     var showUninstallDialog by remember { mutableStateOf(false) }
+    var removingBusy by remember { mutableStateOf(false) }
+    var offlineWarningCount by remember { mutableStateOf<Int?>(null) }
     var pinInput by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
 
@@ -1011,23 +1016,54 @@ fun OtherSettingsPage(setup: SetupState, onBack: () -> Unit) {
         }
     }
 
+    fun launchSystemUninstall() {
+        val del = Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(del) }
+    }
+
+    offlineWarningCount?.let { count ->
+        AlertDialog(
+            onDismissRequest = { offlineWarningCount = null },
+            title = { Text("Built-in Server Offline") },
+            text = {
+                Text(
+                    "$count app(s) were suspended earlier, and the built-in server is currently stopped so MuseDive could not unsuspend them automatically. Start the built-in server first to unblock them cleanly, or continue uninstalling anyway.",
+                    style = MuseType.small,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    offlineWarningCount = null
+                    launchSystemUninstall()
+                }) { Text("Uninstall Anyway") }
+            },
+            dismissButton = {
+                TextButton(onClick = { offlineWarningCount = null }) { Text("Cancel") }
+            },
+        )
+    }
+
     if (showUninstallDialog) {
-        val needsPin = app.appLock.hasOwnerPin()
+        val needsPin = !parentMode && app.appLock.hasOwnerPin()
         AlertDialog(
             onDismissRequest = {
-                showUninstallDialog = false
-                pinInput = ""
-                pinError = null
+                if (!removingBusy) {
+                    showUninstallDialog = false
+                    pinInput = ""
+                    pinError = null
+                }
             },
             title = { Text("Owner Remove & Uninstall") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
                     Text(
-                        if (needsPin) "Enter the Owner PIN to pause protection, unsuspend locked apps, remove Uninstall Lock, and uninstall MuseDive."
-                        else "This will pause protection, unsuspend locked apps, remove Uninstall Lock, and open Uninstall.",
+                        if (removingBusy) "Unblocking all suspended apps and removing Uninstall Lock…"
+                        else if (needsPin) "Enter the Owner PIN to pause protection, unsuspend all locked apps, remove Uninstall Lock, and uninstall MuseDive."
+                        else "This will unsuspend any apps MuseDive suspended, remove Uninstall Lock, and open Uninstall.",
                         style = MuseType.small,
                     )
-                    if (needsPin) {
+                    if (needsPin && !removingBusy) {
                         OutlinedTextField(
                             value = pinInput,
                             onValueChange = { pinInput = it.filter(Char::isDigit).take(8); pinError = null },
@@ -1040,30 +1076,44 @@ fun OtherSettingsPage(setup: SetupState, onBack: () -> Unit) {
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    val ok = app.appLock.prepareCleanRemoval(if (needsPin) pinInput else null)
-                    if (!ok) {
-                        pinError = "Incorrect Owner PIN"
-                        pinInput = ""
-                    } else {
-                        showUninstallDialog = false
-                        pinInput = ""
+                TextButton(
+                    enabled = !removingBusy,
+                    onClick = {
+                        removingBusy = true
                         pinError = null
-                        deviceAdminActive = app.appLock.isDeviceAdminActive()
-                        val del = Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}"))
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        runCatching { context.startActivity(del) }
-                    }
-                }) {
-                    Text("Remove & Uninstall")
+                        val enteredPin = if (needsPin) pinInput else null
+                        scope.launch {
+                            val res = app.appLock.prepareCleanRemovalSuspend(enteredPin)
+                            removingBusy = false
+                            if (!res.ok) {
+                                pinError = "Incorrect Owner PIN"
+                                pinInput = ""
+                            } else {
+                                showUninstallDialog = false
+                                pinInput = ""
+                                pinError = null
+                                deviceAdminActive = app.appLock.isDeviceAdminActive()
+                                if (res.serverWasOffline && res.remainingSuspendedCount > 0) {
+                                    offlineWarningCount = res.remainingSuspendedCount
+                                } else {
+                                    launchSystemUninstall()
+                                }
+                            }
+                        }
+                    },
+                ) {
+                    Text(if (removingBusy) "Unblocking…" else "Remove & Uninstall")
                 }
             },
             dismissButton = {
-                TextButton(onClick = {
-                    showUninstallDialog = false
-                    pinInput = ""
-                    pinError = null
-                }) {
+                TextButton(
+                    enabled = !removingBusy,
+                    onClick = {
+                        showUninstallDialog = false
+                        pinInput = ""
+                        pinError = null
+                    },
+                ) {
                     Text("Cancel")
                 }
             },

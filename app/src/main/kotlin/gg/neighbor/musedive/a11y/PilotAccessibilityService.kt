@@ -65,6 +65,10 @@ class PilotAccessibilityService : AccessibilityService() {
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
         val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
         val lock = museDive.appLock
+        if (lock.isParentDevice()) {
+            lockOverlay.dismiss()
+            return
+        }
 
         // Clear Device Admin activation grace immediately once the user leaves MuseDive & Settings (e.g. Home).
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
@@ -105,6 +109,7 @@ class PilotAccessibilityService : AccessibilityService() {
 
     fun enforceOverlayBlock(packageName: String, label: String, reason: String) {
         val lock = museDive.appLock
+        if (lock.isParentDevice()) return
         performGlobalAction(GLOBAL_ACTION_HOME)
         lockOverlay.showBlockedApp(
             appLabel = label,

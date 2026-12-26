@@ -90,7 +90,7 @@ class MuseLinkService : Service() {
             var halfTicks = 0
             while (isActive) {
                 work.tick()
-                if (++halfTicks % 2 == 0) {
+                if (++halfTicks % 2 == 0 && !app.appLock.isParentDevice()) {
                     app.appLock.tickOneSecond()
                 }
                 delay(TICK_MS)
