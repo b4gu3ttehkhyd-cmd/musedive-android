@@ -4,6 +4,8 @@
 package gg.neighbor.musedive.ui
 
 import android.app.admin.DevicePolicyManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -69,9 +71,12 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> U
     val parentMode by app.prefs.parentMode.collectAsState()
     val parentAlerts by app.parentSync.unreadAlerts.collectAsState()
     val shizukuState by app.virtualDisplay.shizuku.collectAsState()
+    val embeddedRunning by app.virtualDisplay.embeddedRunning.collectAsState()
     val displayState by app.virtualDisplay.displayState.collectAsState()
     val virtualError by app.virtualDisplay.error.collectAsState()
     var deviceAdminActive by remember(setup) { mutableStateOf(app.appLock.isDeviceAdminActive()) }
+    var deviceAdminNotice by remember { mutableStateOf<String?>(null) }
+    var adbCopied by remember { mutableStateOf(false) }
     var showUninstallDialog by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
@@ -80,7 +85,13 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> U
         ActivityResultContracts.StartActivityForResult(),
     ) {
         app.appLock.clearDeviceAdminActivation()
-        deviceAdminActive = app.appLock.isDeviceAdminActive()
+        val activeNow = app.appLock.isDeviceAdminActive()
+        deviceAdminActive = activeNow
+        deviceAdminNotice = if (activeNow) {
+            "Uninstall lock is now On."
+        } else {
+            "Uninstall lock did not turn on — tap Activate on the system prompt to enable it."
+        }
     }
 
     if (showUninstallDialog) {
@@ -152,7 +163,11 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> U
         virtualError = virtualError,
         showProtection = true,
         deviceAdminActive = deviceAdminActive,
+        deviceAdminNotice = deviceAdminNotice,
+        embeddedRunning = embeddedRunning,
+        externalShizukuInstalled = app.virtualDisplay.isExternalShizukuInstalled,
         adbStartCommand = app.virtualDisplay.adbStartCommand,
+        adbCopied = adbCopied,
         parentMode = parentMode,
         parentAlertCount = parentAlerts,
         onToggle = {
@@ -166,7 +181,7 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> U
             app.prefs.setBackgroundDisplay(enabled)
             if (enabled) {
                 val state = app.virtualDisplay.refreshShizukuStatus()
-                if (state == ShizukuState.NEEDS_PERMISSION || state == ShizukuState.NOT_RUNNING) {
+                if (state == ShizukuState.NEEDS_PERMISSION) {
                     app.virtualDisplay.requestPermission()
                 } else if (state == ShizukuState.READY && running) {
                     app.virtualDisplay.start()
@@ -189,7 +204,14 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> U
                 runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             }
         },
+        onCopyAdbCommand = {
+            val cmd = app.virtualDisplay.adbStartCommand
+            val cm = context.getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText("MuseDive ADB command", cmd))
+            adbCopied = true
+        },
         onEnableDeviceAdmin = {
+            deviceAdminNotice = null
             app.appLock.allowDeviceAdminActivation()
             val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
                 putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, MuseDeviceAdminReceiver.component(context))
@@ -199,7 +221,10 @@ fun HomeScreen(setup: SetupState, onPair: () -> Unit, onParentDashboard: () -> U
                 )
             }
             runCatching { deviceAdminLauncher.launch(intent) }
-                .onFailure { app.appLock.clearDeviceAdminActivation() }
+                .onFailure { err ->
+                    app.appLock.clearDeviceAdminActivation()
+                    deviceAdminNotice = "Could not open Uninstall lock prompt: ${err.message ?: err.javaClass.simpleName}"
+                }
         },
         onOwnerUninstall = { showUninstallDialog = true },
         onParentModeChange = { enabled -> app.prefs.setParentMode(enabled) },
@@ -223,13 +248,18 @@ internal fun ControllerHome(
     virtualError: String? = null,
     showProtection: Boolean = false,
     deviceAdminActive: Boolean = false,
+    deviceAdminNotice: String? = null,
+    embeddedRunning: Boolean = false,
+    externalShizukuInstalled: Boolean = true,
     adbStartCommand: String? = null,
+    adbCopied: Boolean = false,
     parentMode: Boolean = false,
     parentAlertCount: Int = 0,
     onToggle: () -> Unit,
     onBackgroundDisplayChange: (Boolean) -> Unit = {},
     onGrantShizuku: () -> Unit = {},
     onOpenShizuku: () -> Unit = {},
+    onCopyAdbCommand: () -> Unit = {},
     onEnableDeviceAdmin: () -> Unit = {},
     onOwnerUninstall: () -> Unit = {},
     onParentModeChange: (Boolean) -> Unit = {},
@@ -373,11 +403,20 @@ internal fun ControllerHome(
                     }
 
                     if (backgroundDisplay) {
+                        val serverRowLabel = if (showProtection && !externalShizukuInstalled) {
+                            "Embedded server"
+                        } else {
+                            stringResource(R.string.vdisplay_shizuku_label)
+                        }
+                        val serverRowValue = when {
+                            showProtection && embeddedRunning -> "Running (embedded)"
+                            else -> shizukuValue
+                        }
                         StatusRow(
-                            name = stringResource(R.string.vdisplay_shizuku_label),
+                            name = serverRowLabel,
                             ok = shizukuState == ShizukuState.READY && displayState != DisplayState.ERROR,
-                            value = shizukuValue,
-                            onOff = shizukuValue,
+                            value = serverRowValue,
+                            onOff = serverRowValue,
                             raw = virtualError?.takeIf { displayState == DisplayState.ERROR },
                         )
                         if (shizukuState == ShizukuState.NEEDS_PERMISSION) {
@@ -386,7 +425,7 @@ internal fun ControllerHome(
                                 onClick = onGrantShizuku,
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                        } else if (shizukuState == ShizukuState.NOT_RUNNING) {
+                        } else if (shizukuState == ShizukuState.NOT_RUNNING && (!showProtection || externalShizukuInstalled)) {
                             Key(
                                 text = stringResource(R.string.vdisplay_open_shizuku),
                                 onClick = onOpenShizuku,
@@ -427,24 +466,49 @@ internal fun ControllerHome(
                             fill = if (parentAlertCount > 0) Signal.stop else Signal.hero,
                         )
                     } else {
+                        if (!backgroundDisplay) {
+                            val embValue = when {
+                                embeddedRunning -> "Running (embedded)"
+                                shizukuState == ShizukuState.READY -> "Running"
+                                else -> "Not running (ADB once)"
+                            }
+                            StatusRow(
+                                name = "Embedded server",
+                                ok = shizukuState == ShizukuState.READY,
+                                value = embValue,
+                                onOff = embValue,
+                            )
+                        }
+                        if (shizukuState != ShizukuState.READY && !adbStartCommand.isNullOrBlank()) {
+                            Text(
+                                "Start built-in server once via PC ADB (unplug after):\n$adbStartCommand",
+                                style = MuseType.small,
+                                color = palette.ink2,
+                            )
+                            Key(
+                                text = if (adbCopied) "Copied ADB Command" else "Copy ADB Start Command",
+                                onClick = onCopyAdbCommand,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                         StatusRow(
                             name = "Uninstall lock (Device Admin)",
                             ok = deviceAdminActive,
                             value = if (deviceAdminActive) stringResource(R.string.state_on) else stringResource(R.string.state_off),
                             onOff = if (deviceAdminActive) stringResource(R.string.state_on) else stringResource(R.string.state_off),
                         )
+                        deviceAdminNotice?.let { notice ->
+                            Text(
+                                notice,
+                                style = MuseType.small,
+                                color = if (deviceAdminActive) Signal.done else Signal.stop,
+                            )
+                        }
                         if (!deviceAdminActive) {
                             Key(
                                 text = "Enable Uninstall Lock",
                                 onClick = onEnableDeviceAdmin,
                                 modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                        if (shizukuState != ShizukuState.READY && !adbStartCommand.isNullOrBlank()) {
-                            Text(
-                                "Embedded server (start via ADB after reboot):\n$adbStartCommand",
-                                style = MuseType.small,
-                                color = palette.ink2,
                             )
                         }
                         ActionRow(
