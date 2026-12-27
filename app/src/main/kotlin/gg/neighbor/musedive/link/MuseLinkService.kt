@@ -137,7 +137,14 @@ class MuseLinkService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         app.appLock.flushUsageNow()
         if (app.prefs.shouldRun) {
-            app.appLock.recordAlert("recents_swiped", "MuseDive task was swiped from recents; scheduling restart.")
+            val intentional = android.os.SystemClock.elapsedRealtime() <= expectedTaskRemovalUntilMs
+            if (!intentional && app.prefs.isChildRole() && !app.appLock.isOwnerUnlocked()) {
+                app.appLock.recordAlert("recents_swiped", "MuseDive task was swiped from recents; restarting immediately.")
+            }
+            // Immediate in-process keepalive + foreground restart backstop so the service does not die with the task.
+            runCatching { promote() }
+            runCatching { start(applicationContext) }
+            runCatching { gg.neighbor.musedive.a11y.PilotAccessibilityService.current?.ensureLinkRunning(delayedCheckMs = 600L) }
             val ping = Intent(this, gg.neighbor.musedive.applock.BootAndWatchdogReceiver::class.java)
                 .setAction(gg.neighbor.musedive.applock.BootAndWatchdogReceiver.ACTION_WATCHDOG_RESTART)
             val pi = PendingIntent.getBroadcast(
@@ -146,7 +153,15 @@ class MuseLinkService : Service() {
             )
             runCatching {
                 val am = getSystemService(android.app.AlarmManager::class.java)
-                am?.set(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, android.os.SystemClock.elapsedRealtime() + 2_000L, pi)
+                val triggerAt = android.os.SystemClock.elapsedRealtime() + 500L
+                if (am != null) {
+                    val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+                    if (canExact) {
+                        am.setExactAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                    } else {
+                        am.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                    }
+                }
             }
         }
         super.onTaskRemoved(rootIntent)
@@ -296,6 +311,12 @@ class MuseLinkService : Service() {
         val running = MutableStateFlow(false)
         @Volatile var instance: MuseLinkService? = null
             private set
+        @Volatile private var expectedTaskRemovalUntilMs: Long = 0L
+
+        /** Marks a brief window for our own finishAndRemoveTask() so onTaskRemoved won't fire a false tamper alert. */
+        fun markExpectedTaskRemoval() {
+            expectedTaskRemovalUntilMs = android.os.SystemClock.elapsedRealtime() + 3_000L
+        }
 
         /** False when Android refuses a foreground start from the background (Android 12+). */
         fun start(context: Context): Boolean {

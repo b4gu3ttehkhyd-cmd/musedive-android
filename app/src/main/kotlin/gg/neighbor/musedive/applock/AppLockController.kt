@@ -125,7 +125,8 @@ class AppLockController(context: Context) : AppLockActions {
 
     fun isEnabled(): Boolean = !isParentDevice() && synchronized(lock) { policy.enabled }
 
-    fun shouldHideFromRecents(): Boolean = !isParentDevice() && synchronized(lock) { policy.enabled && policy.hideFromRecents }
+    fun shouldHideFromRecents(): Boolean =
+        prefs.isChildRole() && !isParentDevice() && synchronized(lock) { policy.hideFromRecents }
 
     fun hasSuspendedPackages(): Boolean = synchronized(lock) { suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty() }
 

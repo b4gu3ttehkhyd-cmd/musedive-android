@@ -34,16 +34,24 @@ class MainActivity : ComponentActivity() {
     private val resumes = mutableIntStateOf(0)
     /** Bumped on every onStop so Child Mode and Parent Mode automatically relock when leaving the app. */
     private val stopCount = mutableIntStateOf(0)
+    /** Mirrors Compose ownerUiUnlocked so onStop knows whether Parent Setup is currently active. */
+    @Volatile private var ownerUiUnlockedFlag: Boolean = false
 
     override fun attachBaseContext(newBase: android.content.Context) = super.attachBaseContext(Language.wrap(newBase))
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        syncRecentsExclusion()
         setContent {
             MuseDiveTheme {
                 Box(Modifier.fillMaxSize().background(LocalPalette.current.paper).safeDrawingPadding()) {
-                    Root(resumes.intValue, stopCount.intValue)
+                    Root(
+                        resumes = resumes.intValue,
+                        stopCount = stopCount.intValue,
+                        onSyncRecents = ::syncRecentsExclusion,
+                        onOwnerUnlockedChanged = { ownerUiUnlockedFlag = it },
+                    )
                 }
             }
         }
@@ -53,10 +61,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         resumes.intValue++
         museDive.status.appInFront.value = true
-        runCatching {
-            val am = getSystemService(android.app.ActivityManager::class.java)
-            am?.appTasks?.firstOrNull()?.setExcludeFromRecents(museDive.appLock.shouldHideFromRecents())
-        }
+        syncRecentsExclusion()
         val shizuku = museDive.virtualDisplay.refreshShizukuStatus()
         if (shizuku == VirtualDisplayController.ShizukuState.READY &&
             museDive.prefs.backgroundDisplay.value &&
@@ -69,12 +74,30 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         museDive.status.appInFront.value = false
+        syncRecentsExclusion()
         super.onPause()
     }
 
     override fun onStop() {
         stopCount.intValue++
+        syncRecentsExclusion()
+        val shouldRemoveChildTask = !isChangingConfigurations &&
+            museDive.appLock.shouldHideFromRecents() &&
+            !ownerUiUnlockedFlag &&
+            !museDive.appLock.isDeviceAdminActivationAllowed()
         super.onStop()
+        if (shouldRemoveChildTask) {
+            MuseLinkService.markExpectedTaskRemoval()
+            runCatching { finishAndRemoveTask() }
+        }
+    }
+
+    private fun syncRecentsExclusion() {
+        val hide = museDive.appLock.shouldHideFromRecents()
+        runCatching {
+            val am = getSystemService(android.app.ActivityManager::class.java)
+            am?.appTasks?.forEach { it.setExcludeFromRecents(hide) }
+        }
     }
 }
 
@@ -91,7 +114,12 @@ enum class Screen {
 }
 
 @Composable
-private fun Root(resumes: Int, stopCount: Int) {
+private fun Root(
+    resumes: Int,
+    stopCount: Int,
+    onSyncRecents: () -> Unit,
+    onOwnerUnlockedChanged: (Boolean) -> Unit,
+) {
     val context = LocalContext.current
     val app = context.museDive
     val paired by app.pairing.paired.collectAsState()
@@ -105,6 +133,13 @@ private fun Root(resumes: Int, stopCount: Int) {
     var parentPinUnlocked by remember { mutableStateOf(false) }
     var pendingParentTarget by remember { mutableStateOf<Screen?>(null) }
     var showParentPinSetup by remember { mutableStateOf<Screen?>(null) }
+
+    androidx.compose.runtime.LaunchedEffect(deviceRole) {
+        onSyncRecents()
+    }
+    androidx.compose.runtime.LaunchedEffect(ownerUiUnlocked) {
+        onOwnerUnlockedChanged(ownerUiUnlocked)
+    }
 
     // Relock Child Mode and Parent Mode every time the app leaves the foreground (unless inside a Settings trip).
     androidx.compose.runtime.LaunchedEffect(stopCount) {
