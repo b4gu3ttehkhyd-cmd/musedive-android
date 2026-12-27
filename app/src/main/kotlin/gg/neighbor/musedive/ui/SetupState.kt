@@ -36,6 +36,29 @@ data class SetupState(
                 .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
                 .any { it.resolveInfo.serviceInfo.let { s -> ComponentName(s.packageName, s.name) } == ours }
         }
+
+        /** True when Android/HarmonyOS Settings.Secure lists MuseDive Accessibility as enabled (even if unbound). */
+        fun accessibilityInSettings(context: Context): Boolean {
+            val cr = context.contentResolver
+            val globalEnabled = runCatching {
+                Settings.Secure.getInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+            }.getOrDefault(0)
+            if (globalEnabled != 1) return false
+            val raw = runCatching {
+                Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            }.getOrNull().orEmpty()
+            if (raw.isBlank()) return false
+            val ours = ComponentName(context, PilotAccessibilityService::class.java)
+            return raw.split(':').any { token ->
+                val trimmed = token.trim()
+                if (trimmed.isEmpty()) false
+                else ComponentName.unflattenFromString(trimmed) == ours
+            }
+        }
+
+        /** True when Settings shows MuseDive Accessibility ON, but the OS has not bound PilotAccessibilityService. */
+        fun accessibilityNeedsRebind(context: Context): Boolean =
+            PilotAccessibilityService.current == null && accessibilityInSettings(context)
     }
 }
 

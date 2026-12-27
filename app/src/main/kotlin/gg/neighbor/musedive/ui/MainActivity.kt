@@ -62,6 +62,7 @@ class MainActivity : ComponentActivity() {
         resumes.intValue++
         museDive.status.appInFront.value = true
         syncRecentsExclusion()
+        museDive.appLock.maybeRebindAccessibilityAsync()
         val shizuku = museDive.virtualDisplay.refreshShizukuStatus()
         if (shizuku == VirtualDisplayController.ShizukuState.READY &&
             museDive.prefs.backgroundDisplay.value &&
@@ -81,15 +82,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         stopCount.intValue++
         syncRecentsExclusion()
-        val shouldRemoveChildTask = !isChangingConfigurations &&
-            museDive.appLock.shouldHideFromRecents() &&
-            !ownerUiUnlockedFlag &&
-            !museDive.appLock.isDeviceAdminActivationAllowed()
         super.onStop()
-        if (shouldRemoveChildTask) {
-            MuseLinkService.markExpectedTaskRemoval()
-            runCatching { finishAndRemoveTask() }
-        }
     }
 
     private fun syncRecentsExclusion() {

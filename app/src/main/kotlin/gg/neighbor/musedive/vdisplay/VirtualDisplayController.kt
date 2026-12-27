@@ -367,6 +367,16 @@ class VirtualDisplayController(context: Context) {
         it.drainWatchdogEvents()?.toList().orEmpty()
     }
 
+    /** Programmatically bounces MuseDive Accessibility OFF->ON via UID 2000 to heal HarmonyOS unbound state. */
+    fun rebindAccessibility(a11yComponent: String): Boolean {
+        val stub = remote ?: EmbeddedServerProvider.service()?.also {
+            remote = it
+            usingEmbedded = true
+            _embeddedRunning.value = true
+        } ?: return false
+        return runCatching { stub.rebindAccessibility(a11yComponent) }.getOrDefault(false)
+    }
+
     private inline fun <T> callDisplayRemote(fallback: T, block: (IVirtualDisplayService) -> T): T {
         if (_activeDisplayId.value == null) return fallback
         return callShellRemote(fallback, block)
