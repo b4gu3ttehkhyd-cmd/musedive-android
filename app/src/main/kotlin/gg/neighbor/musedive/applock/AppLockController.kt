@@ -71,6 +71,7 @@ class AppLockController(context: Context) : AppLockActions {
     private var policy: AppLockPolicy
     private var usageDate: String
     private val usageByPackage = linkedMapOf<String, Int>()
+    private val usageBaselineByPackage = linkedMapOf<String, Int>()
     private val suspendedPackages = linkedSetOf<String>()
     private val pendingUnsuspend = linkedSetOf<String>()
     private val overlayBlockedPackages = linkedSetOf<String>()
@@ -82,6 +83,8 @@ class AppLockController(context: Context) : AppLockActions {
     @Volatile private var ownerUnlockedUntilMs: Long = 0L
     @Volatile private var deviceAdminActivationUntilMs: Long = 0L
     @Volatile private var lastA11yRebindAttemptMs: Long = 0L
+    @Volatile private var lastUsageStatsSyncMs: Long = 0L
+    @Volatile private var usageStatsActive: Boolean = false
     @Volatile private var lastTimeRequestMs: Long = 0L
     @Volatile private var consecutivePinFailures: Int = 0
     @Volatile private var ticksSinceFlush: Int = 0
@@ -102,6 +105,17 @@ class AppLockController(context: Context) : AppLockActions {
                 val obj = Json.parseToJsonElement(rawUsage).jsonObject
                 for ((k, v) in obj) {
                     v.jsonPrimitive.intOrNull?.let { if (it > 0) usageByPackage[k] = it }
+                }
+            }
+        }
+        if (usageDate == todayStr()) {
+            runCatching {
+                val rawBase = prefs.loadAppLockUsageBaselineJson()
+                if (!rawBase.isNullOrBlank()) {
+                    val obj = Json.parseToJsonElement(rawBase).jsonObject
+                    for ((k, v) in obj) {
+                        v.jsonPrimitive.intOrNull?.let { if (it > 0) usageBaselineByPackage[k] = it }
+                    }
                 }
             }
         }
@@ -171,7 +185,10 @@ class AppLockController(context: Context) : AppLockActions {
         val alerts: List<AppLockAlert>,
     )
 
+    fun hasUsageStatsPermission(): Boolean = UsageStatsReader.hasPermission(app)
+
     fun readLocalSummary(): LocalSummary {
+        syncUsageFromSystem(force = false)
         val detected = installedMap()
         return synchronized(lock) {
             val ytRule = policy.rules[AppLockPolicy.YOUTUBE_PACKAGE]
@@ -209,6 +226,7 @@ class AppLockController(context: Context) : AppLockActions {
     )
 
     fun readChildTimeSummary(): ChildTimeSummary {
+        syncUsageFromSystem(force = false)
         val installed = scanInstalledApps(force = false)
         val detected = installed.associate { it.packageName to it.detectedGroup }
         val labels = installed.associate { it.packageName to it.label }
@@ -577,6 +595,31 @@ class AppLockController(context: Context) : AppLockActions {
             maybeRebindAccessibilityAsync()
         }
 
+        // Authoritative sync from Android UsageStatsManager every ~10s so limits fire even across Accessibility gaps.
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        if (nowElapsed - lastUsageStatsSyncMs >= USAGE_STATS_SYNC_INTERVAL_MS) {
+            lastUsageStatsSyncMs = nowElapsed
+            worker.execute {
+                if (isParentDevice()) return@execute
+                if (syncUsageFromSystem(force = true)) {
+                    val desiredLocked = computeAllLockedPackages()
+                    val needsEnforce = synchronized(lock) {
+                        desiredLocked.any { it !in suspendedPackages && it !in overlayBlockedPackages }
+                    }
+                    if (needsEnforce) {
+                        reconcileNow()
+                    }
+                    val activeFront = currentFrontPackage
+                    if (!vd.isServerConnected && activeFront != null && activeFront in desiredLocked) {
+                        val dec = evaluatePackage(activeFront)
+                        if (dec.locked) {
+                            PilotAccessibilityService.current?.enforceOverlayBlock(activeFront, labelFor(activeFront), reasonLabel(dec))
+                        }
+                    }
+                }
+            }
+        }
+
         // Drain events from UID 2000 shell watchdog into device.health alerts.
         if (vd.isServerConnected && ticksSinceFlush % 5 == 0) {
             worker.execute {
@@ -750,12 +793,26 @@ class AppLockController(context: Context) : AppLockActions {
             }
             "reset_usage" -> {
                 val all = params.flag("all") == true
+                val pm = app.getSystemService(PowerManager::class.java)
+                val km = app.getSystemService(KeyguardManager::class.java)
+                val screenActive = pm?.isInteractive == true && km?.isKeyguardLocked != true
+                val sysSnap = UsageStatsReader.readTodayForegroundSeconds(app, System.currentTimeMillis(), screenActive)
                 synchronized(lock) {
                     if (all) {
                         usageByPackage.clear()
+                        usageBaselineByPackage.clear()
+                        if (sysSnap.granted) {
+                            for ((pkg, sec) in sysSnap.secondsByPackage) {
+                                if (sec > 0) usageBaselineByPackage[pkg] = sec
+                            }
+                        }
                     } else {
                         val pkg = resolveTargetPackage(params) ?: return@withContext LinkResult.error("specify package/name or all=true")
                         usageByPackage.remove(pkg)
+                        if (sysSnap.granted) {
+                            val curSys = sysSnap.secondsByPackage[pkg] ?: 0
+                            if (curSys > 0) usageBaselineByPackage[pkg] = curSys else usageBaselineByPackage.remove(pkg)
+                        }
                     }
                     persistUsageLocked()
                 }
@@ -807,8 +864,14 @@ class AppLockController(context: Context) : AppLockActions {
         if (prefs.parentMode.value) null else buildStatusJson(compact = true)
 
     private fun buildStatusJson(compact: Boolean = false, extra: Map<String, JsonElement> = emptyMap()): JsonObject {
+        if (!compact) {
+            syncUsageFromSystem(force = true)
+        } else {
+            syncUsageFromSystem(force = false)
+        }
         val serverConnected = vd.isServerConnected
         val a11yOn = PilotAccessibilityService.current != null
+        val usageGranted = hasUsageStatsPermission()
         val enforcement = when {
             !isEnabled() -> "off"
             serverConnected -> "shizuku_suspend"
@@ -828,6 +891,8 @@ class AppLockController(context: Context) : AppLockActions {
                 "enabled" to JsonPrimitive(policy.enabled),
                 "enforcement" to JsonPrimitive(enforcement),
                 "embedded_server_state" to JsonPrimitive(serverState),
+                "usage_stats_granted" to JsonPrimitive(usageGranted),
+                "usage_source" to JsonPrimitive(if (usageGranted) "usage_stats" else "a11y_fallback"),
                 "device_admin_active" to JsonPrimitive(isDeviceAdminActive()),
                 "owner_pin_set" to JsonPrimitive(!policy.ownerPinHash.isNullOrBlank()),
                 "hide_from_recents" to JsonPrimitive(policy.hideFromRecents),
@@ -859,6 +924,7 @@ class AppLockController(context: Context) : AppLockActions {
     }
 
     private fun buildAppsListJson(onlyGamesSocial: Boolean): JsonObject {
+        syncUsageFromSystem(force = true)
         val installed = scanInstalledApps(force = true)
         val detected = installed.associate { it.packageName to it.detectedGroup }
         val nowMs = System.currentTimeMillis()
@@ -889,14 +955,58 @@ class AppLockController(context: Context) : AppLockActions {
         }
     }
 
+    /**
+     * Authoritatively reconciles `usageByPackage` from Android's `UsageStatsManager` daily event stream
+     * (minus any parent `reset_usage` baseline for today). Returns true when system UsageStats is active.
+     */
+    private fun syncUsageFromSystem(force: Boolean): Boolean {
+        if (isParentDevice()) return false
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        if (!force && usageStatsActive && nowElapsed - lastUsageStatsSyncMs < USAGE_STATS_SYNC_INTERVAL_MS) {
+            return true
+        }
+        val pm = app.getSystemService(PowerManager::class.java)
+        val km = app.getSystemService(KeyguardManager::class.java)
+        val screenActive = pm?.isInteractive == true && km?.isKeyguardLocked != true
+        val snap = UsageStatsReader.readTodayForegroundSeconds(app, System.currentTimeMillis(), screenActive)
+        usageStatsActive = snap.granted
+        if (!snap.granted) return false
+
+        lastUsageStatsSyncMs = nowElapsed
+        val protected = protectedPackages()
+        snap.activeForegroundPackage?.let { fg ->
+            if (fg != app.packageName && fg !in protected) {
+                currentFrontPackage = fg
+            }
+        }
+        synchronized(lock) {
+            val today = todayStr()
+            if (usageDate != today) {
+                usageDate = today
+                usageByPackage.clear()
+                usageBaselineByPackage.clear()
+            }
+            usageByPackage.clear()
+            for ((pkg, sysSec) in snap.secondsByPackage) {
+                if (pkg == app.packageName || pkg in protected) continue
+                val base = usageBaselineByPackage[pkg] ?: 0
+                val eff = (sysSec - base).coerceAtLeast(0)
+                if (eff > 0) usageByPackage[pkg] = eff
+            }
+            persistUsageLocked()
+        }
+        return true
+    }
+
     private fun reconcileNow() {
         if (isParentDevice()) {
             val toUnsuspend: List<String>
             synchronized(lock) {
                 toUnsuspend = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
                 overlayBlockedPackages.clear()
-                if (usageByPackage.isNotEmpty()) {
+                if (usageByPackage.isNotEmpty() || usageBaselineByPackage.isNotEmpty()) {
                     usageByPackage.clear()
+                    usageBaselineByPackage.clear()
                     persistUsageLocked()
                 }
             }
@@ -918,6 +1028,10 @@ class AppLockController(context: Context) : AppLockActions {
         }
 
         checkMidnightRollover()
+        if (vd.isServerConnected && !hasUsageStatsPermission()) {
+            syncWatchdogLockedOrAsync()
+        }
+        syncUsageFromSystem(force = true)
         val desiredLocked = computeAllLockedPackages()
         val serverUp = vd.isServerConnected
 
@@ -994,6 +1108,7 @@ class AppLockController(context: Context) : AppLockActions {
             if (usageDate == today) return@synchronized false
             usageDate = today
             usageByPackage.clear()
+            usageBaselineByPackage.clear()
             persistUsageLocked()
             true
         }
@@ -1021,8 +1136,17 @@ class AppLockController(context: Context) : AppLockActions {
         }
     }
 
-    private fun installedMap(): Map<String, AppGroup> =
-        scanInstalledApps(force = false).associate { it.packageName to it.detectedGroup }
+    private fun installedMap(): Map<String, AppGroup> {
+        val base = scanInstalledApps(force = false).associateTo(linkedMapOf()) { it.packageName to it.detectedGroup }
+        val extraPkgs = synchronized(lock) { usageByPackage.keys.filter { it !in base } }
+        if (extraPkgs.isNotEmpty()) {
+            val pm = app.packageManager
+            for (pkg in extraPkgs) {
+                base[pkg] = classifyInstalledPackage(pkg, pm)
+            }
+        }
+        return base
+    }
 
     private fun scanInstalledApps(force: Boolean): List<InstalledAppMeta> {
         val now = System.currentTimeMillis()
@@ -1077,6 +1201,8 @@ class AppLockController(context: Context) : AppLockActions {
     private fun persistUsageLocked() {
         val json = JsonObject(usageByPackage.mapValues { JsonPrimitive(it.value) }).toString()
         prefs.saveAppLockUsage(usageDate, json)
+        val baseJson = JsonObject(usageBaselineByPackage.mapValues { JsonPrimitive(it.value) }).toString()
+        prefs.saveAppLockUsageBaselineJson(baseJson)
     }
 
     private fun persistSuspensionStateLocked() {
@@ -1098,6 +1224,7 @@ class AppLockController(context: Context) : AppLockActions {
         private const val MAX_PENDING_PUSH = 20
         private const val ALERT_PUSH_COOLDOWN_MS = 30_000L
         private const val A11Y_REBIND_COOLDOWN_MS = 30_000L
+        private const val USAGE_STATS_SYNC_INTERVAL_MS = 10_000L
         private const val TIME_REQUEST_COOLDOWN_MS = 60_000L
         private val CHILD_ALERT_CHAT_UUID: UUID = UUID.fromString("4d757365-4368-496c-8441-6c6572740001")
     }
