@@ -528,6 +528,9 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             watchdogServiceComponent = serviceComponent?.trim().orEmpty()
             watchdogLockedPackages = lockedPackages?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.orEmpty()
             loadTrackedSuspendedLocked()
+            if (active && watchdogAppPackage.isNotEmpty()) {
+                runCmd("appops", "set", watchdogAppPackage, "GET_USAGE_STATS", "allow")
+            }
             if (active || suspendedByUs.isNotEmpty() || embeddedMode) {
                 startWatchdogThreadLocked()
             }
@@ -679,11 +682,12 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
                 }
             }
 
-            // 2. Periodically re-assert overlay, background, wake lock, standby bucket & Doze whitelist (every ~30s).
+            // 2. Periodically re-assert overlay, background, usage stats, wake lock, standby bucket & Doze whitelist (every ~30s).
             if (appPkg.isNotEmpty() && tick % 5 == 0) {
                 runCmd("appops", "set", appPkg, "SYSTEM_ALERT_WINDOW", "allow")
                 runCmd("appops", "set", appPkg, "RUN_IN_BACKGROUND", "allow")
                 runCmd("appops", "set", appPkg, "RUN_ANY_IN_BACKGROUND", "allow")
+                runCmd("appops", "set", appPkg, "GET_USAGE_STATS", "allow")
                 runCmd("appops", "set", appPkg, "WAKE_LOCK", "allow")
                 runCmd("dumpsys", "deviceidle", "whitelist", "+$appPkg")
                 runCmd("am", "set-standby-bucket", appPkg, "active")

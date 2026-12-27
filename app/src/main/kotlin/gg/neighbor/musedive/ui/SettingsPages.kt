@@ -463,6 +463,19 @@ fun AppLockPage(onOpenParentDashboard: () -> Unit, onOpenServer: () -> Unit, onB
                 value = methodLabel,
                 onOff = methodLabel,
             )
+            val usageGranted = remember(refreshTick, shizukuState, embeddedRunning) { app.appLock.hasUsageStatsPermission() }
+            StatusRow(
+                name = "Usage access",
+                ok = usageGranted,
+                value = if (usageGranted) "On (system screen time)" else "Off (fallback counter)",
+                onOff = if (usageGranted) "On" else "Off",
+            )
+            if (!usageGranted) {
+                ActionRow(
+                    title = "Enable Usage access in Settings (auto-granted when Built-in Server runs)",
+                    onClick = { SettingsLinks.open(context, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) },
+                )
+            }
             if (shizukuState != ShizukuState.READY) {
                 ActionRow(
                     title = "Start Built-in Server for stronger app suspend",

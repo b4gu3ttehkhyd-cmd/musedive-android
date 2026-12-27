@@ -59,6 +59,9 @@ class AppPrefs(context: Context) {
     fun saveAppLockUsage(date: String, json: String) =
         prefs.edit().putString(APP_LOCK_USAGE_DATE, date).putString(APP_LOCK_USAGE_JSON, json).apply()
 
+    fun loadAppLockUsageBaselineJson(): String? = prefs.getString(APP_LOCK_USAGE_BASELINE_JSON, null)
+    fun saveAppLockUsageBaselineJson(json: String) = prefs.edit().putString(APP_LOCK_USAGE_BASELINE_JSON, json).apply()
+
     fun loadSuspendedPackages(): Set<String> = prefs.getStringSet(APP_LOCK_SUSPENDED, emptySet()).orEmpty().toSet()
     fun saveSuspendedPackages(packages: Set<String>) = prefs.edit().putStringSet(APP_LOCK_SUSPENDED, packages).apply()
 
@@ -153,6 +156,7 @@ class AppPrefs(context: Context) {
         private const val APP_LOCK_POLICY = "app_lock_policy"
         private const val APP_LOCK_USAGE_DATE = "app_lock_usage_date"
         private const val APP_LOCK_USAGE_JSON = "app_lock_usage_json"
+        private const val APP_LOCK_USAGE_BASELINE_JSON = "app_lock_usage_baseline_json"
         private const val APP_LOCK_SUSPENDED = "app_lock_suspended"
         private const val APP_LOCK_PENDING_UNSUSPEND = "app_lock_pending_unsuspend"
         private const val APP_LOCK_ALERTS = "app_lock_alerts"
