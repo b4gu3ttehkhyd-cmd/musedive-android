@@ -19,6 +19,14 @@ import gg.neighbor.musedive.museDive
 class PilotAccessibilityService : AccessibilityService() {
     val cursor = MuseCursor(this)
     private val lockOverlay by lazy { AppLockOverlay(this) }
+    private val watchdogHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val watchdogTick = object : Runnable {
+        override fun run() {
+            if (current !== this@PilotAccessibilityService) return
+            ensureLinkRunning()
+            watchdogHandler.postDelayed(this, PERIODIC_WATCHDOG_MS)
+        }
+    }
     @Volatile var lastEventMs: Long = 0
         private set
     @Volatile private var lastWatchdogCheckMs: Long = 0
@@ -30,11 +38,24 @@ class PilotAccessibilityService : AccessibilityService() {
         current = this
         lastEventMs = SystemClock.uptimeMillis()
         // Accessibility services are started by the system after a reboot and may start the link from the background.
+        ensureLinkRunning(recordAlert = false)
+        watchdogHandler.removeCallbacks(watchdogTick)
+        watchdogHandler.postDelayed(watchdogTick, PERIODIC_WATCHDOG_MS)
+        museDive.appLock.reconcileAsync()
+    }
+
+    /** Immediately restarts MuseLinkService if it should be running (AccessibilityService is FGS-exempt). */
+    fun ensureLinkRunning(recordAlert: Boolean = true, delayedCheckMs: Long = 0L) {
         val prefs = museDive.prefs
         if (prefs.agreed.value && prefs.shouldRun && !MuseLinkService.running.value) {
+            if (recordAlert && !museDive.appLock.isParentDevice()) {
+                museDive.appLock.recordAlert("service_restarted", "MuseLinkService restarted by Accessibility watchdog.")
+            }
             MuseLinkService.start(this)
         }
-        museDive.appLock.reconcileAsync()
+        if (delayedCheckMs > 0L) {
+            watchdogHandler.postDelayed({ ensureLinkRunning(recordAlert = true) }, delayedCheckMs)
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -45,11 +66,7 @@ class PilotAccessibilityService : AccessibilityService() {
         // Accessibility watchdog: restart MuseLinkService if it was swiped/killed while shouldRun is true.
         if (now - lastWatchdogCheckMs >= WATCHDOG_CHECK_MS) {
             lastWatchdogCheckMs = now
-            val prefs = museDive.prefs
-            if (prefs.agreed.value && prefs.shouldRun && !MuseLinkService.running.value) {
-                museDive.appLock.recordAlert("service_restarted", "MuseLinkService restarted by Accessibility watchdog.")
-                MuseLinkService.start(this)
-            }
+            ensureLinkRunning()
         }
 
         if (PaymentStop.matches(event.eventType, event.packageName)) {
@@ -143,13 +160,15 @@ class PilotAccessibilityService : AccessibilityService() {
     }
 
     private fun clear() {
+        watchdogHandler.removeCallbacksAndMessages(null)
         cursor.clear()
         lockOverlay.dismiss()
         if (current === this) current = null
     }
 
     companion object {
-        private const val WATCHDOG_CHECK_MS = 10_000L
+        private const val WATCHDOG_CHECK_MS = 3_000L
+        private const val PERIODIC_WATCHDOG_MS = 5_000L
 
         /** The connected service, or null while the owner has it turned off. */
         @Volatile var current: PilotAccessibilityService? = null

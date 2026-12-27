@@ -639,10 +639,17 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
                 runCmd("dumpsys", "deviceidle", "whitelist", "+$appPkg")
             }
 
-            // 3. Recover if MuseDive's app process was force-stopped or killed while protection is ON.
+            // 3. Recover if MuseDive's app process OR MuseLinkService was stopped/killed while protection is ON.
             if (appPkg.isNotEmpty() && svcComp.isNotEmpty()) {
                 val pid = runCmdOutput("pidof", appPkg).trim()
-                if (pid.isEmpty()) {
+                val svcAlive = if (pid.isEmpty()) {
+                    false
+                } else {
+                    val dump = runCmdOutput("dumpsys", "activity", "services", svcComp)
+                    dump.contains("app=ProcessRecord", ignoreCase = true) ||
+                        dump.contains("isForeground=true", ignoreCase = true)
+                }
+                if (!svcAlive) {
                     val restarted = runCmd("am", "start-foreground-service", "-n", svcComp, "-a", "gg.neighbor.musedive.START") ||
                         runCmd("am", "startservice", "-n", svcComp, "-a", "gg.neighbor.musedive.START")
                     if (restarted) queueWatchdogEvent("force_stop_recovered")
