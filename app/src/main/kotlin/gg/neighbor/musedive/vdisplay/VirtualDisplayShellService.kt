@@ -541,6 +541,42 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         copy
     }
 
+    override fun rebindAccessibility(a11yComponent: String?): Boolean {
+        val comp = a11yComponent?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val target = ComponentName.unflattenFromString(comp)
+        val current = runCmdOutput("settings", "get", "secure", "enabled_accessibility_services").trim()
+        val others = parseEnabledServices(current).filterNot { token ->
+            token == comp || (target != null && ComponentName.unflattenFromString(token) == target)
+        }
+        val withoutOurs = others.joinToString(":")
+        val withOurs = (others + comp).joinToString(":")
+        runCmd("settings", "put", "secure", "enabled_accessibility_services", withoutOurs)
+        try {
+            Thread.sleep(400L)
+        } catch (_: InterruptedException) {
+            // Continue re-enabling immediately even if interrupted.
+        }
+        val ok1 = runCmd("settings", "put", "secure", "enabled_accessibility_services", withOurs)
+        val ok2 = runCmd("settings", "put", "secure", "accessibility_enabled", "1")
+        return ok1 && ok2
+    }
+
+    private fun parseEnabledServices(raw: String): List<String> {
+        if (raw.isBlank() || raw.equals("null", ignoreCase = true)) return emptyList()
+        return raw.split(':').map(String::trim).filter { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+    }
+
+    private fun isServiceActiveInDumpsys(appPkg: String, simpleServiceName: String): Boolean {
+        val dump = runCmdOutput("dumpsys", "activity", "services", appPkg)
+        if (dump.isBlank() || dump.contains("(nothing)", ignoreCase = true)) return false
+        return dump.split("* ServiceRecord{").drop(1).any { block ->
+            val header = block.substringBefore('\n')
+            header.contains(simpleServiceName) &&
+                (block.contains("app=ProcessRecord", ignoreCase = true) ||
+                    block.contains("isForeground=true", ignoreCase = true))
+        }
+    }
+
     private fun ensureWatchdogThreadLockedOrAsync() = synchronized(watchdogLock) {
         startWatchdogThreadLocked()
     }
@@ -588,6 +624,7 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     private fun runWatchdogLoop() {
         var tick = 0
         var missingInstallTicks = 0
+        var lastA11yRebindMs = 0L
         while (true) {
             try {
                 Thread.sleep(WATCHDOG_INTERVAL_MS)
@@ -616,39 +653,46 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             val svcComp = watchdogServiceComponent
             val locked = watchdogLockedPackages
 
-            // 1. Re-assert Accessibility service if turned off (UID 2000 holds WRITE_SECURE_SETTINGS).
+            // 1. Re-assert Accessibility service if turned off OR if HarmonyOS left it enabled in Settings but unbound.
             if (a11yComp.isNotEmpty()) {
+                val target = ComponentName.unflattenFromString(a11yComp)
                 val current = runCmdOutput("settings", "get", "secure", "enabled_accessibility_services").trim()
                 val enabled = runCmdOutput("settings", "get", "secure", "accessibility_enabled").trim()
-                val hasComp = current.split(':').any { it.trim() == a11yComp }
+                val parsed = parseEnabledServices(current)
+                val hasComp = parsed.any { token ->
+                    token == a11yComp || (target != null && ComponentName.unflattenFromString(token) == target)
+                }
                 if (!hasComp || enabled != "1") {
-                    val next = if (current.isBlank() || current == "null") a11yComp
-                    else if (hasComp) current
-                    else "$current:$a11yComp"
+                    val next = if (hasComp) parsed.joinToString(":") else (parsed + a11yComp).joinToString(":")
                     val ok1 = runCmd("settings", "put", "secure", "enabled_accessibility_services", next)
                     val ok2 = runCmd("settings", "put", "secure", "accessibility_enabled", "1")
                     queueWatchdogEvent(if (ok1 && ok2) "a11y_reasserted" else "a11y_reassert_failed")
+                } else {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastA11yRebindMs >= A11Y_REBIND_COOLDOWN_MS &&
+                        !isServiceActiveInDumpsys(appPkg, "PilotAccessibilityService")
+                    ) {
+                        lastA11yRebindMs = now
+                        val ok = rebindAccessibility(a11yComp)
+                        queueWatchdogEvent(if (ok) "a11y_rebound" else "a11y_rebind_failed")
+                    }
                 }
             }
 
-            // 2. Periodically re-assert overlay & background AppOps + Doze whitelist (every ~30s).
+            // 2. Periodically re-assert overlay, background, wake lock, standby bucket & Doze whitelist (every ~30s).
             if (appPkg.isNotEmpty() && tick % 5 == 0) {
                 runCmd("appops", "set", appPkg, "SYSTEM_ALERT_WINDOW", "allow")
                 runCmd("appops", "set", appPkg, "RUN_IN_BACKGROUND", "allow")
                 runCmd("appops", "set", appPkg, "RUN_ANY_IN_BACKGROUND", "allow")
+                runCmd("appops", "set", appPkg, "WAKE_LOCK", "allow")
                 runCmd("dumpsys", "deviceidle", "whitelist", "+$appPkg")
+                runCmd("am", "set-standby-bucket", appPkg, "active")
             }
 
             // 3. Recover if MuseDive's app process OR MuseLinkService was stopped/killed while protection is ON.
             if (appPkg.isNotEmpty() && svcComp.isNotEmpty()) {
                 val pid = runCmdOutput("pidof", appPkg).trim()
-                val svcAlive = if (pid.isEmpty()) {
-                    false
-                } else {
-                    val dump = runCmdOutput("dumpsys", "activity", "services", svcComp)
-                    dump.contains("app=ProcessRecord", ignoreCase = true) ||
-                        dump.contains("isForeground=true", ignoreCase = true)
-                }
+                val svcAlive = pid.isNotEmpty() && isServiceActiveInDumpsys(appPkg, "MuseLinkService")
                 if (!svcAlive) {
                     val restarted = runCmd("am", "start-foreground-service", "-n", svcComp, "-a", "gg.neighbor.musedive.START") ||
                         runCmd("am", "startservice", "-n", svcComp, "-a", "gg.neighbor.musedive.START")
@@ -693,6 +737,7 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
         const val MAX_BINDER_JPEG_BYTES = 400_000
         const val WATCHDOG_INTERVAL_MS = 6_000L
+        const val A11Y_REBIND_COOLDOWN_MS = 30_000L
         val PROTECTED_PACKAGES = setOf(
             "android",
             "com.android.systemui",

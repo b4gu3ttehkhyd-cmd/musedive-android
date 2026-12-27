@@ -81,6 +81,7 @@ class AppLockController(context: Context) : AppLockActions {
     @Volatile private var currentFrontPackage: String? = null
     @Volatile private var ownerUnlockedUntilMs: Long = 0L
     @Volatile private var deviceAdminActivationUntilMs: Long = 0L
+    @Volatile private var lastA11yRebindAttemptMs: Long = 0L
     @Volatile private var lastTimeRequestMs: Long = 0L
     @Volatile private var consecutivePinFailures: Int = 0
     @Volatile private var ticksSinceFlush: Int = 0
@@ -498,6 +499,27 @@ class AppLockController(context: Context) : AppLockActions {
 
     fun onServerConnected() {
         reconcileAsync()
+        maybeRebindAccessibilityAsync()
+    }
+
+    /**
+     * Self-heals Huawei HarmonyOS "Settings ON but service unbound" state via UID 2000 without manual toggle.
+     * Rate-limited to once per 30s so it never loops.
+     */
+    fun maybeRebindAccessibilityAsync() {
+        if (isParentDevice() || !vd.isServerConnected || PilotAccessibilityService.current != null) return
+        val needsHeal = gg.neighbor.musedive.ui.SetupState.accessibilityNeedsRebind(app) ||
+            (isEnabled() && !isOwnerUnlocked())
+        if (!needsHeal) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastA11yRebindAttemptMs < A11Y_REBIND_COOLDOWN_MS) return
+        lastA11yRebindAttemptMs = now
+        val a11yComp = ComponentName(app.packageName, PilotAccessibilityService::class.java.name).flattenToShortString()
+        worker.execute {
+            if (PilotAccessibilityService.current == null && vd.isServerConnected) {
+                vd.rebindAccessibility(a11yComp)
+            }
+        }
     }
 
     fun onServerLost(reason: String) {
@@ -550,6 +572,10 @@ class AppLockController(context: Context) : AppLockActions {
         if (isParentDevice()) return
         val nowMs = System.currentTimeMillis()
         checkMidnightRollover()
+
+        if (PilotAccessibilityService.current == null && vd.isServerConnected) {
+            maybeRebindAccessibilityAsync()
+        }
 
         // Drain events from UID 2000 shell watchdog into device.health alerts.
         if (vd.isServerConnected && ticksSinceFlush % 5 == 0) {
@@ -1071,6 +1097,7 @@ class AppLockController(context: Context) : AppLockActions {
         private const val MAX_ALERTS = 30
         private const val MAX_PENDING_PUSH = 20
         private const val ALERT_PUSH_COOLDOWN_MS = 30_000L
+        private const val A11Y_REBIND_COOLDOWN_MS = 30_000L
         private const val TIME_REQUEST_COOLDOWN_MS = 60_000L
         private val CHILD_ALERT_CHAT_UUID: UUID = UUID.fromString("4d757365-4368-496c-8441-6c6572740001")
     }

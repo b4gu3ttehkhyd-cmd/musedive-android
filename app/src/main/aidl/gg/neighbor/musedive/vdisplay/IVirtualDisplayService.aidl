@@ -23,4 +23,5 @@ interface IVirtualDisplayService {
     String[] drainWatchdogEvents() = 16;
     boolean isEmbeddedServer() = 17;
     int unsuspendAll(in String[] knownPackages) = 18;
+    boolean rebindAccessibility(String a11yComponent) = 19;
 }

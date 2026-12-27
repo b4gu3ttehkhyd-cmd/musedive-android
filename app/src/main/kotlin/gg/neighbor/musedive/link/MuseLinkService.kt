@@ -127,6 +127,7 @@ class MuseLinkService : Service() {
                 app.virtualDisplay.ensureShellService()
                 if (app.prefs.backgroundDisplay.value) app.virtualDisplay.start()
                 app.appLock.reconcileAsync()
+                app.appLock.maybeRebindAccessibilityAsync()
                 followStatusInNotification()
                 ensureLink()
             }
@@ -263,6 +264,7 @@ class MuseLinkService : Service() {
         }
         if (state == LinkState.Connected) {
             app.appLock.flushPendingPushAlertsAsync()
+            app.appLock.maybeRebindAccessibilityAsync()
         } else {
             dispatcher.museGone()
         }
