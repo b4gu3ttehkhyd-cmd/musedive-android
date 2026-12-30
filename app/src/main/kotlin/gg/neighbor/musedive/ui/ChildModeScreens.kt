@@ -305,7 +305,7 @@ fun ChildHomeScreen(
                 .padding(horizontal = Space.side, vertical = Space.xl),
             verticalArrangement = Arrangement.spacedBy(Space.l),
         ) {
-            // Header with subtle Parent Unlock trigger
+            // Header with subtle Parent Unlock trigger (child can never unlock without an existing Owner PIN)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "MuseDive",
@@ -316,9 +316,33 @@ fun ChildHomeScreen(
                     text = "Parent Unlock",
                     selected = false,
                     onClick = {
-                        if (PinAuth.hasPin(app)) showUnlockPin = true else showCreatePinFirst = true
+                        if (PinAuth.hasPin(app)) {
+                            showUnlockPin = true
+                        } else if (!timeSummary.lockAll.isLocked) {
+                            showCreatePinFirst = true
+                        }
                     },
                 )
+            }
+
+            // Read-only Lock-All notice when parent locked the phone
+            if (timeSummary.lockAll.isLocked) {
+                Module {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Lamp(color = Signal.stop, lit = true, size = 10.dp)
+                        Spacer(Modifier.width(Space.s))
+                        Text("Phone Locked by Parent", style = MuseType.phase)
+                    }
+                    Text(
+                        if (timeSummary.lockAll.mode == gg.neighbor.musedive.core.command.LockAllMode.EXCEPT_CAMERA_GALLERY) {
+                            "Only Camera, Gallery, and emergency calls are available until your parent unlocks the phone."
+                        } else {
+                            "All apps are locked until your parent unlocks the phone. Emergency calls remain available."
+                        },
+                        style = MuseType.small,
+                        color = palette.ink2,
+                    )
+                }
             }
 
             // Remaining Time card

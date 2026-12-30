@@ -52,6 +52,12 @@ import gg.neighbor.musedive.core.command.AppGroup
 import gg.neighbor.musedive.core.command.AppOverrideMode
 import gg.neighbor.musedive.core.command.ChildAppEntry
 import gg.neighbor.musedive.core.command.ChildGroupUsage
+import gg.neighbor.musedive.core.command.CommandKind
+import gg.neighbor.musedive.core.command.ExtraTimeState
+import gg.neighbor.musedive.core.command.LockAllMode
+import gg.neighbor.musedive.core.command.LockSchedule
+import gg.neighbor.musedive.core.command.PendingChildCommand
+import gg.neighbor.musedive.core.command.QueueItemStatus
 import gg.neighbor.musedive.museDive
 import gg.neighbor.musedive.ui.theme.ActionRow
 import gg.neighbor.musedive.ui.theme.ContinuousShape
@@ -67,6 +73,7 @@ import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 private enum class AppFilter(val label: String) {
     ALL("All"),
@@ -76,7 +83,7 @@ private enum class AppFilter(val label: String) {
     OTHER("Other"),
 }
 
-/** Owner's Parent Mode dashboard: remote child status, alerts, live front screen, shared pools, and per-app rules. */
+/** Owner's Parent Mode dashboard: lock-all controls, offline command queue, last-seen presence, schedules, alerts, live front screen, shared pools, and per-app rules. */
 @Composable
 fun ParentScreen(onBack: () -> Unit) {
     val context = LocalContext.current
@@ -92,6 +99,16 @@ fun ParentScreen(onBack: () -> Unit) {
     val liveView by controller.liveView.collectAsState()
     val statusNote by controller.statusNote.collectAsState()
     val error by controller.error.collectAsState()
+    val pendingCommands by controller.pendingCommands.collectAsState()
+    val childLastSeenMs by controller.childLastSeenMs.collectAsState()
+
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(15_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
 
     var childLabelInput by remember(childLabelPref) { mutableStateOf(childLabelPref) }
     var search by remember { mutableStateOf("") }
@@ -99,6 +116,14 @@ fun ParentScreen(onBack: () -> Unit) {
     var editingApp by remember { mutableStateOf<ChildAppEntry?>(null) }
     var editingGroup by remember { mutableStateOf<AppGroup?>(null) }
     var showPinDialog by remember { mutableStateOf(false) }
+    var showFailedPackages by remember { mutableStateOf(false) }
+
+    val syncedSchedule = snapshot?.schedule ?: LockSchedule()
+    var schedEnabled by remember(syncedSchedule) { mutableStateOf(syncedSchedule.enabled) }
+    var schedNight by remember(syncedSchedule) { mutableStateOf(syncedSchedule.nightLockTime) }
+    var schedMorning by remember(syncedSchedule) { mutableStateOf(syncedSchedule.morningUnlockTime) }
+    var schedMode by remember(syncedSchedule) { mutableStateOf(syncedSchedule.nightLockMode) }
+    var schedError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         controller.markAlertsRead()
@@ -128,7 +153,7 @@ fun ParentScreen(onBack: () -> Unit) {
             },
             onTempUnlock = { mins ->
                 editingApp = null
-                controller.unblockApp(target.packageName, durationMin = mins)
+                controller.grantExtraTime(target.packageName, target.label, mins, durationMin = mins)
             },
             onSetLimit = { mins ->
                 editingApp = null
@@ -190,7 +215,18 @@ fun ParentScreen(onBack: () -> Unit) {
                 )
             }
 
-            // Target child + Sync bar
+            // Target child + Last Seen + Sync bar
+            val snap = snapshot
+            val activePendingCount = pendingCommands.count { it.status.isActive }
+            val lastSeenEffective = maxOf(childLastSeenMs, snap?.lastSeenMs ?: 0L, snap?.syncedAtMs ?: 0L)
+            val ageMs = if (lastSeenEffective > 0L) (nowMs - lastSeenEffective).coerceAtLeast(0L) else Long.MAX_VALUE
+            val presenceColor = when {
+                lastSeenEffective <= 0L -> Signal.socket
+                ageMs < 3L * 60_000L -> Signal.done
+                ageMs < 15L * 60_000L -> Signal.hero
+                else -> Signal.stop
+            }
+
             Module {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
@@ -206,6 +242,27 @@ fun ParentScreen(onBack: () -> Unit) {
                         selected = childLabelInput.trim() != childLabelPref,
                         onClick = { app.prefs.setParentChildLabel(childLabelInput) },
                     )
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Lamp(color = presenceColor, lit = lastSeenEffective > 0L, size = 10.dp)
+                    Spacer(Modifier.width(Space.s))
+                    val lastSeenText = if (lastSeenEffective > 0L) {
+                        "Last seen ${formatRelativeAge(ageMs)} (${formatClock(lastSeenEffective)})"
+                    } else {
+                        "Child not seen yet"
+                    }
+                    val batterySuffix = snap?.batteryPct?.let { pct ->
+                        "  •  ${pct}%${if (snap.charging == true) " ⚡" else ""}"
+                    }.orEmpty()
+                    Text(
+                        lastSeenText + batterySuffix,
+                        style = MuseType.small,
+                        color = palette.ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (activePendingCount > 0) {
+                        Text("$activePendingCount pending", style = MuseType.mono, color = Signal.hero)
+                    }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     Key(
@@ -226,8 +283,217 @@ fun ParentScreen(onBack: () -> Unit) {
                 error?.let { Text(it, style = MuseType.small, color = Signal.stop) }
             }
 
+            // One-Pass Lock-All Control Card
+            Module {
+                val lockAll = snap?.lockAll
+                val pendingLockCmd = pendingCommands.lastOrNull {
+                    it.status.isActive && it.kind in setOf(
+                        CommandKind.LOCK_ALL,
+                        CommandKind.RESTORE_NORMAL,
+                        CommandKind.NIGHT_LOCK,
+                        CommandKind.MORNING_UNLOCK,
+                    )
+                }
+                val failedLockCmd = pendingCommands.lastOrNull {
+                    it.status == QueueItemStatus.FAILED && it.kind in setOf(
+                        CommandKind.LOCK_ALL,
+                        CommandKind.RESTORE_NORMAL,
+                        CommandKind.NIGHT_LOCK,
+                        CommandKind.MORNING_UNLOCK,
+                    )
+                }
+
+                val (badgeText, badgeColor) = when {
+                    pendingLockCmd != null -> "PENDING (${pendingLockCmd.status.wire.uppercase()})" to Signal.hero
+                    lockAll != null && lockAll.isLocked && lockAll.failedCount > 0 ->
+                        "LOCKED (${lockAll.failedCount} FAILED)" to Signal.stop
+                    lockAll != null && lockAll.isLocked -> when (lockAll.mode) {
+                        LockAllMode.EXCEPT_CAMERA_GALLERY -> "LOCKED (CAMERA + GALLERY ONLY)" to Signal.stop
+                        else -> "LOCKED (ALL APPS)" to Signal.stop
+                    }
+                    failedLockCmd != null -> "FAILED" to Signal.stop
+                    else -> "NORMAL LIMITS" to Signal.done
+                }
+
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Lamp(color = badgeColor, lit = true, size = 10.dp)
+                    Spacer(Modifier.width(Space.s))
+                    Text("Phone Lock-All", style = MuseType.phase, modifier = Modifier.weight(1f))
+                    Text(badgeText, style = MuseType.mono, color = badgeColor)
+                }
+
+                if (lockAll != null && lockAll.isLocked) {
+                    val countLine = buildString {
+                        append("Blocked ${lockAll.blockedCount}/${lockAll.totalCount}")
+                        if (lockAll.failedCount > 0) append("  •  Failed ${lockAll.failedCount}")
+                        if (lockAll.appliedAtMs > 0L) append("  •  Locked at ${formatClock(lockAll.appliedAtMs)}")
+                    }
+                    Text(countLine, style = MuseType.small, color = palette.ink)
+                    if (lockAll.failedPackages.isNotEmpty()) {
+                        SmallChip(
+                            text = if (showFailedPackages) "Hide failed (${lockAll.failedPackages.size})" else "Show failed (${lockAll.failedPackages.size})",
+                            selected = showFailedPackages,
+                            onClick = { showFailedPackages = !showFailedPackages },
+                        )
+                        if (showFailedPackages) {
+                            Text(
+                                lockAll.failedPackages.joinToString(", "),
+                                style = MuseType.mono,
+                                color = Signal.stop,
+                            )
+                        }
+                    }
+                } else if (lockAll != null && lockAll.lastRestoreAtMs > 0L) {
+                    Text(
+                        "Restored ${lockAll.lastRestoreRestoredCount} apps (${lockAll.lastRestoreFailedCount} failed) at ${formatClock(lockAll.lastRestoreAtMs)} • Play Store/AppMarket kept locked.",
+                        style = MuseType.small,
+                        color = palette.ink2,
+                    )
+                } else {
+                    Text(
+                        "Suspends all child apps locally in one pass while keeping MuseDive & critical system apps safe. Restores exact previous caps & keeps Play Store/AppMarket locked.",
+                        style = MuseType.small,
+                        color = palette.ink2,
+                    )
+                }
+
+                if (pendingLockCmd != null) {
+                    val remMs = (pendingLockCmd.expiresAtMs - nowMs).coerceAtLeast(0L)
+                    Text(
+                        "Queued: ${pendingLockCmd.label}  •  Expires in ${formatDuration((remMs / 1000L).toInt())}  •  Attempts: ${pendingLockCmd.attempts}",
+                        style = MuseType.small,
+                        color = Signal.hero,
+                    )
+                } else if (failedLockCmd != null) {
+                    Text(
+                        "Last failure: ${failedLockCmd.label} — ${failedLockCmd.lastError ?: "failed"}",
+                        style = MuseType.small,
+                        color = Signal.stop,
+                    )
+                }
+
+                Key(
+                    text = "Lock all now",
+                    onClick = { controller.lockAll(LockAllMode.ALL) },
+                    modifier = Modifier.fillMaxWidth(),
+                    fill = Signal.stop,
+                )
+                Key(
+                    text = "Lock all except Camera + Gallery",
+                    onClick = { controller.lockAll(LockAllMode.EXCEPT_CAMERA_GALLERY) },
+                    modifier = Modifier.fillMaxWidth(),
+                    fill = Signal.hero,
+                )
+                Key(
+                    text = "Unlock to normal",
+                    onClick = { controller.restoreNormal() },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            // Pending Offline Command Queue Visibility
+            if (pendingCommands.isNotEmpty()) {
+                Module {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Lamp(
+                            color = if (activePendingCount > 0) Signal.hero else Signal.done,
+                            lit = true,
+                            size = 10.dp,
+                        )
+                        Spacer(Modifier.width(Space.s))
+                        Text(
+                            "Command Queue ($activePendingCount pending)",
+                            style = MuseType.phase,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (activePendingCount > 0) {
+                            SmallChip("Retry All", selected = true) { controller.retryPendingCommands() }
+                            Spacer(Modifier.width(Space.xs))
+                        }
+                        if (pendingCommands.any { !it.status.isActive }) {
+                            SmallChip("Clear Done", selected = false) { controller.clearFinishedQueueItems() }
+                        }
+                    }
+                    pendingCommands.asReversed().take(8).forEach { cmd ->
+                        QueueItemRow(
+                            item = cmd,
+                            nowMs = nowMs,
+                            onCancel = { controller.cancelPendingCommand(cmd.id) },
+                        )
+                    }
+                }
+            }
+
+            // Night-Lock / Morning-Unlock Schedule (23:30–06:00 default)
+            Module {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Night-Lock Schedule", style = MuseType.phase)
+                        Text(
+                            "Runs locally on child phone (works offline) & queues updates if offline. Default 23:30–06:00.",
+                            style = MuseType.small,
+                            color = palette.ink2,
+                        )
+                    }
+                    Switch(checked = schedEnabled, onCheckedChange = { schedEnabled = it })
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    OutlinedTextField(
+                        value = schedNight,
+                        onValueChange = { schedNight = it.take(5); schedError = null },
+                        label = { Text("Night lock (HH:mm)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = schedMorning,
+                        onValueChange = { schedMorning = it.take(5); schedError = null },
+                        label = { Text("Morning unlock") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                ) {
+                    SmallChip("Lock all", schedMode == LockAllMode.ALL) { schedMode = LockAllMode.ALL }
+                    SmallChip("Except Camera + Gallery", schedMode == LockAllMode.EXCEPT_CAMERA_GALLERY) {
+                        schedMode = LockAllMode.EXCEPT_CAMERA_GALLERY
+                    }
+                }
+                schedError?.let { Text(it, style = MuseType.small, color = Signal.stop) }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                    Key(
+                        text = "Save Schedule",
+                        onClick = {
+                            if (LockSchedule.parseTimeMinutes(schedNight) == null || LockSchedule.parseTimeMinutes(schedMorning) == null) {
+                                schedError = "Enter valid 24h times like 23:30 and 06:00."
+                            } else {
+                                controller.setLockSchedule(
+                                    syncedSchedule.copy(
+                                        enabled = schedEnabled,
+                                        nightLockTime = schedNight.trim(),
+                                        morningUnlockTime = schedMorning.trim(),
+                                        nightLockMode = schedMode,
+                                    ),
+                                )
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        fill = Signal.hero,
+                    )
+                }
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                ) {
+                    SmallChip("Queue Night Lock", false) { controller.lockAll(schedMode, source = "schedule") }
+                    SmallChip("Queue Morning Unlock", false) { controller.restoreNormal(source = "schedule") }
+                }
+            }
+
             // Child Health & Protection Status
-            val snap = snapshot
             Module {
                 Text("Child Status", style = MuseType.phase)
                 if (snap == null) {
@@ -246,7 +512,7 @@ fun ParentScreen(onBack: () -> Unit) {
                     }
                     StatusRow(
                         name = "Enforcement",
-                        ok = snap.enabled && snap.enforcement == "shizuku_suspend",
+                        ok = (snap.enabled || snap.lockAll.isLocked) && snap.enforcement == "shizuku_suspend",
                         value = enforcementLabel,
                         onOff = enforcementLabel,
                     )
@@ -269,6 +535,26 @@ fun ParentScreen(onBack: () -> Unit) {
                         ok = snap.deviceAdminActive,
                         value = if (snap.deviceAdminActive) "On" else "Off",
                         onOff = if (snap.deviceAdminActive) "On" else "Off",
+                    )
+                    val sleepOk = snap.wifiLockHeld == true && snap.batteryOptIgnored == true
+                    val sleepLabel = when {
+                        snap.wifiLockHeld == true && snap.batteryOptIgnored == true -> "Keepalive Ready"
+                        snap.wifiLockHeld == true -> "Wi-Fi Lock On (Check Battery Opt)"
+                        snap.batteryOptIgnored == true -> "Battery Exempt"
+                        else -> "Check Battery Settings"
+                    }
+                    StatusRow(
+                        name = "Sleep online guard",
+                        ok = sleepOk,
+                        value = sleepLabel,
+                        onOff = sleepLabel,
+                    )
+                    val usageLabel = if (snap.usageSource == "usage_stats") "System UsageStats" else "A11y Fallback"
+                    StatusRow(
+                        name = "Usage counting",
+                        ok = snap.usageSource == "usage_stats",
+                        value = usageLabel,
+                        onOff = usageLabel,
                     )
                     val currentDisplay = when {
                         !snap.currentAppLabel.isNullOrBlank() && !snap.currentApp.isNullOrBlank() ->
@@ -338,20 +624,14 @@ fun ParentScreen(onBack: () -> Unit) {
                             )
                             if (parsedReq != null) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
-                                    SmallChip("Approve +${parsedReq.minutes}m", selected = true) {
-                                        when (parsedReq.targetKey) {
-                                            "group:games" -> {
-                                                val base = snap.gamesGroup.limitMinutes ?: 0
-                                                controller.setGroupLimit(AppGroup.GAMES, base + parsedReq.minutes)
-                                            }
-                                            "group:social" -> {
-                                                val base = snap.socialGroup.limitMinutes ?: 0
-                                                controller.setGroupLimit(AppGroup.SOCIAL, base + parsedReq.minutes)
-                                            }
-                                            else -> {
-                                                controller.unblockApp(parsedReq.targetKey, durationMin = parsedReq.minutes)
-                                            }
+                                    // Today-only extra-time grant (does NOT permanently raise saved daily caps; queued if offline).
+                                    SmallChip("Approve +${parsedReq.minutes}m (Today)", selected = true) {
+                                        val targetLabel = when (parsedReq.targetKey) {
+                                            ExtraTimeState.TARGET_GAMES -> "Games"
+                                            ExtraTimeState.TARGET_SOCIAL -> "Social Media"
+                                            else -> parsedReq.targetKey
                                         }
+                                        controller.grantExtraTime(parsedReq.targetKey, targetLabel, parsedReq.minutes)
                                     }
                                     SmallChip("Dismiss", selected = false) {
                                         controller.clearChildAlerts()
@@ -415,26 +695,30 @@ fun ParentScreen(onBack: () -> Unit) {
                 }
             }
 
-            // Shared Daily Pools (Games & Social)
+            // Shared Daily Pools (Games & Social) + Today-Only Extra Time Queue
             if (snap != null) {
                 Module {
                     Text("Shared Group Limits", style = MuseType.phase)
                     Text(
-                        "New installs auto-join Games or Social. Everything else is unlimited by default (YouTube 20m/day).",
+                        "New installs auto-join Games or Social. Extra time bonuses apply today only and reset at midnight.",
                         style = MuseType.small,
                         color = palette.ink2,
                     )
                     GroupPoolRow(
                         title = "Games Pool",
                         usage = snap.gamesGroup,
+                        todayBonusMin = snap.extraTime.groupBonusMinutes(AppGroup.GAMES),
                         onEdit = { editingGroup = AppGroup.GAMES },
                         onQuickSet = { mins -> controller.setGroupLimit(AppGroup.GAMES, mins) },
+                        onGrantExtra = { mins -> controller.grantExtraTime(ExtraTimeState.TARGET_GAMES, "Games", mins) },
                     )
                     GroupPoolRow(
                         title = "Social Pool",
                         usage = snap.socialGroup,
+                        todayBonusMin = snap.extraTime.groupBonusMinutes(AppGroup.SOCIAL),
                         onEdit = { editingGroup = AppGroup.SOCIAL },
                         onQuickSet = { mins -> controller.setGroupLimit(AppGroup.SOCIAL, mins) },
+                        onGrantExtra = { mins -> controller.grantExtraTime(ExtraTimeState.TARGET_SOCIAL, "Social", mins) },
                     )
                 }
 
@@ -496,17 +780,70 @@ fun ParentScreen(onBack: () -> Unit) {
 }
 
 @Composable
+private fun QueueItemRow(
+    item: PendingChildCommand,
+    nowMs: Long,
+    onCancel: () -> Unit,
+) {
+    val palette = LocalPalette.current
+    val statusColor = when (item.status) {
+        QueueItemStatus.PENDING, QueueItemStatus.DELIVERING -> Signal.hero
+        QueueItemStatus.APPLIED -> Signal.done
+        QueueItemStatus.FAILED, QueueItemStatus.EXPIRED -> Signal.stop
+        QueueItemStatus.CANCELLED -> palette.ink2
+    }
+    val subLine = buildString {
+        append(item.status.wire.uppercase())
+        if (item.attempts > 0) append(" • ${item.attempts} try")
+        if (item.status.isActive && item.expiresAtMs > 0L) {
+            val remSec = ((item.expiresAtMs - nowMs).coerceAtLeast(0L) / 1000L).toInt()
+            append(" • exp ${formatDuration(remSec)}")
+        }
+        item.resultSummary?.let { append(" • $it") }
+        item.lastError?.takeIf { item.status != QueueItemStatus.APPLIED }?.let { append(" • ${it.take(80)}") }
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(palette.paper, ContinuousShape(8.dp))
+            .padding(Space.s),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(item.label, style = MuseType.note, color = palette.ink)
+            Text(subLine, style = MuseType.small, color = statusColor)
+        }
+        if (item.status.isActive) {
+            Spacer(Modifier.width(Space.xs))
+            SmallChip("Cancel", selected = false, onClick = onCancel)
+        }
+    }
+}
+
+private fun formatRelativeAge(ageMs: Long): String {
+    val sec = (ageMs / 1000L).coerceAtLeast(0L)
+    return when {
+        sec < 60L -> "just now"
+        sec < 3600L -> "${sec / 60L}m ago"
+        sec < 86400L -> "${sec / 3600L}h ${(sec % 3600L) / 60L}m ago"
+        else -> "${sec / 86400L}d ago"
+    }
+}
+
+@Composable
 private fun GroupPoolRow(
     title: String,
     usage: ChildGroupUsage,
+    todayBonusMin: Int,
     onEdit: () -> Unit,
     onQuickSet: (Int?) -> Unit,
+    onGrantExtra: (Int) -> Unit,
 ) {
     val palette = LocalPalette.current
     val limitText = when (val m = usage.limitMinutes) {
         null -> "Unlimited"
         0 -> "Blocked (0m)"
-        else -> "${m}m/day"
+        else -> if (todayBonusMin > 0) "${m}m (+${todayBonusMin}m today)" else "${m}m/day"
     }
     Column(
         Modifier
@@ -529,6 +866,14 @@ private fun GroupPoolRow(
             SmallChip("90m", usage.limitMinutes == 90) { onQuickSet(90) }
             SmallChip("Unlimited", usage.limitMinutes == null) { onQuickSet(null) }
             SmallChip("Custom…", false, onEdit)
+        }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+        ) {
+            SmallChip("+15m Today", false) { onGrantExtra(15) }
+            SmallChip("+30m Today", false) { onGrantExtra(30) }
+            SmallChip("+60m Today", false) { onGrantExtra(60) }
         }
     }
 }

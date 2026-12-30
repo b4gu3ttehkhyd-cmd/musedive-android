@@ -6,17 +6,22 @@ package gg.neighbor.musedive.link
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import gg.neighbor.musedive.AppStatus
 import gg.neighbor.musedive.BuildConfig
 import gg.neighbor.musedive.a11y.AccessibilityPhone
 import gg.neighbor.musedive.a11y.AndroidClock
+import gg.neighbor.musedive.applock.LockScheduleManager
 import gg.neighbor.musedive.core.command.OwnerPolicy
 import gg.neighbor.musedive.core.command.PhoneDispatcher
 import gg.neighbor.musedive.core.link.DefaultNetwork
@@ -42,7 +47,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Holds the gadget link to the owner's Muse while the owner has pressed Start: the connection with
- * reconnection, the command dispatcher and the working/finished notifications.
+ * reconnection, the command dispatcher, child sleep keepalive (WifiLock + Doze wakeup pings), and notifications.
  */
 class MuseLinkService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -52,6 +57,8 @@ class MuseLinkService : Service() {
     @Volatile private var connection: GadgetConnection? = null
     private var linkJob: Job? = null
     private var notificationJob: Job? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var screenReceiverRegistered = false
     private val defaultNetwork = DefaultNetwork()
     private val network = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -59,6 +66,22 @@ class MuseLinkService : Service() {
             else connection?.reconnectNow()
         }
     }
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent?) {
+            if (app.appLock.isParentDevice()) return
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    app.appLock.onScreenStateChanged(interactive = false)
+                    LockScheduleManager.scheduleKeepalivePing(this@MuseLinkService)
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    app.appLock.onScreenStateChanged(interactive = true)
+                }
+            }
+        }
+    }
+
+    val isWifiLockHeld: Boolean get() = wifiLock?.isHeld == true
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -76,6 +99,7 @@ class MuseLinkService : Service() {
             uploadTo = ::uploadTo,
         )
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
+        registerScreenReceiver()
         scope.launch {
             combine(app.prefs.policy, app.prefs.agreed) { policy, agreed -> policy.paused || !agreed }
                 .distinctUntilChanged()
@@ -124,6 +148,14 @@ class MuseLinkService : Service() {
                 }
                 if (app.prefs.policy.value.paused) app.prefs.setPaused(false)
                 app.prefs.shouldRun = true
+                if (!app.appLock.isParentDevice()) {
+                    acquireChildWifiLock()
+                    LockScheduleManager.scheduleKeepalivePing(this)
+                    LockScheduleManager.syncScheduleAlarms(this, app.appLock.currentLockSchedule(), isParentDevice = false)
+                } else {
+                    releaseChildWifiLock()
+                    LockScheduleManager.cancelKeepalivePing(this)
+                }
                 app.virtualDisplay.ensureShellService()
                 if (app.prefs.backgroundDisplay.value) app.virtualDisplay.start()
                 app.appLock.reconcileAsync()
@@ -172,6 +204,12 @@ class MuseLinkService : Service() {
         app.appLock.flushUsageNow()
         instance = null
         running.value = false
+        releaseChildWifiLock()
+        LockScheduleManager.cancelKeepalivePing(this)
+        if (screenReceiverRegistered) {
+            runCatching { unregisterReceiver(screenReceiver) }
+            screenReceiverRegistered = false
+        }
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network) }
         app.virtualDisplay.stop()
         dispatcher.stopAll()
@@ -180,6 +218,71 @@ class MuseLinkService : Service() {
         getSystemService(NotificationManager::class.java).cancel(Notifications.ID_WORK)
         super.onDestroy()
     }
+
+    /** Called every ~4 min during Doze/sleep to keep the Noise WebSocket alive and trigger any pending sync/schedules. */
+    fun onSleepKeepalivePing() {
+        if (app.appLock.isParentDevice()) return
+        acquireChildWifiLock()
+        val conn = connection
+        if (conn == null || conn.session?.isRegistered != true) {
+            ensureLink()
+            conn?.reconnectNow()
+        } else {
+            app.appLock.flushPendingPushAlertsAsync()
+            app.appLock.sendDeviceOnlineBeaconAsync(force = false)
+        }
+        app.appLock.checkScheduleCatchUpAsync()
+        app.appLock.maybeRebindAccessibilityAsync()
+    }
+
+    private fun registerScreenReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(screenReceiver, filter)
+            }
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun acquireChildWifiLock() {
+        if (app.appLock.isParentDevice()) return
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(WifiManager::class.java) ?: return
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "musedive:child_online").apply { setReferenceCounted(false) }
+            }
+            if (wifiLock?.isHeld != true) wifiLock?.acquire()
+        }
+    }
+
+    private fun releaseChildWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+    }
+
+    private fun acquireBriefWakeLock(tag: String, timeoutMs: Long): PowerManager.WakeLock? = runCatching {
+        val pm = getSystemService(PowerManager::class.java) ?: return null
+        pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag).apply {
+            setReferenceCounted(false)
+            acquire(timeoutMs)
+        }
+    }.getOrNull()
 
     /** Starts the link again with a newly imported pairing. */
     fun restartLink() {
@@ -238,7 +341,14 @@ class MuseLinkService : Service() {
                 http = OkHttpMuseHttp(),
                 sockets = OkHttpSockets(),
                 appVersion = BuildConfig.VERSION_NAME,
-                onInvoke = dispatcher::handle,
+                onInvoke = { command, params ->
+                    val wl = if (command == "phone.app_lock") acquireBriefWakeLock("musedive:app_lock", 35_000L) else null
+                    try {
+                        dispatcher.handle(command, params)
+                    } finally {
+                        runCatching { if (wl?.isHeld == true) wl.release() }
+                    }
+                },
                 onState = ::onLinkState,
                 onRecordChanged = app.pairing::save,
             )
@@ -263,8 +373,13 @@ class MuseLinkService : Service() {
             else -> AppStatus.Link.Connecting
         }
         if (state == LinkState.Connected) {
-            app.appLock.flushPendingPushAlertsAsync()
-            app.appLock.maybeRebindAccessibilityAsync()
+            if (app.appLock.isParentDevice()) {
+                app.parentSync.onParentLinkConnected()
+            } else {
+                app.appLock.flushPendingPushAlertsAsync()
+                app.appLock.sendDeviceOnlineBeaconAsync(force = true)
+                app.appLock.maybeRebindAccessibilityAsync()
+            }
         } else {
             dispatcher.museGone()
         }

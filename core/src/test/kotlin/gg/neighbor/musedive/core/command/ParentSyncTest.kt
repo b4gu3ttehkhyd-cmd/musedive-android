@@ -89,4 +89,38 @@ class ParentSyncTest {
         assertTrue("set_limit" in action)
         assertTrue("com.google.android.youtube" in action)
     }
+
+    @Test
+    fun roundTripLockAllScheduleExtraTimeAndOnlineBeacon() {
+        val original = ChildSnapshot(
+            childName = "Maeline's Mate 40 Pro",
+            syncedAtMs = 10_000L,
+            lastSeenMs = 10_500L,
+            lockAll = LockAllState(
+                active = true,
+                mode = LockAllMode.EXCEPT_CAMERA_GALLERY,
+                appliedAtMs = 9_000L,
+                blockedCount = 47,
+                totalCount = 48,
+                failedCount = 1,
+                failedPackages = listOf("com.example.fail"),
+                source = "manual",
+                requestId = "r1",
+            ),
+            schedule = LockSchedule(enabled = true, nightLockTime = "23:30", morningUnlockTime = "06:00"),
+            extraTime = ExtraTimeState("2026-12-29", mapOf(ExtraTimeState.TARGET_GAMES to 15)),
+            batteryPct = 82,
+            charging = true,
+            batteryOptIgnored = true,
+            wifiLockHeld = true,
+            usageSource = "usage_stats",
+        )
+        val decoded = ParentSyncJson.decodeSnapshot(ParentSyncJson.encodeSnapshot(original), null)
+        assertNotNull(decoded)
+        assertEquals(original, decoded)
+
+        val beacon = ChildRelayPrompt.deviceOnline(10_500L, "except_camera_gallery", 82, true)
+        assertTrue("action=\"child_online\"" in beacon)
+        assertTrue("battery_pct=82" in beacon)
+    }
 }

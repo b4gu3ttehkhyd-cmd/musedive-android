@@ -8,10 +8,15 @@ import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.view.inputmethod.InputMethodManager
 import gg.neighbor.musedive.a11y.AppLauncher
 import gg.neighbor.musedive.a11y.PilotAccessibilityService
 import gg.neighbor.musedive.core.command.AppGroup
@@ -25,9 +30,17 @@ import gg.neighbor.musedive.core.command.AppLockPolicy
 import gg.neighbor.musedive.core.command.AppLockRule
 import gg.neighbor.musedive.core.command.AppOverrideMode
 import gg.neighbor.musedive.core.command.ChildRelayPrompt
+import gg.neighbor.musedive.core.command.ExtraTimeState
 import gg.neighbor.musedive.core.command.InstalledAppMeta
+import gg.neighbor.musedive.core.command.LockAllJson
+import gg.neighbor.musedive.core.command.LockAllMode
+import gg.neighbor.musedive.core.command.LockAllPackages
+import gg.neighbor.musedive.core.command.LockAllPolicySnapshot
+import gg.neighbor.musedive.core.command.LockAllState
+import gg.neighbor.musedive.core.command.LockSchedule
 import gg.neighbor.musedive.core.command.OwnerPinCrypto
 import gg.neighbor.musedive.core.command.Params
+import gg.neighbor.musedive.core.command.UsageEventsFold
 import gg.neighbor.musedive.core.link.LinkResult
 import gg.neighbor.musedive.core.link.ParentRelayTurn
 import gg.neighbor.musedive.link.MuseLinkService
@@ -54,7 +67,8 @@ import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Child app-lock engine: auto-groups Games & Social with shared daily pools, YouTube 20 min/day default,
- * new-install auto-join, embedded Shizuku `pm suspend` + Accessibility overlay fallback, UID 2000 watchdog
+ * one-pass lock_all / restore_normal with exact cap snapshotting, local night-lock/morning-unlock schedule,
+ * today-only extra time, embedded Shizuku batch `pm suspend` + Accessibility overlay fallback, UID 2000 watchdog
  * coordination, Owner PIN maintenance window & clean removal, and tamper alerts in `device.health`.
  */
 class AppLockController(context: Context) : AppLockActions {
@@ -66,17 +80,23 @@ class AppLockController(context: Context) : AppLockActions {
     private val worker = Executors.newSingleThreadExecutor()
     private val relayScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val flushingAlerts = AtomicBoolean(false)
+    private val sendingOnlineBeacon = AtomicBoolean(false)
     private val lock = Any()
 
     private var policy: AppLockPolicy
+    private var lockAllState: LockAllState = LockAllState()
+    private var lockSchedule: LockSchedule = LockSchedule()
+    private var extraTime: ExtraTimeState = ExtraTimeState()
     private var usageDate: String
     private val usageByPackage = linkedMapOf<String, Int>()
     private val usageBaselineByPackage = linkedMapOf<String, Int>()
+    private val usageFloorByPackage = linkedMapOf<String, Int>()
     private val suspendedPackages = linkedSetOf<String>()
     private val pendingUnsuspend = linkedSetOf<String>()
     private val overlayBlockedPackages = linkedSetOf<String>()
     private val alerts = ArrayDeque<AppLockAlert>()
     private val pendingPushAlerts = ArrayDeque<AppLockAlert>()
+    private val appliedRequestIds = ArrayDeque<String>()
     private val lastPushMsByCode = hashMapOf<String, Long>()
 
     @Volatile private var currentFrontPackage: String? = null
@@ -85,11 +105,20 @@ class AppLockController(context: Context) : AppLockActions {
     @Volatile private var lastA11yRebindAttemptMs: Long = 0L
     @Volatile private var lastUsageStatsSyncMs: Long = 0L
     @Volatile private var usageStatsActive: Boolean = false
+    @Volatile private var usageAccessWasGranted: Boolean = false
+    @Volatile private var lastScreenOffMs: Long = 0L
+    @Volatile private var lastScreenOnMs: Long = 0L
+    @Volatile private var clockAnchorWallMs: Long = System.currentTimeMillis()
+    @Volatile private var clockAnchorElapsedMs: Long = SystemClock.elapsedRealtime()
+    @Volatile private var lastOnlineBeaconMs: Long = 0L
+    @Volatile private var lastScheduleCheckMs: Long = 0L
     @Volatile private var lastTimeRequestMs: Long = 0L
     @Volatile private var consecutivePinFailures: Int = 0
     @Volatile private var ticksSinceFlush: Int = 0
     @Volatile private var cachedInstalled: List<InstalledAppMeta> = emptyList()
     @Volatile private var cachedInstalledAtMs: Long = 0L
+    @Volatile private var cachedCameraGallery: Set<String> = emptySet()
+    @Volatile private var cachedCameraGalleryAtMs: Long = 0L
 
     init {
         policy = runCatching {
@@ -98,7 +127,26 @@ class AppLockController(context: Context) : AppLockActions {
             else AppLockJson.decodePolicy(Json.parseToJsonElement(raw).jsonObject)
         }.getOrElse { AppLockPolicy() }
 
-        usageDate = prefs.loadAppLockUsageDate() ?: todayStr()
+        lockAllState = runCatching {
+            val raw = prefs.loadLockAllStateJson()
+            if (raw.isNullOrBlank()) LockAllState()
+            else LockAllJson.decodeLockAllState(Json.parseToJsonElement(raw))
+        }.getOrElse { LockAllState() }
+
+        lockSchedule = runCatching {
+            val raw = prefs.loadLockScheduleJson()
+            if (raw.isNullOrBlank()) LockSchedule()
+            else LockAllJson.decodeSchedule(Json.parseToJsonElement(raw))
+        }.getOrElse { LockSchedule() }
+
+        val today = todayStr()
+        extraTime = runCatching {
+            val raw = prefs.loadExtraTimeJson()
+            if (raw.isNullOrBlank()) ExtraTimeState(date = today)
+            else LockAllJson.decodeExtraTime(Json.parseToJsonElement(raw)).forDate(today)
+        }.getOrElse { ExtraTimeState(date = today) }
+
+        usageDate = prefs.loadAppLockUsageDate() ?: today
         runCatching {
             val rawUsage = prefs.loadAppLockUsageJson()
             if (!rawUsage.isNullOrBlank()) {
@@ -108,7 +156,7 @@ class AppLockController(context: Context) : AppLockActions {
                 }
             }
         }
-        if (usageDate == todayStr()) {
+        if (usageDate == today) {
             runCatching {
                 val rawBase = prefs.loadAppLockUsageBaselineJson()
                 if (!rawBase.isNullOrBlank()) {
@@ -118,9 +166,22 @@ class AppLockController(context: Context) : AppLockActions {
                     }
                 }
             }
+            runCatching {
+                val rawFloor = prefs.loadUsageFloorJson()
+                if (!rawFloor.isNullOrBlank()) {
+                    val obj = Json.parseToJsonElement(rawFloor).jsonObject
+                    for ((k, v) in obj) {
+                        v.jsonPrimitive.intOrNull?.let { if (it > 0) usageFloorByPackage[k] = it }
+                    }
+                }
+            }
+            if (usageFloorByPackage.isEmpty() && usageByPackage.isNotEmpty()) {
+                usageFloorByPackage.putAll(usageByPackage)
+            }
         }
         suspendedPackages += prefs.loadSuspendedPackages()
         pendingUnsuspend += prefs.loadPendingUnsuspend()
+        prefs.loadAppliedRequestIds().takeLast(MAX_APPLIED_REQS).forEach(appliedRequestIds::addLast)
         runCatching {
             val rawAlerts = prefs.loadAppLockAlertsJson()
             if (!rawAlerts.isNullOrBlank()) {
@@ -133,20 +194,34 @@ class AppLockController(context: Context) : AppLockActions {
                 AppLockJson.decodeAlerts(Json.parseToJsonElement(rawPending)).takeLast(MAX_PENDING_PUSH).forEach(pendingPushAlerts::addLast)
             }
         }
+        usageAccessWasGranted = hasUsageStatsPermission()
+        if (!isParentDevice()) {
+            LockScheduleManager.syncScheduleAlarms(app, lockSchedule, isParentDevice = false)
+        }
     }
 
     fun isParentDevice(): Boolean =
         prefs.parentMode.value || prefs.deviceRole.value == gg.neighbor.musedive.AppPrefs.DeviceRole.PARENT
 
-    fun isEnabled(): Boolean = !isParentDevice() && synchronized(lock) { policy.enabled }
+    fun isEnabled(): Boolean = !isParentDevice() && synchronized(lock) { policy.enabled || lockAllState.isLocked }
+
+    fun currentLockAllState(): LockAllState = synchronized(lock) { lockAllState }
+
+    fun currentLockSchedule(): LockSchedule = synchronized(lock) { lockSchedule }
 
     fun shouldHideFromRecents(): Boolean =
         prefs.isChildRole() && !isParentDevice() && synchronized(lock) { policy.hideFromRecents }
 
     fun hasSuspendedPackages(): Boolean = synchronized(lock) { suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty() }
 
-    /** Immediately stops watchdog, clears local counters/overlays, and unsuspends any local apps when entering Parent Mode. */
+    /** Immediately stops watchdog, cancels schedules, clears lock-all/overlays, and unsuspends any local apps when entering Parent Mode. */
     fun onSwitchedToParentMode() {
+        synchronized(lock) {
+            lockAllState = LockAllState()
+            persistLockAllLocked()
+        }
+        LockScheduleManager.cancelScheduleAlarms(app)
+        LockScheduleManager.cancelKeepalivePing(app)
         reconcileAsync()
     }
 
@@ -220,6 +295,7 @@ class AppLockController(context: Context) : AppLockActions {
 
     data class ChildTimeSummary(
         val enabled: Boolean,
+        val lockAll: LockAllState,
         val pools: List<ChildTimeItem>,
         val limitedApps: List<ChildTimeItem>,
         val requestTargets: List<ChildTimeItem>,
@@ -230,23 +306,27 @@ class AppLockController(context: Context) : AppLockActions {
         val installed = scanInstalledApps(force = false)
         val detected = installed.associate { it.packageName to it.detectedGroup }
         val labels = installed.associate { it.packageName to it.label }
+        val today = todayStr()
         return synchronized(lock) {
+            val activeExtra = extraTime.forDate(today)
             val gamesUsed = AppLockEvaluator.groupUsedSeconds(AppGroup.GAMES, usageByPackage, detected, policy)
             val socialUsed = AppLockEvaluator.groupUsedSeconds(AppGroup.SOCIAL, usageByPackage, detected, policy)
+            val gamesLimit = policy.gamesLimitMinutes?.let { it + activeExtra.groupBonusMinutes(AppGroup.GAMES) }
+            val socialLimit = policy.socialLimitMinutes?.let { it + activeExtra.groupBonusMinutes(AppGroup.SOCIAL) }
             val gamesItem = ChildTimeItem(
-                key = "group:games",
+                key = ExtraTimeState.TARGET_GAMES,
                 label = "Games",
                 usedSec = gamesUsed,
-                limitMin = policy.gamesLimitMinutes,
-                blocked = policy.gamesLimitMinutes == 0,
+                limitMin = gamesLimit,
+                blocked = gamesLimit == 0,
                 isGroup = true,
             )
             val socialItem = ChildTimeItem(
-                key = "group:social",
+                key = ExtraTimeState.TARGET_SOCIAL,
                 label = "Social Media",
                 usedSec = socialUsed,
-                limitMin = policy.socialLimitMinutes,
-                blocked = policy.socialLimitMinutes == 0,
+                limitMin = socialLimit,
+                blocked = socialLimit == 0,
                 isGroup = true,
             )
             val pools = listOf(gamesItem, socialItem)
@@ -258,12 +338,13 @@ class AppLockController(context: Context) : AppLockActions {
                 val used = usageByPackage[pkg] ?: 0
                 when (rule.mode) {
                     AppOverrideMode.LIMIT -> {
+                        val effLimit = rule.dailyLimitMinutes?.let { it + activeExtra.packageBonusMinutes(pkg) }
                         limited += ChildTimeItem(
                             key = pkg,
                             label = appLabel,
                             usedSec = used,
-                            limitMin = rule.dailyLimitMinutes,
-                            blocked = (rule.dailyLimitMinutes ?: 0) <= 0,
+                            limitMin = effLimit,
+                            blocked = (effLimit ?: 0) <= 0,
                             isGroup = false,
                         )
                     }
@@ -283,7 +364,8 @@ class AppLockController(context: Context) : AppLockActions {
             val sortedLimited = limited.sortedBy { it.label.lowercase() }
             val sortedBlocked = blocked.sortedBy { it.label.lowercase() }.take(12)
             ChildTimeSummary(
-                enabled = policy.enabled,
+                enabled = policy.enabled || lockAllState.isLocked,
+                lockAll = lockAllState,
                 pools = pools,
                 limitedApps = sortedLimited,
                 requestTargets = pools + sortedLimited + sortedBlocked,
@@ -506,6 +588,7 @@ class AppLockController(context: Context) : AppLockActions {
 
     private fun isPushWorthyAlert(code: String): Boolean =
         code.startsWith("tamper_attempt") ||
+            code.startsWith("suspend_reasserted") ||
             code == "accessibility_disabled" ||
             code == "device_admin_disabled" ||
             code == "shizuku_server_died" ||
@@ -513,7 +596,179 @@ class AppLockController(context: Context) : AppLockActions {
             code == "recents_swiped" ||
             code == "force_stop_recovered" ||
             code == "a11y_reasserted" ||
-            code == "a11y_reassert_failed"
+            code == "a11y_reassert_failed" ||
+            code == "a11y_rebound" ||
+            code == "a11y_rebind_failed" ||
+            code == "reboot_needs_adb" ||
+            code == "usage_access_revoked" ||
+            code == "clock_changed" ||
+            code == "lock_all_bypass_attempt"
+
+    fun sendDeviceOnlineBeaconAsync(force: Boolean) {
+        if (isParentDevice()) return
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val cooldown = if (force) ONLINE_BEACON_MIN_MS else ONLINE_BEACON_PERIODIC_MS
+        if (nowElapsed - lastOnlineBeaconMs < cooldown) return
+        if (!sendingOnlineBeacon.compareAndSet(false, true)) return
+        relayScope.launch {
+            try {
+                val svc = MuseLinkService.instance ?: return@launch
+                val nowMs = System.currentTimeMillis()
+                val (batteryPct, charging) = readBatteryInfo()
+                val compactStatus = buildStatusJson(compact = true).toString()
+                val modeWire = synchronized(lock) { lockAllState.mode.wire }
+                val prompt = ChildRelayPrompt.deviceOnline(
+                    epochMs = nowMs,
+                    lockMode = modeWire,
+                    batteryPct = batteryPct,
+                    charging = charging,
+                    statusJson = compactStatus,
+                )
+                val outcome = svc.sendParentRelay(
+                    chatId = CHILD_ALERT_CHAT_UUID,
+                    message = prompt,
+                    isSatisfied = { false },
+                    onReply = {},
+                )
+                if (outcome is ParentRelayTurn.Outcome.Completed) {
+                    lastOnlineBeaconMs = SystemClock.elapsedRealtime()
+                }
+            } finally {
+                sendingOnlineBeacon.set(false)
+            }
+        }
+    }
+
+    fun onScreenStateChanged(interactive: Boolean) {
+        if (isParentDevice()) return
+        val now = System.currentTimeMillis()
+        if (interactive) {
+            lastScreenOnMs = now
+        } else {
+            lastScreenOffMs = now
+            flushUsageNow()
+        }
+    }
+
+    fun onBootCompleted() {
+        if (isParentDevice()) return
+        clockAnchorWallMs = System.currentTimeMillis()
+        clockAnchorElapsedMs = SystemClock.elapsedRealtime()
+        recordAlert(
+            "reboot_needs_adb",
+            "Phone rebooted: lock state persisted & already-suspended apps stay suspended; run ADB start command to re-enable embedded server.",
+        )
+        worker.execute {
+            if (isParentDevice()) return@execute
+            val sched = synchronized(lock) { lockSchedule }
+            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
+            checkScheduleCatchUpNow()
+            reconcileNow()
+        }
+    }
+
+    fun onSystemClockChanged(actionName: String) {
+        if (isParentDevice()) return
+        val wallNow = System.currentTimeMillis()
+        val elapsedNow = SystemClock.elapsedRealtime()
+        val expectedWall = clockAnchorWallMs + (elapsedNow - clockAnchorElapsedMs)
+        val driftMs = kotlin.math.abs(wallNow - expectedWall)
+        clockAnchorWallMs = wallNow
+        clockAnchorElapsedMs = elapsedNow
+        if (driftMs > CLOCK_TAMPER_THRESHOLD_MS && !isOwnerUnlocked()) {
+            val driftMin = driftMs / 60_000L
+            recordAlert(
+                "tamper_attempt:clock_changed",
+                "System clock/timezone changed ($actionName, jump ~${driftMin}m) without Owner PIN.",
+            )
+        }
+        worker.execute {
+            if (isParentDevice()) return@execute
+            val sched = synchronized(lock) { lockSchedule }
+            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
+            checkScheduleCatchUpNow()
+        }
+    }
+
+    fun onScheduledNightLockAlarm() {
+        if (isParentDevice()) return
+        worker.execute {
+            if (isParentDevice()) return@execute
+            val sched = synchronized(lock) { lockSchedule }
+            if (!sched.enabled) return@execute
+            val nowMs = System.currentTimeMillis()
+            val cycleDate = sched.activeNightCycleDate(nowMs) ?: todayStr()
+            if (sched.lastTriggeredNightDate == cycleDate && synchronized(lock) { lockAllState.isLocked }) {
+                LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
+                return@execute
+            }
+            val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
+            applyLockAllInternal(mode = mode, source = "schedule", requestId = "sched-night-$cycleDate")
+            synchronized(lock) {
+                lockSchedule = lockSchedule.copy(lastTriggeredNightDate = cycleDate)
+                persistScheduleLocked()
+            }
+            LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false)
+            sendDeviceOnlineBeaconAsync(force = true)
+        }
+    }
+
+    fun onScheduledMorningUnlockAlarm() {
+        if (isParentDevice()) return
+        worker.execute {
+            if (isParentDevice()) return@execute
+            val sched = synchronized(lock) { lockSchedule }
+            if (!sched.enabled) return@execute
+            val today = todayStr()
+            if (sched.lastTriggeredMorningDate == today && synchronized(lock) { !lockAllState.isLocked }) {
+                LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
+                return@execute
+            }
+            if (synchronized(lock) { lockAllState.isLocked }) {
+                restoreNormalInternal(source = "schedule", requestId = "sched-morning-$today")
+            }
+            synchronized(lock) {
+                lockSchedule = lockSchedule.copy(lastTriggeredMorningDate = today)
+                persistScheduleLocked()
+            }
+            LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false)
+            sendDeviceOnlineBeaconAsync(force = true)
+        }
+    }
+
+    fun checkScheduleCatchUpAsync() {
+        if (isParentDevice()) return
+        worker.execute { checkScheduleCatchUpNow() }
+    }
+
+    private fun checkScheduleCatchUpNow() {
+        if (isParentDevice()) return
+        val sched = synchronized(lock) { lockSchedule }
+        if (!sched.enabled) return
+        val nowMs = System.currentTimeMillis()
+        val activeCycle = sched.activeNightCycleDate(nowMs)
+        if (activeCycle != null) {
+            if (sched.lastTriggeredNightDate != activeCycle) {
+                val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
+                applyLockAllInternal(mode = mode, source = "schedule", requestId = "sched-night-$activeCycle")
+                synchronized(lock) {
+                    lockSchedule = lockSchedule.copy(lastTriggeredNightDate = activeCycle)
+                    persistScheduleLocked()
+                }
+            }
+        } else {
+            val today = todayStr()
+            val curState = synchronized(lock) { lockAllState }
+            if (curState.isLocked && curState.source == "schedule" && sched.lastTriggeredMorningDate != today) {
+                restoreNormalInternal(source = "schedule", requestId = "sched-morning-$today")
+                synchronized(lock) {
+                    lockSchedule = lockSchedule.copy(lastTriggeredMorningDate = today)
+                    persistScheduleLocked()
+                }
+            }
+        }
+        LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false)
+    }
 
     fun onServerConnected() {
         reconcileAsync()
@@ -529,7 +784,7 @@ class AppLockController(context: Context) : AppLockActions {
         val needsHeal = gg.neighbor.musedive.ui.SetupState.accessibilityNeedsRebind(app) ||
             (isEnabled() && !isOwnerUnlocked())
         if (!needsHeal) return
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
         if (now - lastA11yRebindAttemptMs < A11Y_REBIND_COOLDOWN_MS) return
         lastA11yRebindAttemptMs = now
         val a11yComp = ComponentName(app.packageName, PilotAccessibilityService::class.java.name).flattenToShortString()
@@ -547,15 +802,29 @@ class AppLockController(context: Context) : AppLockActions {
 
     fun onPackageInstalled(packageName: String) {
         if (isParentDevice() || packageName == app.packageName) return
-        cachedInstalledAtMs = 0L // Force refresh of installed app list.
+        cachedInstalledAtMs = 0L
+        cachedCameraGalleryAtMs = 0L
         worker.execute {
             if (isParentDevice()) return@execute
             val installed = scanInstalledApps(force = true)
             val meta = installed.firstOrNull { it.packageName == packageName }
             val detected = meta?.detectedGroup ?: classifyInstalledPackage(packageName)
+            val camGallery = cameraGalleryAllowlist()
+            val today = todayStr()
             val decision = synchronized(lock) {
                 val detectedMap = installed.associate { it.packageName to it.detectedGroup } + (packageName to detected)
-                AppLockEvaluator.evaluate(packageName, detected, policy, usageByPackage, detectedMap, System.currentTimeMillis(), protectedPackages())
+                AppLockEvaluator.evaluate(
+                    packageName = packageName,
+                    detectedGroup = detected,
+                    policy = policy,
+                    usageByPackage = usageByPackage,
+                    detectedGroups = detectedMap,
+                    nowMs = System.currentTimeMillis(),
+                    protectedPackages = protectedPackages(),
+                    lockAll = lockAllState,
+                    cameraGalleryAllowlist = camGallery,
+                    extraTime = extraTime.forDate(today),
+                )
             }
             if (decision.locked) {
                 enforceLockOnPackage(packageName)
@@ -576,7 +845,9 @@ class AppLockController(context: Context) : AppLockActions {
             synchronized(lock) { overlayBlockedPackages.remove(packageName) }
             return null
         }
-        // Try OS suspend asynchronously if server is connected; immediately return decision for overlay fallback.
+        if (decision.reason?.startsWith("lock_all") == true && !isOwnerUnlocked()) {
+            recordAlert("lock_all_bypass_attempt", "Attempted to open ${labelFor(packageName)} while phone is locked.")
+        }
         if (vd.isServerConnected) {
             worker.execute { enforceLockOnPackage(packageName) }
         } else {
@@ -585,18 +856,43 @@ class AppLockController(context: Context) : AppLockActions {
         return decision
     }
 
-    /** Called every ~1 second by MuseLinkService to track usage, roll midnight, and drain UID 2000 watchdog events. */
+    /** Called every ~1 second by MuseLinkService to track usage, roll midnight, check schedules, and drain UID 2000 watchdog events. */
     fun tickOneSecond() {
         if (isParentDevice()) return
         val nowMs = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
         checkMidnightRollover()
+
+        // Detect silent clock jump even if ACTION_TIME_CHANGED wasn't delivered.
+        val expectedWall = clockAnchorWallMs + (nowElapsed - clockAnchorElapsedMs)
+        if (kotlin.math.abs(nowMs - expectedWall) > CLOCK_TAMPER_THRESHOLD_MS) {
+            onSystemClockChanged("clock_drift")
+        } else {
+            clockAnchorWallMs = nowMs
+            clockAnchorElapsedMs = nowElapsed
+        }
+
+        // Detect Usage Access revocation tamper.
+        val usageNowGranted = hasUsageStatsPermission()
+        if (usageAccessWasGranted && !usageNowGranted && !isOwnerUnlocked()) {
+            recordAlert("tamper_attempt:usage_access_revoked", "Usage Access permission was revoked without Owner PIN.")
+            if (vd.isServerConnected) syncWatchdogAsync()
+        }
+        usageAccessWasGranted = usageNowGranted
 
         if (PilotAccessibilityService.current == null && vd.isServerConnected) {
             maybeRebindAccessibilityAsync()
         }
 
+        // Schedule catch-up every 30s in case an OEM delayed an AlarmManager trigger.
+        if (nowElapsed - lastScheduleCheckMs >= SCHEDULE_CHECK_INTERVAL_MS) {
+            lastScheduleCheckMs = nowElapsed
+            if (synchronized(lock) { lockSchedule.enabled }) {
+                checkScheduleCatchUpAsync()
+            }
+        }
+
         // Authoritative sync from Android UsageStatsManager every ~10s so limits fire even across Accessibility gaps.
-        val nowElapsed = android.os.SystemClock.elapsedRealtime()
         if (nowElapsed - lastUsageStatsSyncMs >= USAGE_STATS_SYNC_INTERVAL_MS) {
             lastUsageStatsSyncMs = nowElapsed
             worker.execute {
@@ -635,10 +931,16 @@ class AppLockController(context: Context) : AppLockActions {
         val screenActive = pm?.isInteractive == true && km?.isKeyguardLocked != true
         val front = currentFrontPackage
         if (screenActive && !front.isNullOrBlank() && front != app.packageName && front !in protectedPackages()) {
+            val camGallery = cameraGalleryAllowlist()
+            val today = todayStr()
             val newlyLocked: AppLockDecision? = synchronized(lock) {
-                if (isParentDevice() || !policy.enabled) return@synchronized null
+                if (isParentDevice() || (!policy.enabled && !lockAllState.isLocked)) return@synchronized null
                 val prev = usageByPackage[front] ?: 0
-                usageByPackage[front] = prev + 1
+                val next = prev + 1
+                usageByPackage[front] = next
+                if (next > (usageFloorByPackage[front] ?: 0)) {
+                    usageFloorByPackage[front] = next
+                }
                 ticksSinceFlush++
                 if (ticksSinceFlush >= 15) {
                     ticksSinceFlush = 0
@@ -646,7 +948,18 @@ class AppLockController(context: Context) : AppLockActions {
                 }
                 val detected = installedMap()
                 val det = detected[front] ?: AppLockClassifier.classify(front, -1)
-                val dec = AppLockEvaluator.evaluate(front, det, policy, usageByPackage, detected, nowMs, protectedPackages())
+                val dec = AppLockEvaluator.evaluate(
+                    packageName = front,
+                    detectedGroup = det,
+                    policy = policy,
+                    usageByPackage = usageByPackage,
+                    detectedGroups = detected,
+                    nowMs = nowMs,
+                    protectedPackages = protectedPackages(),
+                    lockAll = lockAllState,
+                    cameraGalleryAllowlist = camGallery,
+                    extraTime = extraTime.forDate(today),
+                )
                 if (dec.locked) dec else null
             }
             if (newlyLocked != null) {
@@ -656,7 +969,11 @@ class AppLockController(context: Context) : AppLockActions {
                     } else {
                         setOf(front)
                     }
-                    for (pkg in lockedNow) enforceLockOnPackage(pkg)
+                    if (vd.isServerConnected && lockedNow.size > 1) {
+                        suspendBatchAndTrack(lockedNow)
+                    } else {
+                        for (pkg in lockedNow) enforceLockOnPackage(pkg)
+                    }
                     syncWatchdogLockedOrAsync()
                 }
                 if (!vd.isServerConnected) {
@@ -679,6 +996,9 @@ class AppLockController(context: Context) : AppLockActions {
         scanInstalledApps(force = false).firstOrNull { it.packageName == packageName }?.label ?: packageName
 
     fun reasonLabel(decision: AppLockDecision): String = when {
+        decision.reason == "lock_all:${LockAllMode.EXCEPT_CAMERA_GALLERY.wire}" ->
+            "Phone locked by parent (only Camera & Gallery allowed)."
+        decision.reason?.startsWith("lock_all") == true -> "Phone locked by parent."
         decision.reason == "blocked_by_owner" -> "Blocked by owner."
         decision.isGroupLimit -> "${decision.group.wire.replaceFirstChar(Char::uppercase)} shared daily limit (${decision.limitMinutes} min) reached."
         decision.limitMinutes != null -> "Daily limit (${decision.limitMinutes} min) reached."
@@ -689,6 +1009,7 @@ class AppLockController(context: Context) : AppLockActions {
         val action = params.string("action")?.trim()?.lowercase()
             ?: return@withContext LinkResult.error("phone.app_lock requires action")
 
+        // Hard safety invariant: Parent devices must NEVER lock themselves or enforce local limits.
         if (isParentDevice()) {
             return@withContext when (action) {
                 "status" -> LinkResult.ok(buildStatusJson(extra = mapOf("parent_mode" to JsonPrimitive(true))))
@@ -705,6 +1026,12 @@ class AppLockController(context: Context) : AppLockActions {
                 }
                 else -> LinkResult.error("parent_mode_device: this device is in Parent Mode and does not enforce local app limits.")
             }
+        }
+
+        // Reject expired queued commands cleanly before doing any work.
+        val expiresAtMs = params.long("expires_at_ms")
+        if (expiresAtMs != null && expiresAtMs > 0L && System.currentTimeMillis() > expiresAtMs) {
+            return@withContext LinkResult.error("command_expired: command expired before delivery")
         }
 
         when (action) {
@@ -724,6 +1051,125 @@ class AppLockController(context: Context) : AppLockActions {
             "list_apps" -> {
                 val cat = params.string("category")?.trim()?.lowercase() ?: "games_social"
                 LinkResult.ok(buildAppsListJson(onlyGamesSocial = cat != "all"))
+            }
+            "lock_all" -> {
+                val rawMode = params.string("mode") ?: "all"
+                val mode = LockAllMode.parse(rawMode)
+                if (mode == LockAllMode.NONE) {
+                    return@withContext LinkResult.error("mode must be all or except_camera_gallery")
+                }
+                val reqId = params.string("request_id")?.trim()?.takeIf { it.isNotEmpty() }
+                val source = params.string("source")?.trim()?.takeIf { it.isNotEmpty() } ?: "manual"
+                val state = applyLockAllInternal(mode = mode, source = source, requestId = reqId)
+                LinkResult.ok(
+                    buildStatusJson(
+                        extra = mapOf(
+                            "mode" to JsonPrimitive(state.mode.wire),
+                            "blocked" to JsonPrimitive(state.blockedCount),
+                            "total" to JsonPrimitive(state.totalCount),
+                            "failed" to JsonPrimitive(state.failedCount),
+                            "failed_packages" to JsonArray(state.failedPackages.map(::JsonPrimitive)),
+                            "applied_at_ms" to JsonPrimitive(state.appliedAtMs),
+                        ),
+                    ),
+                )
+            }
+            "restore_normal" -> {
+                val reqId = params.string("request_id")?.trim()?.takeIf { it.isNotEmpty() }
+                val source = params.string("source")?.trim()?.takeIf { it.isNotEmpty() } ?: "manual"
+                val res = restoreNormalInternal(source = source, requestId = reqId)
+                LinkResult.ok(
+                    buildStatusJson(
+                        extra = mapOf(
+                            "restored" to JsonPrimitive(res.restored),
+                            "still_locked" to JsonPrimitive(res.stillLocked),
+                            "failed" to JsonPrimitive(res.failed),
+                            "failed_packages" to JsonArray(res.failedPackages.map(::JsonPrimitive)),
+                            "restored_at_ms" to JsonPrimitive(res.restoredAtMs),
+                        ),
+                    ),
+                )
+            }
+            "grant_extra_time" -> {
+                val reqId = params.string("request_id")?.trim()?.takeIf { it.isNotEmpty() }
+                if (reqId != null && hasAppliedRequest(reqId)) {
+                    return@withContext LinkResult.ok(buildStatusJson(extra = mapOf("idempotent_replay" to JsonPrimitive(true))))
+                }
+                val minutes = params.int("minutes")?.takeIf { it > 0 }?.coerceAtMost(240)
+                    ?: return@withContext LinkResult.error("minutes (> 0) is required")
+                val rawTarget = params.string("target")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: resolveTargetPackage(params)
+                    ?: return@withContext LinkResult.error("target, package, or name is required")
+                val normalizedTarget = when (rawTarget.lowercase()) {
+                    "games", "group:games" -> ExtraTimeState.TARGET_GAMES
+                    "social", "social_media", "group:social" -> ExtraTimeState.TARGET_SOCIAL
+                    else -> rawTarget
+                }
+                val today = todayStr()
+                val durMin = params.int("duration_min")?.takeIf { it > 0 }
+                synchronized(lock) {
+                    if (normalizedTarget == ExtraTimeState.TARGET_GAMES || normalizedTarget == ExtraTimeState.TARGET_SOCIAL) {
+                        extraTime = extraTime.addBonus(today, normalizedTarget, minutes)
+                        persistExtraTimeLocked()
+                    } else {
+                        val rule = policy.rules[normalizedTarget]
+                        if (rule?.mode == AppOverrideMode.BLOCK || durMin != null) {
+                            val unlockMin = (durMin ?: minutes).coerceIn(1, 240)
+                            val until = System.currentTimeMillis() + unlockMin * 60_000L
+                            val current = rule ?: AppLockRule(normalizedTarget)
+                            val updated = current.copy(tempUnlockUntilMs = until)
+                            policy = policy.copy(rules = policy.rules.toMutableMap().apply { put(normalizedTarget, updated) })
+                            mirrorPolicyIntoSnapshotLocked()
+                            persistPolicyLocked()
+                        } else {
+                            extraTime = extraTime.addBonus(today, normalizedTarget, minutes)
+                            persistExtraTimeLocked()
+                        }
+                    }
+                    reqId?.let(::recordAppliedRequestLocked)
+                }
+                reconcileNow()
+                LinkResult.ok(
+                    buildStatusJson(
+                        extra = mapOf(
+                            "target" to JsonPrimitive(normalizedTarget),
+                            "minutes" to JsonPrimitive(minutes),
+                        ),
+                    ),
+                )
+            }
+            "set_schedule" -> {
+                val enabled = params.flag("enabled")
+                val nightTime = params.string("night_lock_time")?.trim()?.takeIf { it.isNotEmpty() }
+                val morningTime = params.string("morning_unlock_time")?.trim()?.takeIf { it.isNotEmpty() }
+                if (nightTime != null && LockSchedule.parseTimeMinutes(nightTime) == null) {
+                    return@withContext LinkResult.error("invalid night_lock_time (expected HH:mm)")
+                }
+                if (morningTime != null && LockSchedule.parseTimeMinutes(morningTime) == null) {
+                    return@withContext LinkResult.error("invalid morning_unlock_time (expected HH:mm)")
+                }
+                val rawMode = params.string("mode")
+                val parsedMode = if (rawMode != null) {
+                    LockAllMode.parse(rawMode).takeIf { it != LockAllMode.NONE }
+                        ?: return@withContext LinkResult.error("schedule mode must be all or except_camera_gallery")
+                } else null
+                val daysStr = params.string("days")
+                val parsedDays = daysStr?.split(',')?.mapNotNull { it.trim().toIntOrNull()?.takeIf { d -> d in 1..7 } }?.toSet()
+                    ?.takeIf { it.isNotEmpty() }
+                val updated = synchronized(lock) {
+                    lockSchedule = lockSchedule.copy(
+                        enabled = enabled ?: lockSchedule.enabled,
+                        nightLockTime = nightTime ?: lockSchedule.nightLockTime,
+                        morningUnlockTime = morningTime ?: lockSchedule.morningUnlockTime,
+                        nightLockMode = parsedMode ?: lockSchedule.nightLockMode,
+                        daysOfWeek = parsedDays ?: lockSchedule.daysOfWeek,
+                    )
+                    persistScheduleLocked()
+                    lockSchedule
+                }
+                LockScheduleManager.syncScheduleAlarms(app, updated, isParentDevice = false)
+                if (updated.enabled) checkScheduleCatchUpNow()
+                LinkResult.ok(buildStatusJson())
             }
             "block" -> {
                 val pkg = resolveTargetPackage(params) ?: return@withContext LinkResult.error("package or name is required")
@@ -777,6 +1223,7 @@ class AppLockController(context: Context) : AppLockActions {
                         AppGroup.SOCIAL -> policy.copy(socialLimitMinutes = limit)
                         AppGroup.UNGROUPED -> policy
                     }
+                    mirrorPolicyIntoSnapshotLocked()
                     persistPolicyLocked()
                 }
                 reconcileNow()
@@ -796,11 +1243,18 @@ class AppLockController(context: Context) : AppLockActions {
                 val pm = app.getSystemService(PowerManager::class.java)
                 val km = app.getSystemService(KeyguardManager::class.java)
                 val screenActive = pm?.isInteractive == true && km?.isKeyguardLocked != true
-                val sysSnap = UsageStatsReader.readTodayForegroundSeconds(app, System.currentTimeMillis(), screenActive)
+                val sysSnap = UsageStatsReader.readTodayForegroundSeconds(
+                    app,
+                    System.currentTimeMillis(),
+                    screenActive,
+                    lastScreenOffMs,
+                    lastScreenOnMs,
+                )
                 synchronized(lock) {
                     if (all) {
                         usageByPackage.clear()
                         usageBaselineByPackage.clear()
+                        usageFloorByPackage.clear()
                         if (sysSnap.granted) {
                             for ((pkg, sec) in sysSnap.secondsByPackage) {
                                 if (sec > 0) usageBaselineByPackage[pkg] = sec
@@ -809,6 +1263,7 @@ class AppLockController(context: Context) : AppLockActions {
                     } else {
                         val pkg = resolveTargetPackage(params) ?: return@withContext LinkResult.error("specify package/name or all=true")
                         usageByPackage.remove(pkg)
+                        usageFloorByPackage.remove(pkg)
                         if (sysSnap.granted) {
                             val curSys = sysSnap.secondsByPackage[pkg] ?: 0
                             if (curSys > 0) usageBaselineByPackage[pkg] = curSys else usageBaselineByPackage.remove(pkg)
@@ -823,6 +1278,7 @@ class AppLockController(context: Context) : AppLockActions {
                 val enabled = params.flag("enabled") ?: return@withContext LinkResult.error("enabled boolean is required")
                 synchronized(lock) {
                     policy = policy.copy(enabled = enabled)
+                    mirrorPolicyIntoSnapshotLocked()
                     persistPolicyLocked()
                 }
                 reconcileNow()
@@ -860,6 +1316,228 @@ class AppLockController(context: Context) : AppLockActions {
         }
     }
 
+    private data class RestoreResult(
+        val restored: Int,
+        val stillLocked: Int,
+        val failed: Int,
+        val failedPackages: List<String>,
+        val restoredAtMs: Long,
+    )
+
+    private fun applyLockAllInternal(mode: LockAllMode, source: String, requestId: String?): LockAllState {
+        if (isParentDevice()) return LockAllState()
+        val nowMs = System.currentTimeMillis()
+        if (requestId != null && hasAppliedRequest(requestId)) {
+            return synchronized(lock) { lockAllState }
+        }
+
+        // Capture exact pre-lock caps snapshot ONCE before locking; preserve original snapshot when switching modes.
+        synchronized(lock) {
+            val existingSnap = if (lockAllState.isLocked && lockAllState.snapshot != null) {
+                lockAllState.snapshot
+            } else {
+                LockAllPolicySnapshot(
+                    enabled = policy.enabled,
+                    gamesLimitMinutes = policy.gamesLimitMinutes,
+                    socialLimitMinutes = policy.socialLimitMinutes,
+                    rules = policy.rules.toMap(),
+                    capturedAtMs = nowMs,
+                )
+            }
+            lockAllState = lockAllState.copy(
+                active = true,
+                mode = mode,
+                appliedAtMs = nowMs,
+                source = source,
+                requestId = requestId,
+                snapshot = existingSnap,
+            )
+            persistLockAllLocked()
+        }
+
+        val candidates = enumerateLockableCandidates()
+        val protected = protectedPackages()
+        val camGallery = cameraGalleryAllowlist()
+        val targets = LockAllPackages.selectLockAllTargets(candidates, mode, protected, camGallery)
+
+        // If switching from ALL -> EXCEPT_CAMERA_GALLERY, unsuspend Camera + Gallery right away.
+        val toUnsuspendForMode = if (mode == LockAllMode.EXCEPT_CAMERA_GALLERY) {
+            synchronized(lock) { suspendedPackages.filter { it in camGallery && it !in LockAllPackages.APP_STORE_PACKAGES } }
+        } else {
+            emptyList()
+        }
+
+        val failedPkgs: List<String>
+        if (vd.isServerConnected) {
+            if (toUnsuspendForMode.isNotEmpty()) {
+                val unsFailed = vd.unsuspendPackagesBatch(toUnsuspendForMode)
+                synchronized(lock) {
+                    for (pkg in toUnsuspendForMode) {
+                        if (pkg !in unsFailed) {
+                            suspendedPackages.remove(pkg)
+                            pendingUnsuspend.remove(pkg)
+                            overlayBlockedPackages.remove(pkg)
+                        }
+                    }
+                }
+            }
+            val failedSet = vd.suspendPackagesBatch(targets)
+            failedPkgs = failedSet.toList().sorted()
+            synchronized(lock) {
+                for (pkg in targets) {
+                    if (pkg in failedSet) {
+                        overlayBlockedPackages += pkg
+                    } else {
+                        suspendedPackages += pkg
+                        pendingUnsuspend.remove(pkg)
+                        overlayBlockedPackages.remove(pkg)
+                    }
+                }
+                persistSuspensionStateLocked()
+            }
+        } else {
+            // UID 2000 server offline: enforce immediately via Accessibility overlay fallback & report as overlay-blocked.
+            synchronized(lock) {
+                overlayBlockedPackages.clear()
+                overlayBlockedPackages += (targets - suspendedPackages)
+                persistSuspensionStateLocked()
+            }
+            failedPkgs = (targets - suspendedPackages).sorted()
+        }
+
+        val blockedCount = (targets.size - failedPkgs.size).coerceAtLeast(0)
+        val finalState = synchronized(lock) {
+            lockAllState = lockAllState.copy(
+                active = true,
+                mode = mode,
+                appliedAtMs = nowMs,
+                blockedCount = blockedCount,
+                totalCount = targets.size,
+                failedCount = failedPkgs.size,
+                failedPackages = failedPkgs.take(30),
+                source = source,
+                requestId = requestId,
+            )
+            requestId?.let(::recordAppliedRequestLocked)
+            persistLockAllLocked()
+            lockAllState
+        }
+        syncWatchdogLockedOrAsync()
+
+        // If a locked app is currently in front without UID 2000 suspension, bounce it immediately via overlay.
+        val front = currentFrontPackage
+        if (!vd.isServerConnected && front != null && front in targets) {
+            val dec = evaluatePackage(front)
+            if (dec.locked) {
+                PilotAccessibilityService.current?.enforceOverlayBlock(front, labelFor(front), reasonLabel(dec))
+            }
+        }
+        return finalState
+    }
+
+    private fun restoreNormalInternal(source: String, requestId: String?): RestoreResult {
+        if (isParentDevice()) return RestoreResult(0, 0, 0, emptyList(), System.currentTimeMillis())
+        val nowMs = System.currentTimeMillis()
+        if (requestId != null && hasAppliedRequest(requestId)) {
+            val st = synchronized(lock) { lockAllState }
+            return RestoreResult(
+                restored = st.lastRestoreRestoredCount,
+                stillLocked = synchronized(lock) { suspendedPackages.size },
+                failed = st.lastRestoreFailedCount,
+                failedPackages = emptyList(),
+                restoredAtMs = st.lastRestoreAtMs,
+            )
+        }
+
+        val installedSet = enumerateLockableCandidates().toSet()
+        synchronized(lock) {
+            policy = LockAllPackages.restorePolicyFromSnapshot(
+                snapshot = lockAllState.snapshot,
+                fallbackPolicy = policy,
+                installedPackages = installedSet,
+            )
+            lockAllState = lockAllState.copy(
+                active = false,
+                mode = LockAllMode.NONE,
+                snapshot = null,
+                failedCount = 0,
+                failedPackages = emptyList(),
+                source = source,
+                requestId = requestId,
+            )
+            persistPolicyLocked()
+            persistLockAllLocked()
+        }
+
+        syncUsageFromSystem(force = true)
+        val desiredLocked = computeAllLockedPackages()
+        val toUnsuspend: List<String>
+        val toSuspend: List<String>
+        synchronized(lock) {
+            // Never unsuspend Play Store / AppMarket or anything that should remain locked under normal caps.
+            toUnsuspend = ((suspendedPackages + pendingUnsuspend) - desiredLocked - LockAllPackages.APP_STORE_PACKAGES).toList()
+            toSuspend = desiredLocked.filter { it !in suspendedPackages }
+        }
+
+        val failedList: List<String>
+        val restoredCount: Int
+        if (vd.isServerConnected) {
+            val unsFailed = vd.unsuspendPackagesBatch(toUnsuspend)
+            val susFailed = vd.suspendPackagesBatch(toSuspend)
+            failedList = unsFailed.toList().sorted()
+            restoredCount = (toUnsuspend.size - unsFailed.size).coerceAtLeast(0)
+            synchronized(lock) {
+                for (pkg in toUnsuspend) {
+                    if (pkg in unsFailed) {
+                        pendingUnsuspend += pkg
+                    } else {
+                        suspendedPackages.remove(pkg)
+                        pendingUnsuspend.remove(pkg)
+                        overlayBlockedPackages.remove(pkg)
+                    }
+                }
+                for (pkg in toSuspend) {
+                    if (pkg in susFailed) {
+                        overlayBlockedPackages += pkg
+                    } else {
+                        suspendedPackages += pkg
+                        pendingUnsuspend.remove(pkg)
+                        overlayBlockedPackages.remove(pkg)
+                    }
+                }
+                overlayBlockedPackages.retainAll(desiredLocked)
+                persistSuspensionStateLocked()
+            }
+        } else {
+            failedList = toUnsuspend.sorted()
+            restoredCount = 0
+            synchronized(lock) {
+                pendingUnsuspend += toUnsuspend
+                overlayBlockedPackages.clear()
+                overlayBlockedPackages += (desiredLocked - suspendedPackages)
+                persistSuspensionStateLocked()
+            }
+        }
+
+        synchronized(lock) {
+            lockAllState = lockAllState.copy(
+                lastRestoreAtMs = nowMs,
+                lastRestoreRestoredCount = restoredCount,
+                lastRestoreFailedCount = failedList.size,
+            )
+            requestId?.let(::recordAppliedRequestLocked)
+            persistLockAllLocked()
+        }
+        syncWatchdogLockedOrAsync()
+        return RestoreResult(
+            restored = restoredCount,
+            stillLocked = desiredLocked.size,
+            failed = failedList.size,
+            failedPackages = failedList.take(30),
+            restoredAtMs = nowMs,
+        )
+    }
+
     override fun appLockHealthJson(): JsonObject? =
         if (prefs.parentMode.value) null else buildStatusJson(compact = true)
 
@@ -872,6 +1550,9 @@ class AppLockController(context: Context) : AppLockActions {
         val serverConnected = vd.isServerConnected
         val a11yOn = PilotAccessibilityService.current != null
         val usageGranted = hasUsageStatsPermission()
+        val (batteryPct, charging) = readBatteryInfo()
+        val batteryOptIgnored = isIgnoringBatteryOptimizations()
+        val wifiLockHeld = MuseLinkService.instance?.isWifiLockHeld == true
         val enforcement = when {
             !isEnabled() -> "off"
             serverConnected -> "shizuku_suspend"
@@ -884,7 +1565,9 @@ class AppLockController(context: Context) : AppLockActions {
             else -> "dead_needs_adb"
         }
         val detected = installedMap()
+        val today = todayStr()
         return synchronized(lock) {
+            val activeExtra = extraTime.forDate(today)
             val gamesUsed = AppLockEvaluator.groupUsedSeconds(AppGroup.GAMES, usageByPackage, detected, policy)
             val socialUsed = AppLockEvaluator.groupUsedSeconds(AppGroup.SOCIAL, usageByPackage, detected, policy)
             val map = linkedMapOf<String, JsonElement>(
@@ -897,15 +1580,23 @@ class AppLockController(context: Context) : AppLockActions {
                 "owner_pin_set" to JsonPrimitive(!policy.ownerPinHash.isNullOrBlank()),
                 "hide_from_recents" to JsonPrimitive(policy.hideFromRecents),
                 "date" to JsonPrimitive(usageDate),
+                "last_seen_ms" to JsonPrimitive(System.currentTimeMillis()),
+                "battery_opt_ignored" to JsonPrimitive(batteryOptIgnored),
+                "wifi_lock_held" to JsonPrimitive(wifiLockHeld),
                 "current_app" to (currentFrontPackage?.let(::JsonPrimitive) ?: JsonNull),
                 "adb_start_command" to JsonPrimitive(vd.adbStartCommand),
+                "lock_all" to LockAllJson.encodeLockAllState(lockAllState, includeSnapshot = false),
+                "schedule" to LockAllJson.encodeSchedule(lockSchedule),
+                "extra_time" to LockAllJson.encodeExtraTime(activeExtra),
                 "groups" to buildJsonObject {
                     put("games", buildJsonObject {
                         put("limit_min", policy.gamesLimitMinutes?.let(::JsonPrimitive) ?: JsonNull)
+                        put("bonus_min", JsonPrimitive(activeExtra.groupBonusMinutes(AppGroup.GAMES)))
                         put("used_sec", JsonPrimitive(gamesUsed))
                     })
                     put("social", buildJsonObject {
                         put("limit_min", policy.socialLimitMinutes?.let(::JsonPrimitive) ?: JsonNull)
+                        put("bonus_min", JsonPrimitive(activeExtra.groupBonusMinutes(AppGroup.SOCIAL)))
                         put("used_sec", JsonPrimitive(socialUsed))
                     })
                 },
@@ -914,6 +1605,8 @@ class AppLockController(context: Context) : AppLockActions {
                 "pending_unsuspend" to JsonArray(pendingUnsuspend.map(::JsonPrimitive)),
                 "alerts" to AppLockJson.encodeAlerts(alerts.toList()),
             )
+            batteryPct?.let { map["battery_pct"] = JsonPrimitive(it) }
+            charging?.let { map["charging"] = JsonPrimitive(it) }
             if (!compact) {
                 map["usage_sec"] = JsonObject(usageByPackage.mapValues { JsonPrimitive(it.value) })
                 map["rules"] = AppLockJson.encodePolicy(policy)["rules"]!!
@@ -929,13 +1622,27 @@ class AppLockController(context: Context) : AppLockActions {
         val detected = installed.associate { it.packageName to it.detectedGroup }
         val nowMs = System.currentTimeMillis()
         val protected = protectedPackages()
+        val camGallery = cameraGalleryAllowlist()
+        val today = todayStr()
         val rows = synchronized(lock) {
+            val activeExtra = extraTime.forDate(today)
             installed.mapNotNull { meta ->
                 if (meta.packageName in protected) return@mapNotNull null
                 val effGroup = AppLockEvaluator.effectiveGroup(meta.packageName, meta.detectedGroup, policy)
                 val rule = policy.rules[meta.packageName]
                 if (onlyGamesSocial && effGroup == AppGroup.UNGROUPED && rule == null) return@mapNotNull null
-                val dec = AppLockEvaluator.evaluate(meta.packageName, meta.detectedGroup, policy, usageByPackage, detected, nowMs, protected)
+                val dec = AppLockEvaluator.evaluate(
+                    packageName = meta.packageName,
+                    detectedGroup = meta.detectedGroup,
+                    policy = policy,
+                    usageByPackage = usageByPackage,
+                    detectedGroups = detected,
+                    nowMs = nowMs,
+                    protectedPackages = protected,
+                    lockAll = lockAllState,
+                    cameraGalleryAllowlist = camGallery,
+                    extraTime = activeExtra,
+                )
                 buildJsonObject {
                     put("package", JsonPrimitive(meta.packageName))
                     put("label", JsonPrimitive(meta.label))
@@ -957,18 +1664,24 @@ class AppLockController(context: Context) : AppLockActions {
 
     /**
      * Authoritatively reconciles `usageByPackage` from Android's `UsageStatsManager` daily event stream
-     * (minus any parent `reset_usage` baseline for today). Returns true when system UsageStats is active.
+     * (minus any parent `reset_usage` baseline for today, and guarded by a same-day monotonic floor).
      */
     private fun syncUsageFromSystem(force: Boolean): Boolean {
         if (isParentDevice()) return false
-        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val nowElapsed = SystemClock.elapsedRealtime()
         if (!force && usageStatsActive && nowElapsed - lastUsageStatsSyncMs < USAGE_STATS_SYNC_INTERVAL_MS) {
             return true
         }
         val pm = app.getSystemService(PowerManager::class.java)
         val km = app.getSystemService(KeyguardManager::class.java)
         val screenActive = pm?.isInteractive == true && km?.isKeyguardLocked != true
-        val snap = UsageStatsReader.readTodayForegroundSeconds(app, System.currentTimeMillis(), screenActive)
+        val snap = UsageStatsReader.readTodayForegroundSeconds(
+            context = app,
+            nowMs = System.currentTimeMillis(),
+            screenInteractive = screenActive,
+            lastScreenOffMs = lastScreenOffMs,
+            lastScreenOnMs = lastScreenOnMs,
+        )
         usageStatsActive = snap.granted
         if (!snap.granted) return false
 
@@ -985,13 +1698,22 @@ class AppLockController(context: Context) : AppLockActions {
                 usageDate = today
                 usageByPackage.clear()
                 usageBaselineByPackage.clear()
+                usageFloorByPackage.clear()
+                extraTime = extraTime.forDate(today)
+                persistExtraTimeLocked()
             }
+            val reconciled = UsageEventsFold.applyBaselineAndFloor(
+                systemSeconds = snap.secondsByPackage,
+                baselineByPackage = usageBaselineByPackage,
+                monotonicFloorByPackage = usageFloorByPackage,
+                ignoredPackages = protected + app.packageName,
+            )
             usageByPackage.clear()
-            for ((pkg, sysSec) in snap.secondsByPackage) {
-                if (pkg == app.packageName || pkg in protected) continue
-                val base = usageBaselineByPackage[pkg] ?: 0
-                val eff = (sysSec - base).coerceAtLeast(0)
-                if (eff > 0) usageByPackage[pkg] = eff
+            usageByPackage.putAll(reconciled)
+            for ((pkg, sec) in reconciled) {
+                if (sec > (usageFloorByPackage[pkg] ?: 0)) {
+                    usageFloorByPackage[pkg] = sec
+                }
             }
             persistUsageLocked()
         }
@@ -1004,9 +1726,10 @@ class AppLockController(context: Context) : AppLockActions {
             synchronized(lock) {
                 toUnsuspend = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
                 overlayBlockedPackages.clear()
-                if (usageByPackage.isNotEmpty() || usageBaselineByPackage.isNotEmpty()) {
+                if (usageByPackage.isNotEmpty() || usageBaselineByPackage.isNotEmpty() || usageFloorByPackage.isNotEmpty()) {
                     usageByPackage.clear()
                     usageBaselineByPackage.clear()
+                    usageFloorByPackage.clear()
                     persistUsageLocked()
                 }
             }
@@ -1043,19 +1766,24 @@ class AppLockController(context: Context) : AppLockActions {
         }
 
         if (serverUp) {
-            for (pkg in toSuspend) enforceLockOnPackage(pkg)
-            for (pkg in toUnsuspend) {
-                if (vd.setPackageSuspended(pkg, false)) {
-                    synchronized(lock) {
-                        suspendedPackages.remove(pkg)
-                        pendingUnsuspend.remove(pkg)
-                        overlayBlockedPackages.remove(pkg)
+            if (toSuspend.isNotEmpty()) {
+                suspendBatchAndTrack(toSuspend)
+            }
+            if (toUnsuspend.isNotEmpty()) {
+                val failed = vd.unsuspendPackagesBatch(toUnsuspend)
+                synchronized(lock) {
+                    for (pkg in toUnsuspend) {
+                        if (pkg in failed) {
+                            pendingUnsuspend += pkg
+                        } else {
+                            suspendedPackages.remove(pkg)
+                            pendingUnsuspend.remove(pkg)
+                            overlayBlockedPackages.remove(pkg)
+                        }
                     }
-                } else {
-                    synchronized(lock) { pendingUnsuspend += pkg }
+                    persistSuspensionStateLocked()
                 }
             }
-            synchronized(lock) { persistSuspensionStateLocked() }
         } else {
             synchronized(lock) {
                 for (pkg in toUnsuspend) {
@@ -1067,6 +1795,24 @@ class AppLockController(context: Context) : AppLockActions {
             }
         }
         syncWatchdogLockedOrAsync()
+    }
+
+    private fun suspendBatchAndTrack(packages: Collection<String>) {
+        val safe = packages.filterNot(::isProtected).distinct()
+        if (safe.isEmpty()) return
+        val failed = vd.suspendPackagesBatch(safe)
+        synchronized(lock) {
+            for (pkg in safe) {
+                if (pkg in failed) {
+                    overlayBlockedPackages += pkg
+                } else {
+                    suspendedPackages += pkg
+                    pendingUnsuspend.remove(pkg)
+                    overlayBlockedPackages.remove(pkg)
+                }
+            }
+            persistSuspensionStateLocked()
+        }
     }
 
     private fun enforceLockOnPackage(pkg: String) {
@@ -1109,7 +1855,10 @@ class AppLockController(context: Context) : AppLockActions {
             usageDate = today
             usageByPackage.clear()
             usageBaselineByPackage.clear()
+            usageFloorByPackage.clear()
+            extraTime = extraTime.forDate(today)
             persistUsageLocked()
+            persistExtraTimeLocked()
             true
         }
         if (rolled) reconcileAsync()
@@ -1121,8 +1870,21 @@ class AppLockController(context: Context) : AppLockActions {
         }
         val detected = installedMap()
         val det = detected[pkg] ?: AppLockClassifier.classify(pkg, -1)
+        val camGallery = cameraGalleryAllowlist()
+        val today = todayStr()
         return synchronized(lock) {
-            AppLockEvaluator.evaluate(pkg, det, policy, usageByPackage, detected, System.currentTimeMillis(), protectedPackages())
+            AppLockEvaluator.evaluate(
+                packageName = pkg,
+                detectedGroup = det,
+                policy = policy,
+                usageByPackage = usageByPackage,
+                detectedGroups = detected,
+                nowMs = System.currentTimeMillis(),
+                protectedPackages = protectedPackages(),
+                lockAll = lockAllState,
+                cameraGalleryAllowlist = camGallery,
+                extraTime = extraTime.forDate(today),
+            )
         }
     }
 
@@ -1131,10 +1893,83 @@ class AppLockController(context: Context) : AppLockActions {
         val installed = scanInstalledApps(force = false)
         val nowMs = System.currentTimeMillis()
         val protected = protectedPackages()
+        val camGallery = cameraGalleryAllowlist()
+        val today = todayStr()
+        val extraCandidates = if (synchronized(lock) { lockAllState.isLocked }) enumerateLockableCandidates() else emptyList()
         return synchronized(lock) {
-            AppLockEvaluator.lockedPackages(installed, policy, usageByPackage, nowMs, protected)
+            AppLockEvaluator.lockedPackages(
+                installed = installed,
+                policy = policy,
+                usageByPackage = usageByPackage,
+                nowMs = nowMs,
+                protectedPackages = protected,
+                lockAll = lockAllState,
+                cameraGalleryAllowlist = camGallery,
+                extraTime = extraTime.forDate(today),
+                extraCandidatePackages = extraCandidates,
+            )
         }
     }
+
+    private fun enumerateLockableCandidates(): List<String> {
+        val deduped = linkedSetOf<String>()
+        scanInstalledApps(force = true).forEach { deduped += it.packageName }
+        synchronized(lock) { deduped += policy.rules.keys }
+        if (vd.isServerConnected) {
+            vd.listThirdPartyPackages().forEach { deduped += it }
+        }
+        return deduped.toList()
+    }
+
+    private fun cameraGalleryAllowlist(): Set<String> {
+        val now = System.currentTimeMillis()
+        if (cachedCameraGallery.isNotEmpty() && now - cachedCameraGalleryAtMs < 60_000L) {
+            return cachedCameraGallery
+        }
+        val pm = app.packageManager
+        val result = linkedSetOf<String>()
+        result += LockAllPackages.CAMERA_GALLERY_PACKAGES
+        val intents = listOf(
+            Intent(MediaStore.ACTION_IMAGE_CAPTURE),
+            Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA),
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_GALLERY),
+            Intent(Intent.ACTION_VIEW).setType("image/*"),
+        )
+        for (intent in intents) {
+            val matches = runCatching { pm.queryIntentActivities(intent, 0) }.getOrNull().orEmpty()
+            for (ri in matches) {
+                val pkg = ri.activityInfo?.packageName?.takeIf { it.isNotBlank() } ?: continue
+                val flags = ri.activityInfo?.applicationInfo?.flags ?: 0
+                val isSystem = (flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+                if (LockAllPackages.isSafeCameraGalleryCandidate(pkg, isSystem)) {
+                    result += pkg
+                }
+            }
+        }
+        cachedCameraGallery = result
+        cachedCameraGalleryAtMs = now
+        return result
+    }
+
+    private fun activeImePackages(): Set<String> = runCatching {
+        val imm = app.getSystemService(InputMethodManager::class.java) ?: return emptySet()
+        imm.enabledInputMethodList.mapNotNull { it.packageName?.takeIf(String::isNotBlank) }.toSet()
+    }.getOrDefault(emptySet())
+
+    private fun readBatteryInfo(): Pair<Int?, Boolean?> = runCatching {
+        val intent = app.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return null to null
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else null
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        pct to charging
+    }.getOrDefault(null to null)
+
+    fun isIgnoringBatteryOptimizations(): Boolean = runCatching {
+        val pm = app.getSystemService(PowerManager::class.java) ?: return false
+        pm.isIgnoringBatteryOptimizations(app.packageName)
+    }.getOrDefault(false)
 
     private fun installedMap(): Map<String, AppGroup> {
         val base = scanInstalledApps(force = false).associateTo(linkedMapOf()) { it.packageName to it.detectedGroup }
@@ -1185,12 +2020,36 @@ class AppLockController(context: Context) : AppLockActions {
             val updated = transform(current)
             val nextRules = policy.rules.toMutableMap().apply { put(pkg, updated) }
             policy = policy.copy(rules = nextRules)
+            mirrorPolicyIntoSnapshotLocked()
             persistPolicyLocked()
         }
     }
 
+    /** If parent explicitly edits a normal rule/cap while Lock-All is active, mirror it into the saved snapshot. */
+    private fun mirrorPolicyIntoSnapshotLocked() {
+        val snap = lockAllState.snapshot ?: return
+        lockAllState = lockAllState.copy(
+            snapshot = snap.copy(
+                enabled = policy.enabled,
+                gamesLimitMinutes = policy.gamesLimitMinutes,
+                socialLimitMinutes = policy.socialLimitMinutes,
+                rules = policy.rules.toMap(),
+            ),
+        )
+        persistLockAllLocked()
+    }
+
+    private fun hasAppliedRequest(reqId: String): Boolean = synchronized(lock) { reqId in appliedRequestIds }
+
+    private fun recordAppliedRequestLocked(reqId: String) {
+        if (reqId in appliedRequestIds) return
+        if (appliedRequestIds.size >= MAX_APPLIED_REQS) appliedRequestIds.removeFirst()
+        appliedRequestIds.addLast(reqId)
+        prefs.saveAppliedRequestIds(appliedRequestIds.toList())
+    }
+
     private fun protectedPackages(): Set<String> =
-        AppLockClassifier.PROTECTED_PACKAGES + launcher.homePackages() + app.packageName
+        AppLockClassifier.PROTECTED_PACKAGES + launcher.homePackages() + activeImePackages() + app.packageName
 
     private fun isProtected(pkg: String): Boolean = pkg in protectedPackages()
 
@@ -1198,11 +2057,25 @@ class AppLockController(context: Context) : AppLockActions {
         prefs.saveAppLockPolicyJson(AppLockJson.encodePolicy(policy).toString())
     }
 
+    private fun persistLockAllLocked() {
+        prefs.saveLockAllStateJson(LockAllJson.encodeLockAllState(lockAllState, includeSnapshot = true).toString())
+    }
+
+    private fun persistScheduleLocked() {
+        prefs.saveLockScheduleJson(LockAllJson.encodeSchedule(lockSchedule).toString())
+    }
+
+    private fun persistExtraTimeLocked() {
+        prefs.saveExtraTimeJson(LockAllJson.encodeExtraTime(extraTime).toString())
+    }
+
     private fun persistUsageLocked() {
         val json = JsonObject(usageByPackage.mapValues { JsonPrimitive(it.value) }).toString()
         prefs.saveAppLockUsage(usageDate, json)
         val baseJson = JsonObject(usageBaselineByPackage.mapValues { JsonPrimitive(it.value) }).toString()
         prefs.saveAppLockUsageBaselineJson(baseJson)
+        val floorJson = JsonObject(usageFloorByPackage.mapValues { JsonPrimitive(it.value) }).toString()
+        prefs.saveUsageFloorJson(floorJson)
     }
 
     private fun persistSuspensionStateLocked() {
@@ -1212,6 +2085,9 @@ class AppLockController(context: Context) : AppLockActions {
 
     private fun persistAllLocked() {
         persistPolicyLocked()
+        persistLockAllLocked()
+        persistScheduleLocked()
+        persistExtraTimeLocked()
         persistUsageLocked()
         persistSuspensionStateLocked()
     }
@@ -1222,9 +2098,14 @@ class AppLockController(context: Context) : AppLockActions {
         private const val OWNER_MAINTENANCE_MS = 120_000L
         private const val MAX_ALERTS = 30
         private const val MAX_PENDING_PUSH = 20
+        private const val MAX_APPLIED_REQS = 50
         private const val ALERT_PUSH_COOLDOWN_MS = 30_000L
         private const val A11Y_REBIND_COOLDOWN_MS = 30_000L
         private const val USAGE_STATS_SYNC_INTERVAL_MS = 10_000L
+        private const val SCHEDULE_CHECK_INTERVAL_MS = 30_000L
+        private const val CLOCK_TAMPER_THRESHOLD_MS = 120_000L
+        private const val ONLINE_BEACON_MIN_MS = 45_000L
+        private const val ONLINE_BEACON_PERIODIC_MS = 10L * 60_000L
         private const val TIME_REQUEST_COOLDOWN_MS = 60_000L
         private val CHILD_ALERT_CHAT_UUID: UUID = UUID.fromString("4d757365-4368-496c-8441-6c6572740001")
     }

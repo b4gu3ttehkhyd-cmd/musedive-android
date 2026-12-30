@@ -9,9 +9,15 @@ import gg.neighbor.musedive.core.command.AppGroup
 import gg.neighbor.musedive.core.command.AppLockAlert
 import gg.neighbor.musedive.core.command.ChildScreenFrame
 import gg.neighbor.musedive.core.command.ChildSnapshot
+import gg.neighbor.musedive.core.command.CommandKind
+import gg.neighbor.musedive.core.command.LockAllMode
+import gg.neighbor.musedive.core.command.LockSchedule
+import gg.neighbor.musedive.core.command.OfflineCommandQueue
 import gg.neighbor.musedive.core.command.ParentRelayPrompt
 import gg.neighbor.musedive.core.command.ParentSyncActions
 import gg.neighbor.musedive.core.command.ParentSyncJson
+import gg.neighbor.musedive.core.command.PendingChildCommand
+import gg.neighbor.musedive.core.command.QueueItemStatus
 import gg.neighbor.musedive.core.link.LinkResult
 import gg.neighbor.musedive.core.link.ParentRelayTurn
 import gg.neighbor.musedive.cue.Notifications
@@ -19,6 +25,7 @@ import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,8 +37,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -40,9 +49,10 @@ import kotlinx.serialization.json.longOrNull
 
 /**
  * Owner-side Parent Mode controller:
- * - Receives child snapshots, front-screen JPEG frames, and tamper/server-down alerts from Tofu via `phone.parent_sync`.
- * - Sends concise relay prompts through the live Muse session (`ParentRelayTurn`) whenever the owner refreshes,
- *   captures a front screen frame / live view, or edits child app/group lock rules.
+ * - Receives child snapshots, front-screen JPEG frames, online presence heartbeats, and tamper alerts via `phone.parent_sync`.
+ * - Maintains a durable offline outbound command queue (Lock-All, Unlock-to-Normal, Extra Time, Night-Lock/Morning-Unlock,
+ *   Schedule updates, and rule mutations) with per-kind expiry, supersede rules, backoff retries, and immediate reconnect flush.
+ * - Never triggers local locking on the Parent device.
  */
 class ParentSyncController(context: Context) : ParentSyncActions {
     private val app = context.applicationContext
@@ -50,6 +60,8 @@ class ParentSyncController(context: Context) : ParentSyncActions {
     private val prefs by lazy { museApp.prefs }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val satisfiedReqs = ConcurrentHashMap.newKeySet<String>()
+    private val queueLock = Any()
+    private val flushingQueue = AtomicBoolean(false)
 
     private val _snapshot = MutableStateFlow<ChildSnapshot?>(null)
     val snapshot: StateFlow<ChildSnapshot?> = _snapshot.asStateFlow()
@@ -72,7 +84,14 @@ class ParentSyncController(context: Context) : ParentSyncActions {
     private val _unreadAlerts = MutableStateFlow(0)
     val unreadAlerts: StateFlow<Int> = _unreadAlerts.asStateFlow()
 
+    private val _pendingCommands = MutableStateFlow<List<PendingChildCommand>>(emptyList())
+    val pendingCommands: StateFlow<List<PendingChildCommand>> = _pendingCommands.asStateFlow()
+
+    private val _childLastSeenMs = MutableStateFlow(0L)
+    val childLastSeenMs: StateFlow<Long> = _childLastSeenMs.asStateFlow()
+
     private var liveViewJob: Job? = null
+    private var retryLoopJob: Job? = null
 
     init {
         runCatching {
@@ -80,6 +99,23 @@ class ParentSyncController(context: Context) : ParentSyncActions {
             if (!cached.isNullOrBlank()) {
                 val obj = Json.parseToJsonElement(cached).jsonObject
                 _snapshot.value = ParentSyncJson.decodeSnapshot(obj, null)
+            }
+        }
+        runCatching {
+            val savedSeen = prefs.loadParentChildLastSeenMs()
+            val snapSeen = _snapshot.value?.lastSeenMs ?: _snapshot.value?.syncedAtMs ?: 0L
+            _childLastSeenMs.value = maxOf(savedSeen, snapSeen)
+        }
+        runCatching {
+            val rawQueue = prefs.loadParentPendingQueueJson()
+            if (!rawQueue.isNullOrBlank()) {
+                val loaded = OfflineCommandQueue.decode(Json.parseToJsonElement(rawQueue))
+                val swept = OfflineCommandQueue.sweepExpired(loaded, System.currentTimeMillis())
+                _pendingCommands.value = swept
+                persistQueueLocked(swept)
+                if (swept.any { it.status == QueueItemStatus.PENDING }) {
+                    ensureRetryLoop()
+                }
             }
         }
     }
@@ -92,20 +128,32 @@ class ParentSyncController(context: Context) : ParentSyncActions {
             "push_snapshot" -> handlePushSnapshot(params)
             "push_frame" -> handlePushFrame(params)
             "push_alert" -> handlePushAlert(params)
+            "child_online" -> handleChildOnline(params)
             else -> LinkResult.error("unknown parent_sync action: $action")
         }
     }
 
     override fun parentSyncHealthJson(): JsonObject = buildJsonObject {
+        val queue = _pendingCommands.value
         put("parent_mode", JsonPrimitive(prefs.parentMode.value))
         put("target_child", JsonPrimitive(prefs.parentChildLabel.value))
         put("last_synced_ms", JsonPrimitive(_snapshot.value?.syncedAtMs ?: 0L))
+        put("child_last_seen_ms", JsonPrimitive(_childLastSeenMs.value))
+        put("pending_commands_count", JsonPrimitive(queue.count { it.status.isActive }))
         put("has_frame", JsonPrimitive(_frame.value != null))
         put("unread_alerts", JsonPrimitive(_unreadAlerts.value))
     }
 
     fun markAlertsRead() {
         _unreadAlerts.value = 0
+    }
+
+    fun onParentLinkConnected() {
+        if (!prefs.parentMode.value) return
+        sweepExpiredNow()
+        if (_pendingCommands.value.any { it.status == QueueItemStatus.PENDING }) {
+            flushPendingCommandsAsync()
+        }
     }
 
     fun refreshSnapshot() {
@@ -139,108 +187,360 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         }
     }
 
-    fun blockApp(pkg: String) = sendAppLockMutation(
-        label = "Blocking $pkg…",
-        params = buildJsonObject {
+    /** Queues and immediately attempts one-pass Lock-All (all or except_camera_gallery) with 6h expiry. */
+    fun lockAll(mode: LockAllMode, source: String = "manual") {
+        val resolved = if (mode == LockAllMode.NONE) LockAllMode.ALL else mode
+        val kind = if (source == "schedule") CommandKind.NIGHT_LOCK else CommandKind.LOCK_ALL
+        val label = when {
+            source == "schedule" -> "Night Lock (${if (resolved == LockAllMode.EXCEPT_CAMERA_GALLERY) "except Camera + Gallery" else "all"})"
+            resolved == LockAllMode.EXCEPT_CAMERA_GALLERY -> "Lock all except Camera + Gallery"
+            else -> "Lock all now"
+        }
+        enqueueAndFlush(kind = kind, label = label) { reqId, expiresAtMs ->
+            buildJsonObject {
+                put("action", JsonPrimitive("lock_all"))
+                put("mode", JsonPrimitive(resolved.wire))
+                put("request_id", JsonPrimitive(reqId))
+                put("expires_at_ms", JsonPrimitive(expiresAtMs))
+                put("source", JsonPrimitive(source))
+            }
+        }
+    }
+
+    /** Queues and immediately attempts Unlock-to-Normal (restores exact pre-lock caps, keeps stores locked) with 6h expiry. */
+    fun restoreNormal(source: String = "manual") {
+        val kind = if (source == "schedule") CommandKind.MORNING_UNLOCK else CommandKind.RESTORE_NORMAL
+        val label = if (source == "schedule") "Morning Unlock to normal" else "Unlock to normal"
+        enqueueAndFlush(kind = kind, label = label) { reqId, expiresAtMs ->
+            buildJsonObject {
+                put("action", JsonPrimitive("restore_normal"))
+                put("request_id", JsonPrimitive(reqId))
+                put("expires_at_ms", JsonPrimitive(expiresAtMs))
+                put("source", JsonPrimitive(source))
+            }
+        }
+    }
+
+    /** Grants today-only extra time (never mutates permanent daily caps); queued with min(4h, end-of-day) expiry. */
+    fun grantExtraTime(targetKey: String, targetLabel: String, minutes: Int, durationMin: Int? = null) {
+        val mins = minutes.coerceIn(1, 240)
+        enqueueAndFlush(
+            kind = CommandKind.EXTRA_TIME,
+            label = "+${mins}m extra time for $targetLabel (today only)",
+        ) { reqId, expiresAtMs ->
+            buildJsonObject {
+                put("action", JsonPrimitive("grant_extra_time"))
+                put("target", JsonPrimitive(targetKey))
+                put("minutes", JsonPrimitive(mins))
+                durationMin?.let { put("duration_min", JsonPrimitive(it)) }
+                put("request_id", JsonPrimitive(reqId))
+                put("expires_at_ms", JsonPrimitive(expiresAtMs))
+            }
+        }
+    }
+
+    /** Queues daily night-lock / morning-unlock schedule update (default 23:30–06:00) with 24h expiry. */
+    fun setLockSchedule(schedule: LockSchedule) {
+        val summary = if (schedule.enabled) {
+            "Schedule ${schedule.nightLockTime}–${schedule.morningUnlockTime} (${schedule.nightLockMode.wire})"
+        } else {
+            "Disable night-lock schedule"
+        }
+        enqueueAndFlush(kind = CommandKind.SET_SCHEDULE, label = summary) { reqId, expiresAtMs ->
+            buildJsonObject {
+                put("action", JsonPrimitive("set_schedule"))
+                put("enabled", JsonPrimitive(schedule.enabled))
+                put("night_lock_time", JsonPrimitive(schedule.nightLockTime))
+                put("morning_unlock_time", JsonPrimitive(schedule.morningUnlockTime))
+                put("mode", JsonPrimitive(schedule.nightLockMode.wire))
+                put("days", JsonPrimitive(schedule.daysOfWeek.sorted().joinToString(",")))
+                put("request_id", JsonPrimitive(reqId))
+                put("expires_at_ms", JsonPrimitive(expiresAtMs))
+            }
+        }
+    }
+
+    fun retryPendingCommands() {
+        sweepExpiredNow()
+        flushPendingCommandsAsync()
+    }
+
+    fun cancelPendingCommand(id: String) {
+        synchronized(queueLock) {
+            val next = OfflineCommandQueue.cancel(_pendingCommands.value, id)
+            _pendingCommands.value = next
+            persistQueueLocked(next)
+        }
+    }
+
+    fun clearFinishedQueueItems() {
+        synchronized(queueLock) {
+            val next = OfflineCommandQueue.clearFinished(_pendingCommands.value)
+            _pendingCommands.value = next
+            persistQueueLocked(next)
+        }
+    }
+
+    fun blockApp(pkg: String) = enqueueAndFlush(
+        kind = CommandKind.MUTATION,
+        label = "Block $pkg",
+    ) { reqId, expiresAtMs ->
+        buildJsonObject {
             put("action", JsonPrimitive("block"))
             put("package", JsonPrimitive(pkg))
-        },
-    )
+            put("request_id", JsonPrimitive(reqId))
+            put("expires_at_ms", JsonPrimitive(expiresAtMs))
+        }
+    }
 
-    fun unblockApp(pkg: String, durationMin: Int? = null) = sendAppLockMutation(
-        label = if (durationMin != null) "Unlocking $pkg for ${durationMin}m…" else "Unblocking $pkg…",
-        params = buildJsonObject {
+    fun unblockApp(pkg: String, durationMin: Int? = null) = enqueueAndFlush(
+        kind = CommandKind.UNBLOCK,
+        label = if (durationMin != null) "Unlock $pkg (+${durationMin}m)" else "Unblock $pkg",
+    ) { reqId, expiresAtMs ->
+        buildJsonObject {
             put("action", JsonPrimitive("unblock"))
             put("package", JsonPrimitive(pkg))
             durationMin?.let { put("duration_min", JsonPrimitive(it)) }
-        },
-    )
+            put("request_id", JsonPrimitive(reqId))
+            put("expires_at_ms", JsonPrimitive(expiresAtMs))
+        }
+    }
 
-    fun setAppLimit(pkg: String, minutes: Int) = sendAppLockMutation(
-        label = "Setting $pkg limit to ${minutes}m/day…",
-        params = buildJsonObject {
+    fun setAppLimit(pkg: String, minutes: Int) = enqueueAndFlush(
+        kind = CommandKind.MUTATION,
+        label = "Limit $pkg to ${minutes}m/day",
+    ) { reqId, expiresAtMs ->
+        buildJsonObject {
             put("action", JsonPrimitive("set_limit"))
             put("package", JsonPrimitive(pkg))
             put("minutes", JsonPrimitive(minutes))
-        },
-    )
+            put("request_id", JsonPrimitive(reqId))
+            put("expires_at_ms", JsonPrimitive(expiresAtMs))
+        }
+    }
 
-    fun setAppUnlimited(pkg: String) = sendAppLockMutation(
-        label = "Setting $pkg unlimited…",
-        params = buildJsonObject {
+    fun setAppUnlimited(pkg: String) = enqueueAndFlush(
+        kind = CommandKind.MUTATION,
+        label = "Set $pkg unlimited",
+    ) { reqId, expiresAtMs ->
+        buildJsonObject {
             put("action", JsonPrimitive("set_unlimited"))
             put("package", JsonPrimitive(pkg))
-        },
-    )
+            put("request_id", JsonPrimitive(reqId))
+            put("expires_at_ms", JsonPrimitive(expiresAtMs))
+        }
+    }
 
-    fun moveAppGroup(pkg: String, group: AppGroup) = sendAppLockMutation(
-        label = "Moving $pkg to ${group.wire}…",
-        params = buildJsonObject {
+    fun moveAppGroup(pkg: String, group: AppGroup) = enqueueAndFlush(
+        kind = CommandKind.MUTATION,
+        label = "Move $pkg to ${group.wire}",
+    ) { reqId, expiresAtMs ->
+        buildJsonObject {
             put("action", JsonPrimitive("move_group"))
             put("package", JsonPrimitive(pkg))
             put("group", JsonPrimitive(group.wire))
-        },
-    )
+            put("request_id", JsonPrimitive(reqId))
+            put("expires_at_ms", JsonPrimitive(expiresAtMs))
+        }
+    }
 
-    fun setGroupLimit(group: AppGroup, minutes: Int?) = sendAppLockMutation(
-        label = "Updating ${group.wire} shared limit…",
-        params = buildJsonObject {
+    fun setGroupLimit(group: AppGroup, minutes: Int?) = enqueueAndFlush(
+        kind = CommandKind.MUTATION,
+        label = "Set ${group.wire} limit to ${minutes?.let { "${it}m" } ?: "unlimited"}",
+    ) { reqId, expiresAtMs ->
+        buildJsonObject {
             put("action", JsonPrimitive("set_group_limit"))
             put("group", JsonPrimitive(group.wire))
             put("minutes", JsonPrimitive(minutes ?: -1))
-        },
-    )
+            put("request_id", JsonPrimitive(reqId))
+            put("expires_at_ms", JsonPrimitive(expiresAtMs))
+        }
+    }
 
-    fun setChildLockEnabled(enabled: Boolean) = sendAppLockMutation(
-        label = if (enabled) "Enabling child app lock…" else "Pausing child app lock…",
-        params = buildJsonObject {
+    fun setChildLockEnabled(enabled: Boolean) = enqueueAndFlush(
+        kind = CommandKind.MUTATION,
+        label = if (enabled) "Enable child app lock" else "Pause child app lock",
+    ) { reqId, expiresAtMs ->
+        buildJsonObject {
             put("action", JsonPrimitive("set_enabled"))
             put("enabled", JsonPrimitive(enabled))
-        },
-    )
+            put("request_id", JsonPrimitive(reqId))
+            put("expires_at_ms", JsonPrimitive(expiresAtMs))
+        }
+    }
 
-    fun setChildPin(pin: String) = sendAppLockMutation(
-        label = "Updating child Owner PIN…",
-        params = buildJsonObject {
+    fun setChildPin(pin: String) = enqueueAndFlush(
+        kind = CommandKind.MUTATION,
+        label = "Update child Owner PIN",
+    ) { reqId, expiresAtMs ->
+        buildJsonObject {
             put("action", JsonPrimitive("set_pin"))
             put("pin", JsonPrimitive(pin))
-        },
-    )
+            put("request_id", JsonPrimitive(reqId))
+            put("expires_at_ms", JsonPrimitive(expiresAtMs))
+        }
+    }
 
-    fun resetTodayUsage(pkg: String? = null) = sendAppLockMutation(
-        label = "Resetting today's usage…",
-        params = buildJsonObject {
+    fun resetTodayUsage(pkg: String? = null) = enqueueAndFlush(
+        kind = CommandKind.MUTATION,
+        label = if (pkg == null) "Reset today's usage" else "Reset usage for $pkg",
+    ) { reqId, expiresAtMs ->
+        buildJsonObject {
             put("action", JsonPrimitive("reset_usage"))
             if (pkg == null) put("all", JsonPrimitive(true)) else put("package", JsonPrimitive(pkg))
-        },
-    )
+            put("request_id", JsonPrimitive(reqId))
+            put("expires_at_ms", JsonPrimitive(expiresAtMs))
+        }
+    }
 
-    fun clearChildAlerts() = sendAppLockMutation(
-        label = "Clearing child alerts…",
-        params = buildJsonObject {
+    fun clearChildAlerts() = enqueueAndFlush(
+        kind = CommandKind.MUTATION,
+        label = "Clear child alerts",
+    ) { reqId, expiresAtMs ->
+        buildJsonObject {
             put("action", JsonPrimitive("clear_alerts"))
-        },
-    )
+            put("request_id", JsonPrimitive(reqId))
+            put("expires_at_ms", JsonPrimitive(expiresAtMs))
+        }
+    }
 
-    private fun sendAppLockMutation(label: String, params: JsonObject) {
+    private fun enqueueAndFlush(
+        kind: CommandKind,
+        label: String,
+        buildParams: (reqId: String, expiresAtMs: Long) -> JsonObject,
+    ) {
+        val now = System.currentTimeMillis()
         val reqId = nextReqId()
-        val prompt = ParentRelayPrompt.appLockAction(reqId, prefs.parentChildLabel.value, params)
-        launchRelay(reqId, prompt, label = label, parseAsFrame = false)
+        val schedule = _snapshot.value?.schedule ?: LockSchedule()
+        val expiresAtMs = OfflineCommandQueue.defaultExpiryMs(kind, now, schedule)
+        val item = PendingChildCommand(
+            id = reqId,
+            kind = kind,
+            label = label,
+            params = buildParams(reqId, expiresAtMs),
+            createdAtMs = now,
+            expiresAtMs = expiresAtMs,
+        )
+        synchronized(queueLock) {
+            val next = OfflineCommandQueue.enqueue(_pendingCommands.value, item, now)
+            _pendingCommands.value = next
+            persistQueueLocked(next)
+        }
+        _statusNote.value = "Queued: $label"
+        _error.value = null
+        ensureRetryLoop()
+        flushPendingCommandsAsync()
+    }
+
+    fun flushPendingCommandsAsync() {
+        if (!flushingQueue.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                while (isActive) {
+                    val now = System.currentTimeMillis()
+                    sweepExpiredNow()
+                    val next = synchronized(queueLock) { OfflineCommandQueue.nextDeliverable(_pendingCommands.value, now) }
+                        ?: break
+                    val svc = MuseLinkService.instance
+                    if (svc == null) {
+                        _statusNote.value = "Queued (${next.label}) — connect Muse on Home screen to deliver."
+                        break
+                    }
+                    synchronized(queueLock) {
+                        val updated = OfflineCommandQueue.markDelivering(_pendingCommands.value, next.id, now)
+                        _pendingCommands.value = updated
+                        persistQueueLocked(updated)
+                    }
+                    val prompt = ParentRelayPrompt.appLockAction(next.id, prefs.parentChildLabel.value, next.params)
+                    val delivered = runRelayOnce(next.id, prompt, label = "Delivering: ${next.label}…", parseAsFrame = false)
+                    val afterMs = System.currentTimeMillis()
+                    if (delivered) {
+                        val summary = buildAppliedSummary(next.kind)
+                        synchronized(queueLock) {
+                            val updated = OfflineCommandQueue.markApplied(_pendingCommands.value, next.id, summary)
+                            _pendingCommands.value = updated
+                            persistQueueLocked(updated)
+                        }
+                    } else {
+                        val reason = _error.value ?: "Child offline — queued until reconnect"
+                        val terminal = reason.contains("parent_mode_device", ignoreCase = true) ||
+                            reason.contains("command_expired", ignoreCase = true)
+                        synchronized(queueLock) {
+                            val updated = OfflineCommandQueue.markRetryOrFail(_pendingCommands.value, next.id, reason, afterMs, terminal)
+                            _pendingCommands.value = updated
+                            persistQueueLocked(updated)
+                        }
+                        if (!terminal) {
+                            _statusNote.value = "Child offline — queued (${next.label}) until reconnect"
+                            ensureRetryLoop()
+                            break
+                        }
+                    }
+                }
+            } finally {
+                flushingQueue.set(false)
+            }
+        }
+    }
+
+    private fun buildAppliedSummary(kind: CommandKind): String? {
+        val snap = _snapshot.value ?: return null
+        return when (kind) {
+            CommandKind.LOCK_ALL, CommandKind.NIGHT_LOCK -> {
+                val la = snap.lockAll
+                if (la.totalCount > 0) "${la.blockedCount}/${la.totalCount} blocked (${la.failedCount} failed)" else "Locked"
+            }
+            CommandKind.RESTORE_NORMAL, CommandKind.MORNING_UNLOCK -> {
+                val la = snap.lockAll
+                "Restored ${la.lastRestoreRestoredCount} apps (${la.lastRestoreFailedCount} failed)"
+            }
+            else -> "Applied"
+        }
+    }
+
+    private fun ensureRetryLoop() {
+        if (retryLoopJob?.isActive == true) return
+        retryLoopJob = scope.launch {
+            var backoffMs = QUEUE_RETRY_MIN_MS
+            while (isActive) {
+                sweepExpiredNow()
+                val hasPending = _pendingCommands.value.any { it.status == QueueItemStatus.PENDING }
+                if (!hasPending) break
+                delay(backoffMs)
+                if (MuseLinkService.instance != null && !flushingQueue.get()) {
+                    flushPendingCommandsAsync()
+                }
+                backoffMs = (backoffMs * 2).coerceAtMost(QUEUE_RETRY_MAX_MS)
+            }
+        }
+    }
+
+    private fun sweepExpiredNow() {
+        val now = System.currentTimeMillis()
+        synchronized(queueLock) {
+            val swept = OfflineCommandQueue.sweepExpired(_pendingCommands.value, now)
+            if (swept != _pendingCommands.value) {
+                _pendingCommands.value = swept
+                persistQueueLocked(swept)
+            }
+        }
     }
 
     private fun launchRelay(reqId: String, prompt: String, label: String, parseAsFrame: Boolean) {
         scope.launch { runRelayOnce(reqId, prompt, label, parseAsFrame) }
     }
 
-    private suspend fun runRelayOnce(reqId: String, prompt: String, label: String, parseAsFrame: Boolean) {
+    /** Returns true when satisfied by a push snapshot/frame or fallback JSON payload for [reqId]. */
+    private suspend fun runRelayOnce(reqId: String, prompt: String, label: String, parseAsFrame: Boolean): Boolean {
         val svc = MuseLinkService.instance
         if (svc == null) {
             _error.value = "Press Start on the home screen first to connect to Muse."
-            return
+            return false
         }
         _syncing.value = true
         _error.value = null
         _statusNote.value = label
+        var ok = false
         try {
             val outcome = svc.sendParentRelay(
                 chatId = PARENT_RELAY_CHAT_UUID,
@@ -253,20 +553,24 @@ class ParentSyncController(context: Context) : ParentSyncActions {
                     if (reqId in satisfiedReqs) {
                         _statusNote.value = "Synced"
                         _error.value = null
+                        ok = true
                     } else if (outcome.replies.isNotEmpty()) {
                         outcome.replies.forEach { tryFallbackFromReply(reqId, it, parseAsFrame) }
-                        if (reqId !in satisfiedReqs) {
-                            _statusNote.value = outcome.replies.last().take(120)
-                        } else {
+                        if (reqId in satisfiedReqs) {
                             _statusNote.value = "Synced"
+                            _error.value = null
+                            ok = true
+                        } else {
+                            val lastReply = outcome.replies.last().take(140)
+                            _error.value = "Child did not confirm ($lastReply)"
                         }
                     } else {
-                        _error.value = "No response from Tofu yet. Make sure both phones are connected."
+                        _error.value = "Child unreachable / timed out. Command stays queued."
                     }
                 }
                 is ParentRelayTurn.Outcome.Failed -> {
                     _error.value = when (outcome.reason) {
-                        "not_connected", "session_not_ready" -> "Not connected to Muse yet. Wait for Connected and retry."
+                        "not_connected", "session_not_ready" -> "Not connected to Muse yet."
                         else -> "Sync failed (${outcome.reason})"
                     }
                 }
@@ -275,6 +579,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
             satisfiedReqs.remove(reqId)
             _syncing.value = false
         }
+        return ok
     }
 
     private fun handlePushSnapshot(params: JsonObject): JsonObject {
@@ -288,13 +593,13 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         val decoded = ParentSyncJson.decodeSnapshot(statusObj, appsEl, childNameFallback = childName, syncedAtMs = now)
             ?: return LinkResult.error("push_snapshot requires status_json/status or apps_json/apps")
 
-        // Preserve previously synced apps if this push only carried status without an apps array.
         val prev = _snapshot.value
         val merged = if (decoded.apps.isEmpty() && prev != null && prev.apps.isNotEmpty()) {
             decoded.copy(apps = prev.apps)
         } else {
             decoded
         }
+        recordChildSeen(maxOf(now, merged.lastSeenMs))
         applySnapshot(merged, reqId)
         return LinkResult.ok(buildJsonObject {
             put("received", JsonPrimitive(true))
@@ -307,6 +612,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         val b64 = params["jpeg_base64"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: params["data_base64"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: return LinkResult.error("push_frame requires jpeg_base64")
+        val now = System.currentTimeMillis()
         val reqId = params["req_id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
         val width = params["width"]?.jsonPrimitive?.intOrNull ?: 0
         val height = params["height"]?.jsonPrimitive?.intOrNull ?: 0
@@ -317,8 +623,9 @@ class ParentSyncController(context: Context) : ParentSyncActions {
             width = width,
             height = height,
             currentApp = currentApp,
-            capturedAtMs = System.currentTimeMillis(),
+            capturedAtMs = now,
         )
+        recordChildSeen(now)
         reqId?.let { satisfiedReqs += it }
         _error.value = null
         return LinkResult.ok(buildJsonObject { put("received", JsonPrimitive(true)) })
@@ -327,19 +634,76 @@ class ParentSyncController(context: Context) : ParentSyncActions {
     private fun handlePushAlert(params: JsonObject): JsonObject {
         val code = params["code"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: return LinkResult.error("push_alert requires code")
+        val now = System.currentTimeMillis()
         val message = params["message"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: code
-        val epochMs = params["epoch_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis()
+        val epochMs = params["epoch_ms"]?.jsonPrimitive?.longOrNull ?: now
         val childName = params["child_name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: prefs.parentChildLabel.value
         val alert = AppLockAlert(code, message, epochMs)
 
-        val current = _snapshot.value ?: ChildSnapshot(childName = childName, syncedAtMs = System.currentTimeMillis())
+        val current = _snapshot.value ?: ChildSnapshot(childName = childName, syncedAtMs = now, lastSeenMs = now)
         val updatedAlerts = (current.alerts + alert).takeLast(30)
-        val updated = current.copy(alerts = updatedAlerts, syncedAtMs = System.currentTimeMillis())
+        val updated = current.copy(alerts = updatedAlerts, syncedAtMs = now, lastSeenMs = now)
         _snapshot.value = updated
         prefs.saveParentSnapshotJson(ParentSyncJson.encodeSnapshot(updated).toString())
+        recordChildSeen(now)
         notifyIfNewAlerts(childName, listOf(alert))
+        if (_pendingCommands.value.any { it.status == QueueItemStatus.PENDING }) {
+            flushPendingCommandsAsync()
+        }
         return LinkResult.ok(buildJsonObject { put("notified", JsonPrimitive(true)) })
+    }
+
+    private fun handleChildOnline(params: JsonObject): JsonObject {
+        val now = System.currentTimeMillis()
+        val seenMs = params["last_seen_ms"]?.jsonPrimitive?.longOrNull?.coerceAtMost(now + 60_000L) ?: now
+        val batteryPct = params["battery_pct"]?.jsonPrimitive?.intOrNull
+        val charging = params["charging"]?.jsonPrimitive?.booleanOrNull
+        val childName = params["child_name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+            ?: prefs.parentChildLabel.value
+        recordChildSeen(maxOf(seenMs, now))
+
+        val statusEl = ParentSyncJson.parseElementOrString(params["status_json"] ?: params["status"])
+        val statusObj = statusEl as? JsonObject
+        if (statusObj != null) {
+            val decoded = ParentSyncJson.decodeSnapshot(statusObj, null, childNameFallback = childName, syncedAtMs = now)
+            if (decoded != null) {
+                val prev = _snapshot.value
+                val merged = decoded.copy(
+                    apps = if (decoded.apps.isEmpty() && prev != null) prev.apps else decoded.apps,
+                    batteryPct = batteryPct ?: decoded.batteryPct ?: prev?.batteryPct,
+                    charging = charging ?: decoded.charging ?: prev?.charging,
+                    lastSeenMs = maxOf(seenMs, now),
+                )
+                applySnapshot(merged, reqId = null)
+            }
+        } else {
+            val prev = _snapshot.value
+            if (prev != null) {
+                val updated = prev.copy(
+                    lastSeenMs = maxOf(seenMs, now),
+                    batteryPct = batteryPct ?: prev.batteryPct,
+                    charging = charging ?: prev.charging,
+                )
+                _snapshot.value = updated
+                prefs.saveParentSnapshotJson(ParentSyncJson.encodeSnapshot(updated).toString())
+            }
+        }
+
+        val pendingCount = _pendingCommands.value.count { it.status == QueueItemStatus.PENDING }
+        if (pendingCount > 0) {
+            flushPendingCommandsAsync()
+        }
+        return LinkResult.ok(buildJsonObject {
+            put("received", JsonPrimitive(true))
+            put("pending_flushed", JsonPrimitive(pendingCount))
+        })
+    }
+
+    private fun recordChildSeen(epochMs: Long) {
+        if (epochMs <= _childLastSeenMs.value) return
+        _childLastSeenMs.value = epochMs
+        prefs.saveParentChildLastSeenMs(epochMs)
     }
 
     private fun applySnapshot(snapshot: ChildSnapshot, reqId: String?) {
@@ -353,6 +717,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
     private fun tryFallbackFromReply(reqId: String, replyText: String, parseAsFrame: Boolean) {
         if (reqId in satisfiedReqs) return
         val obj = ParentSyncJson.extractJsonObjectFromReply(replyText) ?: return
+        val now = System.currentTimeMillis()
         if (parseAsFrame) {
             val b64 = obj["jpeg_base64"]?.jsonPrimitive?.content ?: obj["data_base64"]?.jsonPrimitive?.content
             if (!b64.isNullOrBlank()) {
@@ -361,8 +726,9 @@ class ParentSyncController(context: Context) : ParentSyncActions {
                     width = obj["width"]?.jsonPrimitive?.intOrNull ?: 0,
                     height = obj["height"]?.jsonPrimitive?.intOrNull ?: 0,
                     currentApp = obj["current_app"]?.jsonPrimitive?.content ?: _snapshot.value?.currentApp,
-                    capturedAtMs = System.currentTimeMillis(),
+                    capturedAtMs = now,
                 )
+                recordChildSeen(now)
                 satisfiedReqs += reqId
             }
             return
@@ -371,7 +737,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
             statusObj = obj,
             appsEl = obj["apps"],
             childNameFallback = prefs.parentChildLabel.value,
-            syncedAtMs = System.currentTimeMillis(),
+            syncedAtMs = now,
         ) ?: return
         val prev = _snapshot.value
         val merged = if (decoded.apps.isEmpty() && prev != null && prev.apps.isNotEmpty()) {
@@ -379,6 +745,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         } else {
             decoded
         }
+        recordChildSeen(now)
         applySnapshot(merged, reqId)
     }
 
@@ -400,10 +767,16 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         }
     }
 
+    private fun persistQueueLocked(queue: List<PendingChildCommand>) {
+        prefs.saveParentPendingQueueJson(OfflineCommandQueue.encode(queue).toString())
+    }
+
     private fun nextReqId(): String = UUID.randomUUID().toString().substring(0, 8)
 
     companion object {
         private val PARENT_RELAY_CHAT_UUID: UUID = UUID.fromString("4d757365-5061-4265-8e74-53796e630001")
         private const val LIVE_VIEW_INTERVAL_MS = 5_000L
+        private const val QUEUE_RETRY_MIN_MS = 15_000L
+        private const val QUEUE_RETRY_MAX_MS = 120_000L
     }
 }

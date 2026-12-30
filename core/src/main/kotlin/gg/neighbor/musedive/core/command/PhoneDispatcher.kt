@@ -56,6 +56,11 @@ class PhoneDispatcher(
             val result = phone.parentSync()?.handleParentSync(params) ?: fail("parent_sync_unavailable")
             return done(command, arrived, result)
         }
+        if (command == "phone.app_lock") {
+            val arrived = clock.nowMs()
+            val result = phone.appLock()?.handleAppLock(Params(params)) ?: fail("app_lock_unavailable")
+            return done(command, arrived, result)
+        }
         if (command !in GadgetTools.names) return fail("unknown command: $command")
         val arrived = clock.nowMs()
         val p = Params(params)

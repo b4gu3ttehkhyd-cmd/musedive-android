@@ -57,6 +57,15 @@ data class ChildSnapshot(
     val alerts: List<AppLockAlert> = emptyList(),
     val apps: List<ChildAppEntry> = emptyList(),
     val syncedAtMs: Long = 0L,
+    val lockAll: LockAllState = LockAllState(),
+    val schedule: LockSchedule = LockSchedule(),
+    val extraTime: ExtraTimeState = ExtraTimeState(),
+    val lastSeenMs: Long = 0L,
+    val batteryPct: Int? = null,
+    val charging: Boolean? = null,
+    val batteryOptIgnored: Boolean? = null,
+    val wifiLockHeld: Boolean? = null,
+    val usageSource: String = "unknown",
 )
 
 /** Latest front-screen JPEG frame captured from the child device. */
@@ -112,6 +121,8 @@ object ParentSyncJson {
         val currentApp = s.strOrNull("current_app")
         val currentAppLabel = s.strOrNull("current_app_label")
             ?: currentApp?.let { pkg -> apps.firstOrNull { it.packageName == pkg }?.label }
+        val resolvedSynced = s["synced_at_ms"]?.jsonPrimitive?.longOrNull ?: syncedAtMs
+        val resolvedLastSeen = s["last_seen_ms"]?.jsonPrimitive?.longOrNull ?: resolvedSynced
 
         return ChildSnapshot(
             childName = s.strOrNull("child_name") ?: childNameFallback,
@@ -138,7 +149,16 @@ object ParentSyncJson {
             pendingUnsuspend = s.strList("pending_unsuspend"),
             alerts = AppLockJson.decodeAlerts(s["alerts"]),
             apps = apps,
-            syncedAtMs = s["synced_at_ms"]?.jsonPrimitive?.longOrNull ?: syncedAtMs,
+            syncedAtMs = resolvedSynced,
+            lockAll = LockAllJson.decodeLockAllState(s["lock_all"]),
+            schedule = LockAllJson.decodeSchedule(s["schedule"]),
+            extraTime = LockAllJson.decodeExtraTime(s["extra_time"]),
+            lastSeenMs = resolvedLastSeen,
+            batteryPct = s.intOrNull("battery_pct"),
+            charging = s["charging"]?.jsonPrimitive?.booleanOrNull,
+            batteryOptIgnored = s["battery_opt_ignored"]?.jsonPrimitive?.booleanOrNull,
+            wifiLockHeld = s["wifi_lock_held"]?.jsonPrimitive?.booleanOrNull,
+            usageSource = s.strOrNull("usage_source") ?: "unknown",
         )
     }
 
@@ -155,6 +175,15 @@ object ParentSyncJson {
         put("current_app_label", snap.currentAppLabel?.let(::JsonPrimitive) ?: JsonNull)
         put("adb_start_command", snap.adbStartCommand?.let(::JsonPrimitive) ?: JsonNull)
         put("synced_at_ms", JsonPrimitive(snap.syncedAtMs))
+        put("last_seen_ms", JsonPrimitive(snap.lastSeenMs))
+        snap.batteryPct?.let { put("battery_pct", JsonPrimitive(it)) }
+        snap.charging?.let { put("charging", JsonPrimitive(it)) }
+        snap.batteryOptIgnored?.let { put("battery_opt_ignored", JsonPrimitive(it)) }
+        snap.wifiLockHeld?.let { put("wifi_lock_held", JsonPrimitive(it)) }
+        put("usage_source", JsonPrimitive(snap.usageSource))
+        put("lock_all", LockAllJson.encodeLockAllState(snap.lockAll, includeSnapshot = false))
+        put("schedule", LockAllJson.encodeSchedule(snap.schedule))
+        put("extra_time", LockAllJson.encodeExtraTime(snap.extraTime))
         put("groups", buildJsonObject {
             put("games", buildJsonObject {
                 put("limit_min", snap.gamesGroup.limitMinutes?.let(::JsonPrimitive) ?: JsonNull)

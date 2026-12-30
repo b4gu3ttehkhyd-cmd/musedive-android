@@ -147,6 +147,30 @@ class AppPrefs(context: Context) {
     fun loadPendingPushAlertsJson(): String? = prefs.getString(PENDING_PUSH_ALERTS, null)
     fun savePendingPushAlertsJson(json: String) = prefs.edit().putString(PENDING_PUSH_ALERTS, json).apply()
 
+    fun loadLockAllStateJson(): String? = prefs.getString(APP_LOCK_LOCK_ALL_JSON, null)
+    fun saveLockAllStateJson(json: String) = prefs.edit().putString(APP_LOCK_LOCK_ALL_JSON, json).apply()
+
+    fun loadLockScheduleJson(): String? = prefs.getString(APP_LOCK_SCHEDULE_JSON, null)
+    fun saveLockScheduleJson(json: String) = prefs.edit().putString(APP_LOCK_SCHEDULE_JSON, json).apply()
+
+    fun loadExtraTimeJson(): String? = prefs.getString(APP_LOCK_EXTRA_TIME_JSON, null)
+    fun saveExtraTimeJson(json: String) = prefs.edit().putString(APP_LOCK_EXTRA_TIME_JSON, json).apply()
+
+    fun loadUsageFloorJson(): String? = prefs.getString(APP_LOCK_USAGE_FLOOR_JSON, null)
+    fun saveUsageFloorJson(json: String) = prefs.edit().putString(APP_LOCK_USAGE_FLOOR_JSON, json).apply()
+
+    fun loadAppliedRequestIds(): List<String> =
+        prefs.getString(APP_LOCK_APPLIED_REQS, null)?.split(',')?.filter(String::isNotBlank).orEmpty()
+
+    fun saveAppliedRequestIds(ids: List<String>) =
+        prefs.edit().putString(APP_LOCK_APPLIED_REQS, ids.takeLast(50).joinToString(",")).apply()
+
+    fun loadParentPendingQueueJson(): String? = prefs.getString(PARENT_PENDING_QUEUE_JSON, null)
+    fun saveParentPendingQueueJson(json: String) = prefs.edit().putString(PARENT_PENDING_QUEUE_JSON, json).apply()
+
+    fun loadParentChildLastSeenMs(): Long = prefs.getLong(PARENT_CHILD_LAST_SEEN_MS, 0L)
+    fun saveParentChildLastSeenMs(ms: Long) = prefs.edit().putLong(PARENT_CHILD_LAST_SEEN_MS, ms).apply()
+
     companion object {
         private const val PAUSED = "paused"
         private const val BLOCKED = "blocked_packages"
@@ -157,10 +181,15 @@ class AppPrefs(context: Context) {
         private const val APP_LOCK_USAGE_DATE = "app_lock_usage_date"
         private const val APP_LOCK_USAGE_JSON = "app_lock_usage_json"
         private const val APP_LOCK_USAGE_BASELINE_JSON = "app_lock_usage_baseline_json"
+        private const val APP_LOCK_USAGE_FLOOR_JSON = "app_lock_usage_floor_json"
         private const val APP_LOCK_SUSPENDED = "app_lock_suspended"
         private const val APP_LOCK_PENDING_UNSUSPEND = "app_lock_pending_unsuspend"
         private const val APP_LOCK_ALERTS = "app_lock_alerts"
         private const val PENDING_PUSH_ALERTS = "pending_push_alerts"
+        private const val APP_LOCK_LOCK_ALL_JSON = "app_lock_lock_all_json"
+        private const val APP_LOCK_SCHEDULE_JSON = "app_lock_schedule_json"
+        private const val APP_LOCK_EXTRA_TIME_JSON = "app_lock_extra_time_json"
+        private const val APP_LOCK_APPLIED_REQS = "app_lock_applied_reqs"
         private const val DEVICE_ROLE = "device_role"
         private const val PARENT_MODE = "parent_mode"
         private const val PARENT_PIN_HASH = "parent_pin_hash"
@@ -168,6 +197,8 @@ class AppPrefs(context: Context) {
         private const val PARENT_CHILD_LABEL = "parent_child_label"
         private const val PARENT_SNAPSHOT_JSON = "parent_snapshot_json"
         private const val PARENT_LAST_ALERT_MS = "parent_last_alert_ms"
+        private const val PARENT_PENDING_QUEUE_JSON = "parent_pending_queue_json"
+        private const val PARENT_CHILD_LAST_SEEN_MS = "parent_child_last_seen_ms"
         const val DEFAULT_CHILD_LABEL = "Maeline's Mate 40 Pro"
     }
 }

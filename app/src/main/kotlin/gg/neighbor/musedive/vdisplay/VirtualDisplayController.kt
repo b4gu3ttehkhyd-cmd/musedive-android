@@ -343,6 +343,56 @@ class VirtualDisplayController(context: Context) {
         return count
     }
 
+    /**
+     * Suspends [packages] in one batch pass via UID 2000, returning failed package names.
+     * Falls back to per-package suspension if talking to an older running embedded server.
+     */
+    fun suspendPackagesBatch(packages: Collection<String>): Set<String> {
+        val arr = packages.map(String::trim).filter(String::isNotEmpty).distinct().toTypedArray()
+        if (arr.isEmpty()) return emptySet()
+        val stub = remote ?: EmbeddedServerProvider.service()?.also {
+            remote = it
+            usingEmbedded = true
+            _embeddedRunning.value = true
+        } ?: return arr.toSet()
+        val failed = runCatching { stub.suspendPackagesBatch(arr) }.getOrNull()
+        if (failed != null) return failed.toSet()
+        val fallbackFailed = linkedSetOf<String>()
+        for (pkg in arr) {
+            if (!runCatching { stub.setPackageSuspended(pkg, true) }.getOrDefault(false)) {
+                fallbackFailed += pkg
+            }
+        }
+        return fallbackFailed
+    }
+
+    /**
+     * Unsuspends [packages] in one batch pass via UID 2000, returning failed package names.
+     * Falls back to per-package unsuspension if talking to an older running embedded server.
+     */
+    fun unsuspendPackagesBatch(packages: Collection<String>): Set<String> {
+        val arr = packages.map(String::trim).filter(String::isNotEmpty).distinct().toTypedArray()
+        if (arr.isEmpty()) return emptySet()
+        val stub = remote ?: EmbeddedServerProvider.service()?.also {
+            remote = it
+            usingEmbedded = true
+            _embeddedRunning.value = true
+        } ?: return arr.toSet()
+        val failed = runCatching { stub.unsuspendPackagesBatch(arr) }.getOrNull()
+        if (failed != null) return failed.toSet()
+        val fallbackFailed = linkedSetOf<String>()
+        for (pkg in arr) {
+            if (!runCatching { stub.setPackageSuspended(pkg, false) }.getOrDefault(false)) {
+                fallbackFailed += pkg
+            }
+        }
+        return fallbackFailed
+    }
+
+    fun listThirdPartyPackages(): List<String> = callShellRemote(emptyList()) {
+        runCatching { it.listThirdPartyPackages()?.toList().orEmpty() }.getOrDefault(emptyList())
+    }
+
     fun isPackageSuspended(packageName: String): Boolean = callShellRemote(false) {
         it.isPackageSuspended(packageName)
     }

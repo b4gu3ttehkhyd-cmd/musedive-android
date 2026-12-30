@@ -496,6 +496,95 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         return unsuspendedCount
     }
 
+    override fun suspendPackagesBatch(packages: Array<String>?): Array<String> {
+        val deduped = linkedSetOf<String>()
+        val failed = linkedSetOf<String>()
+        packages?.forEach { raw ->
+            val pkg = raw.trim()
+            if (pkg.isEmpty()) return@forEach
+            if (pkg == watchdogAppPackage || pkg in PROTECTED_PACKAGES) {
+                failed += pkg
+                return@forEach
+            }
+            deduped += pkg
+        }
+        if (deduped.isEmpty()) return failed.toTypedArray()
+
+        val succeeded = linkedSetOf<String>()
+        for (chunk in deduped.chunked(BATCH_CHUNK_SIZE)) {
+            val batchOk = runCmd(*buildList {
+                add("cmd"); add("package"); add("suspend"); add("--user"); add("0"); addAll(chunk)
+            }.toTypedArray())
+            if (batchOk) {
+                succeeded += chunk
+            } else {
+                // Retry individually only for chunks that failed so blocked/failed counts remain exact.
+                for (pkg in chunk) {
+                    val ok = runCmd("cmd", "package", "suspend", "--user", "0", pkg) || runCmd("pm", "suspend", pkg)
+                    if (ok) succeeded += pkg else failed += pkg
+                }
+            }
+        }
+        if (succeeded.isNotEmpty()) {
+            // Single-pass force-stop for newly suspended apps.
+            for (chunk in succeeded.chunked(BATCH_CHUNK_SIZE)) {
+                val safeArgs = chunk.filter { PKG_SAFE_REGEX.matches(it) }
+                if (safeArgs.isNotEmpty()) {
+                    val script = safeArgs.joinToString("; ") { "am force-stop $it" }
+                    runCmd("sh", "-c", script)
+                }
+            }
+            synchronized(watchdogLock) {
+                loadTrackedSuspendedLocked()
+                suspendedByUs += succeeded
+                saveTrackedSuspendedLocked()
+            }
+            ensureWatchdogThreadLockedOrAsync()
+        }
+        return failed.toTypedArray()
+    }
+
+    override fun unsuspendPackagesBatch(packages: Array<String>?): Array<String> {
+        val deduped = packages?.map(String::trim)?.filter(String::isNotEmpty)?.distinct().orEmpty()
+        if (deduped.isEmpty()) return emptyArray()
+        val succeeded = linkedSetOf<String>()
+        val failed = linkedSetOf<String>()
+        for (chunk in deduped.chunked(BATCH_CHUNK_SIZE)) {
+            val batchOk = runCmd(*buildList {
+                add("cmd"); add("package"); add("unsuspend"); add("--user"); add("0"); addAll(chunk)
+            }.toTypedArray())
+            if (batchOk) {
+                succeeded += chunk
+            } else {
+                for (pkg in chunk) {
+                    val ok = runCmd("cmd", "package", "unsuspend", "--user", "0", pkg) || runCmd("pm", "unsuspend", pkg)
+                    if (ok) succeeded += pkg else failed += pkg
+                }
+            }
+        }
+        if (succeeded.isNotEmpty()) {
+            synchronized(watchdogLock) {
+                loadTrackedSuspendedLocked()
+                suspendedByUs.removeAll(succeeded)
+                saveTrackedSuspendedLocked()
+            }
+        }
+        return failed.toTypedArray()
+    }
+
+    override fun listThirdPartyPackages(): Array<String> {
+        val out = runCmdOutput("pm", "list", "packages", "-3")
+        if (out.isBlank()) return emptyArray()
+        return out.lineSequence()
+            .map(String::trim)
+            .filter { it.startsWith("package:") }
+            .map { it.removePrefix("package:").trim() }
+            .filter(String::isNotEmpty)
+            .distinct()
+            .toList()
+            .toTypedArray()
+    }
+
     override fun isPackageSuspended(packageName: String?): Boolean {
         val pkg = packageName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -689,6 +778,7 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
                 runCmd("appops", "set", appPkg, "RUN_ANY_IN_BACKGROUND", "allow")
                 runCmd("appops", "set", appPkg, "GET_USAGE_STATS", "allow")
                 runCmd("appops", "set", appPkg, "WAKE_LOCK", "allow")
+                runCmd("appops", "set", appPkg, "SCHEDULE_EXACT_ALARM", "allow")
                 runCmd("dumpsys", "deviceidle", "whitelist", "+$appPkg")
                 runCmd("am", "set-standby-bucket", appPkg, "active")
             }
@@ -742,14 +832,34 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         const val MAX_BINDER_JPEG_BYTES = 400_000
         const val WATCHDOG_INTERVAL_MS = 6_000L
         const val A11Y_REBIND_COOLDOWN_MS = 30_000L
+        const val BATCH_CHUNK_SIZE = 20
+        val PKG_SAFE_REGEX = Regex("^[A-Za-z0-9._]+$")
         val PROTECTED_PACKAGES = setOf(
             "android",
             "com.android.systemui",
             "com.android.settings",
             "com.android.phone",
+            "com.android.telecom",
+            "com.android.server.telecom",
             "com.android.dialer",
             "com.google.android.dialer",
+            "com.android.contacts",
+            "com.huawei.contacts",
+            "com.samsung.android.dialer",
+            "com.android.incallui",
+            "com.android.emergency",
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller",
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller",
+            "com.huawei.systemmanager",
+            "com.hihonor.systemmanager",
+            "com.huawei.android.launcher",
+            "com.hihonor.android.launcher",
             "moe.shizuku.privileged.api",
+            "com.google.android.gms",
+            "com.huawei.hwid",
+            "com.huawei.hms",
         )
 
         // AOSP DisplayManager virtual display flags (matches scrcpy --new-display).

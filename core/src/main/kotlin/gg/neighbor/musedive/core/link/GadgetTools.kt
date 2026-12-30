@@ -102,27 +102,35 @@ object GadgetTools {
             required = { param("plan", "string", "ADVPILOT 1 plan text.") },
             optional = { param("display", "string", DISPLAY_DESC) })
         tool("phone.app_lock",
-            "Inspect or manage app locking, auto-grouped Games/Social shared daily limits, YouTube daily limit, per-app block/unblock/unlimited overrides, Owner PIN, and tamper alerts.",
-            20000,
+            "Inspect or manage app locking, one-pass lock_all (all / except_camera_gallery) & restore_normal, night-lock/morning-unlock schedule, today-only extra time, Games/Social shared daily limits, per-app rules, Owner PIN, and tamper alerts.",
+            45000,
             required = {
-                param("action", "string", "One of: status, snapshot, list_apps, block, unblock, set_limit, set_unlimited, set_group_limit, move_group, reset_usage, set_enabled, set_pin, set_hide_recents, clear_alerts.")
+                param("action", "string", "One of: status, snapshot, list_apps, lock_all, restore_normal, grant_extra_time, set_schedule, block, unblock, set_limit, set_unlimited, set_group_limit, move_group, reset_usage, set_enabled, set_pin, set_hide_recents, clear_alerts.")
             },
             optional = {
                 param("package", "string", "Target app package name (e.g. com.google.android.youtube).")
                 param("name", "string", "App launcher label when package is not given.")
                 param("group", "string", "Group name: games, social, or ungrouped.")
-                param("minutes", "integer", "Daily limit in minutes (>= 0, or -1 for unlimited).")
-                param("duration_min", "integer", "Temporary unlock duration in minutes for action=unblock.")
+                param("target", "string", "Target for grant_extra_time: group:games, group:social, or package name.")
+                param("mode", "string", "Lock-all mode: all or except_camera_gallery.")
+                param("request_id", "string", "Idempotency key for queued lock_all, restore_normal, or grant_extra_time commands.")
+                param("expires_at_ms", "integer", "Optional epoch-ms expiry; expired commands are rejected instead of applied.")
+                param("source", "string", "Command origin tag: manual, schedule, or queued.")
+                param("night_lock_time", "string", "Daily night-lock time HH:mm local (default 23:30) for action=set_schedule.")
+                param("morning_unlock_time", "string", "Daily morning-unlock time HH:mm local (default 06:00) for action=set_schedule.")
+                param("days", "string", "Comma-separated ISO weekdays 1-7 for action=set_schedule (default 1,2,3,4,5,6,7).")
+                param("minutes", "integer", "Daily limit in minutes (>= 0, or -1 for unlimited) or today-only bonus minutes for grant_extra_time.")
+                param("duration_min", "integer", "Temporary unlock duration in minutes for action=unblock or grant_extra_time.")
                 param("category", "string", "Filter for list_apps: games_social (default) or all.")
                 param("all", "boolean", "Reset usage for all apps when action=reset_usage.")
-                param("enabled", "boolean", "Enable/disable flag for set_enabled or set_hide_recents.")
+                param("enabled", "boolean", "Enable/disable flag for set_enabled, set_hide_recents, or set_schedule.")
                 param("pin", "string", "4-8 digit Owner PIN for action=set_pin.")
             })
         tool("phone.parent_sync",
-            "Push child app-lock snapshots, front-screen JPEG frames, or immediate tamper/server alerts to an owner's Parent Mode MuseDive device, or query Parent Mode status.",
+            "Push child app-lock snapshots, front-screen JPEG frames, online presence heartbeats, or immediate tamper/server alerts to an owner's Parent Mode MuseDive device, or query Parent Mode status.",
             20000,
             required = {
-                param("action", "string", "One of: status, push_snapshot, push_frame, push_alert.")
+                param("action", "string", "One of: status, push_snapshot, push_frame, push_alert, child_online.")
             },
             optional = {
                 param("req_id", "string", "Correlation ID from a [MUSEDIVE_PARENT_SYNC req=...] request.")
@@ -136,6 +144,9 @@ object GadgetTools {
                 param("code", "string", "Alert code for action=push_alert (e.g. shizuku_server_died, settings_guard_triggered).")
                 param("message", "string", "Alert message for action=push_alert.")
                 param("epoch_ms", "integer", "Alert timestamp in epoch ms for action=push_alert.")
+                param("last_seen_ms", "integer", "Child device last-seen timestamp in epoch ms for action=child_online.")
+                param("battery_pct", "integer", "Child battery percentage 0-100 for action=child_online.")
+                param("charging", "boolean", "Whether child device is charging for action=child_online.")
             })
         tool("device.health",
             "Report Android MuseDive status: accessibility service, screenshots, input method access, Muse link, live status for both front and background displays, app-lock/tamper alerts, and parent-mode sync state.", 15000)
