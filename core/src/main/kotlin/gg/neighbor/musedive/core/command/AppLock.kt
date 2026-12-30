@@ -101,18 +101,7 @@ interface AppLockActions {
 
 /** Classifies games & social apps when OS category metadata is missing (e.g. HarmonyOS / AppGallery). */
 object AppLockClassifier {
-    val PROTECTED_PACKAGES: Set<String> = setOf(
-        "android",
-        "com.android.systemui",
-        "com.android.settings",
-        "com.android.phone",
-        "com.android.dialer",
-        "com.google.android.dialer",
-        "com.huawei.contacts",
-        "com.samsung.android.dialer",
-        "com.android.emergency",
-        "moe.shizuku.privileged.api",
-    )
+    val PROTECTED_PACKAGES: Set<String> = LockAllPackages.CRITICAL_SYSTEM_PACKAGES
 
     val SOCIAL_PACKAGES: Set<String> = setOf(
         "com.instagram.android",
@@ -170,7 +159,7 @@ object AppLockClassifier {
     }
 }
 
-/** Pure-Kotlin policy evaluator for per-app overrides and shared Games/Social daily pools. */
+/** Pure-Kotlin policy evaluator for per-app overrides, shared Games/Social daily pools, lock-all, and today-only extra time. */
 object AppLockEvaluator {
     fun effectiveGroup(packageName: String, detectedGroup: AppGroup, policy: AppLockPolicy): AppGroup =
         policy.rules[packageName]?.manualGroup ?: detectedGroup
@@ -203,10 +192,22 @@ object AppLockEvaluator {
         detectedGroups: Map<String, AppGroup>,
         nowMs: Long,
         protectedPackages: Set<String> = emptySet(),
+        lockAll: LockAllState = LockAllState(),
+        cameraGalleryAllowlist: Set<String> = emptySet(),
+        extraTime: ExtraTimeState = ExtraTimeState(),
     ): AppLockDecision {
         val group = effectiveGroup(packageName, detectedGroup, policy)
         val ownUsed = usageByPackage[packageName] ?: 0
-        if (!policy.enabled || packageName in AppLockClassifier.PROTECTED_PACKAGES || packageName in protectedPackages) {
+        if (packageName in AppLockClassifier.PROTECTED_PACKAGES || packageName in protectedPackages) {
+            return AppLockDecision(false, null, group, ownUsed, null, false)
+        }
+        if (lockAll.isLocked) {
+            val exemptByCameraGallery = lockAll.mode == LockAllMode.EXCEPT_CAMERA_GALLERY && packageName in cameraGalleryAllowlist
+            if (!exemptByCameraGallery) {
+                return AppLockDecision(true, "lock_all:${lockAll.mode.wire}", group, ownUsed, 0, false)
+            }
+        }
+        if (!policy.enabled) {
             return AppLockDecision(false, null, group, ownUsed, null, false)
         }
         val rule = policy.rules[packageName]
@@ -217,14 +218,15 @@ object AppLockEvaluator {
             AppOverrideMode.UNLIMITED -> return AppLockDecision(false, null, group, ownUsed, null, false)
             AppOverrideMode.BLOCK -> return AppLockDecision(true, "blocked_by_owner", group, ownUsed, 0, false)
             AppOverrideMode.LIMIT -> {
-                val limit = rule?.dailyLimitMinutes
-                val locked = limit != null && (limit <= 0 || ownUsed >= limit * 60)
+                val baseLimit = rule?.dailyLimitMinutes
+                val effectiveLimit = baseLimit?.let { it + extraTime.packageBonusMinutes(packageName) }
+                val locked = effectiveLimit != null && (effectiveLimit <= 0 || ownUsed >= effectiveLimit * 60)
                 return AppLockDecision(
                     locked = locked,
                     reason = if (locked) "daily_limit_reached" else null,
                     group = group,
                     usedSeconds = ownUsed,
-                    limitMinutes = limit,
+                    limitMinutes = effectiveLimit,
                     isGroupLimit = false,
                 )
             }
@@ -237,14 +239,15 @@ object AppLockEvaluator {
                 if (groupLimit == null) {
                     return AppLockDecision(false, null, group, ownUsed, null, false)
                 }
+                val effectiveGroupLimit = groupLimit + extraTime.groupBonusMinutes(group)
                 val groupUsed = groupUsedSeconds(group, usageByPackage, detectedGroups, policy)
-                val locked = groupLimit <= 0 || groupUsed >= groupLimit * 60
+                val locked = effectiveGroupLimit <= 0 || groupUsed >= effectiveGroupLimit * 60
                 return AppLockDecision(
                     locked = locked,
                     reason = if (locked) "group_limit_reached:${group.wire}" else null,
                     group = group,
                     usedSeconds = groupUsed,
-                    limitMinutes = groupLimit,
+                    limitMinutes = effectiveGroupLimit,
                     isGroupLimit = true,
                 )
             }
@@ -258,14 +261,18 @@ object AppLockEvaluator {
         usageByPackage: Map<String, Int>,
         nowMs: Long,
         protectedPackages: Set<String> = emptySet(),
+        lockAll: LockAllState = LockAllState(),
+        cameraGalleryAllowlist: Set<String> = emptySet(),
+        extraTime: ExtraTimeState = ExtraTimeState(),
+        extraCandidatePackages: Collection<String> = emptyList(),
     ): Set<String> {
-        if (!policy.enabled) return emptySet()
+        if (!policy.enabled && !lockAll.isLocked) return emptySet()
         val detected = installed.associate { it.packageName to it.detectedGroup }
-        val allPkgs = installed.mapTo(linkedSetOf()) { it.packageName } + policy.rules.keys
+        val allPkgs = installed.mapTo(linkedSetOf()) { it.packageName } + policy.rules.keys + extraCandidatePackages
         val locked = linkedSetOf<String>()
         for (pkg in allPkgs) {
             val det = detected[pkg] ?: AppLockClassifier.classify(pkg, -1)
-            if (evaluate(pkg, det, policy, usageByPackage, detected, nowMs, protectedPackages).locked) {
+            if (evaluate(pkg, det, policy, usageByPackage, detected, nowMs, protectedPackages, lockAll, cameraGalleryAllowlist, extraTime).locked) {
                 locked += pkg
             }
         }

@@ -36,6 +36,27 @@ object ChildRelayPrompt {
             "Reply OK."
     }
 
+    /** Sent when the child phone connects or wakes on keepalive so Parent flushes queued offline commands immediately. */
+    fun deviceOnline(
+        epochMs: Long,
+        lockMode: String,
+        batteryPct: Int?,
+        charging: Boolean?,
+        statusJson: String? = null,
+    ): String {
+        val extras = buildString {
+            batteryPct?.let { append(", battery_pct=$it") }
+            charging?.let { append(", charging=$it") }
+            if (!statusJson.isNullOrBlank()) {
+                val safe = statusJson.replace('"', '\'').take(1600)
+                append(", status_json=\"$safe\"")
+            }
+        }
+        return "[MUSEDIVE_CHILD_ONLINE epoch_ms=$epochMs lock_mode=$lockMode] " +
+            "Child device is online now. Immediately notify the parent's MuseDive device using " +
+            "phone.parent_sync(action=\"child_online\", last_seen_ms=$epochMs$extras). Reply OK."
+    }
+
     /** Encodes structured metadata into the alert message so ParentScreen can offer one-tap Approve. */
     fun encodeTimeRequestMessage(
         targetKey: String,

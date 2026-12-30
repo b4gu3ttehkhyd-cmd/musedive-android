@@ -6,10 +6,11 @@ package gg.neighbor.musedive.applock
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
 
-/** Auto-classifies newly installed apps and immediately suspends them if their group is already locked. */
+/** Auto-classifies newly installed apps and immediately suspends them if their group or lock-all is active. */
 class PackageInstallReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
@@ -19,26 +20,68 @@ class PackageInstallReceiver : BroadcastReceiver() {
     }
 }
 
-/** Restores MuseLinkService on boot or watchdog alarm ping and flags reboot_needs_adb until ADB starts the server. */
+/**
+ * Handles reboot recovery, watchdog restart, local night-lock/morning-unlock schedule alarms,
+ * Doze sleep keepalive pings, and clock/timezone tamper detection.
+ */
 class BootAndWatchdogReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val app = context.museDive
         when (intent?.action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_LOCKED_BOOT_COMPLETED -> {
-                app.appLock.recordAlert(
-                    "reboot_needs_adb",
-                    "Phone rebooted: already-suspended apps stay suspended, run ADB start command to re-enable embedded server.",
-                )
+                if (!app.appLock.isParentDevice()) {
+                    app.appLock.onBootCompleted()
+                }
                 if (app.prefs.agreed.value && app.prefs.shouldRun && !MuseLinkService.running.value) {
                     MuseLinkService.start(context)
+                }
+            }
+            Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
+                if (!app.appLock.isParentDevice()) {
+                    app.appLock.onSystemClockChanged(intent.action ?: "time_changed")
                 }
             }
             ACTION_WATCHDOG_RESTART -> {
                 if (app.prefs.agreed.value && app.prefs.shouldRun && !MuseLinkService.running.value) {
-                    app.appLock.recordAlert("service_restarted", "MuseLinkService restarted by watchdog.")
+                    if (!app.appLock.isParentDevice()) {
+                        app.appLock.recordAlert("service_restarted", "MuseLinkService restarted by watchdog.")
+                    }
                     MuseLinkService.start(context)
                 }
             }
+            LockScheduleManager.ACTION_SCHEDULE_NIGHT_LOCK -> {
+                if (!app.appLock.isParentDevice()) {
+                    holdBriefWakeLock(context, "musedive:night_lock", 15_000L)
+                    app.appLock.onScheduledNightLockAlarm()
+                }
+            }
+            LockScheduleManager.ACTION_SCHEDULE_MORNING_UNLOCK -> {
+                if (!app.appLock.isParentDevice()) {
+                    holdBriefWakeLock(context, "musedive:morning_unlock", 15_000L)
+                    app.appLock.onScheduledMorningUnlockAlarm()
+                }
+            }
+            LockScheduleManager.ACTION_KEEPALIVE_PING -> {
+                if (!app.appLock.isParentDevice() && app.prefs.agreed.value && app.prefs.shouldRun) {
+                    holdBriefWakeLock(context, "musedive:keepalive", 12_000L)
+                    val svc = MuseLinkService.instance
+                    if (svc != null) {
+                        svc.onSleepKeepalivePing()
+                    } else {
+                        MuseLinkService.start(context)
+                    }
+                    LockScheduleManager.scheduleKeepalivePing(context)
+                }
+            }
+        }
+    }
+
+    private fun holdBriefWakeLock(context: Context, tag: String, timeoutMs: Long) {
+        runCatching {
+            val pm = context.getSystemService(PowerManager::class.java) ?: return
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag)
+            wl.setReferenceCounted(false)
+            wl.acquire(timeoutMs)
         }
     }
 

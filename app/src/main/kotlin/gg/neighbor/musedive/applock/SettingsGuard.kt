@@ -34,6 +34,9 @@ object SettingsGuard {
     private val DEVICE_ADMIN_WORDS = listOf("device admin", "admin app", "deactivate", "设备管理", "取消激活")
     private val ACCESSIBILITY_WORDS = listOf("accessibility", "use musedive", "无障碍", "辅助功能", "已安装的服务")
     private val OVERLAY_WORDS = listOf("appear on top", "display over", "draw over", "app launch", "悬浮窗", "应用启动管理")
+    private val USAGE_ACCESS_WORDS = listOf("usage access", "usage data access", "permit usage access", "使用情况访问", "有权查看使用情况")
+    private val BATTERY_WORDS = listOf("battery optimization", "battery usage", "background restriction", "restrict background", "电池优化", "后台限制", "耗电保护")
+    private val DATE_TIME_WORDS = listOf("date & time", "date and time", "set time", "set date", "time zone", "set time automatically", "日期和时间", "设置时间", "设置日期", "时区")
 
     fun isGuardedHostPackage(packageName: String?): Boolean =
         packageName != null && packageName in GUARDED_PACKAGES
@@ -41,7 +44,7 @@ object SettingsGuard {
     /**
      * Inspects up to 120 visible nodes in the active Settings/Installer/Shizuku window.
      * Returns a tamper tag (`uninstall`, `force_stop`, `device_admin`, `accessibility_settings`, `overlay_settings`,
-     * or `shizuku_tamper`) or null if this page does not threaten MuseDive.
+     * `usage_access_settings`, `battery_settings`, `date_time`, or `shizuku_tamper`) or null if this page does not threaten MuseDive.
      */
     fun detectTamperTarget(packageName: String?, root: AccessibilityNodeInfo?, eventText: String = ""): String? {
         if (!isGuardedHostPackage(packageName)) return null
@@ -64,15 +67,20 @@ object SettingsGuard {
             if (SHIZUKU_STOP_WORDS.any { it in text }) {
                 return "shizuku_tamper"
             }
+            if (DATE_TIME_WORDS.any { it in text }) {
+                return "date_time"
+            }
             return null
         }
 
         return when {
             DEVICE_ADMIN_WORDS.any { it in text } -> "device_admin"
             ACCESSIBILITY_WORDS.any { it in text } -> "accessibility_settings"
+            USAGE_ACCESS_WORDS.any { it in text } -> "usage_access_settings"
             UNINSTALL_WORDS.any { it in text } -> "uninstall"
             FORCE_STOP_WORDS.any { it in text } -> "force_stop"
             OVERLAY_WORDS.any { it in text } -> "overlay_settings"
+            BATTERY_WORDS.any { it in text } -> "battery_settings"
             else -> null
         }
     }

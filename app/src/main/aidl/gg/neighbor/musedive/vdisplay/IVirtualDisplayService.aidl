@@ -24,4 +24,7 @@ interface IVirtualDisplayService {
     boolean isEmbeddedServer() = 17;
     int unsuspendAll(in String[] knownPackages) = 18;
     boolean rebindAccessibility(String a11yComponent) = 19;
+    String[] suspendPackagesBatch(in String[] packages) = 20;
+    String[] unsuspendPackagesBatch(in String[] packages) = 21;
+    String[] listThirdPartyPackages() = 22;
 }
