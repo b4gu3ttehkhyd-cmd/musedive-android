@@ -423,13 +423,14 @@ class VirtualDisplayController(context: Context) {
                     failed += toVerify
                     return failed
                 }
-            for (pkg in stillSuspended) {
+            val remaining = stillSuspended.toList()
+            for ((idx, pkg) in remaining.withIndex()) {
                 val retryOk = try {
                     stub.setPackageSuspended(pkg, false)
                 } catch (_: RemoteException) {
                     if (!isBinderAlive(stub)) {
                         handleRemoteLost()
-                        failed += stillSuspended
+                        failed += remaining.subList(idx, remaining.size)
                         return failed
                     }
                     false
@@ -441,7 +442,7 @@ class VirtualDisplayController(context: Context) {
                 } catch (_: RemoteException) {
                     if (!isBinderAlive(stub)) {
                         handleRemoteLost()
-                        failed += pkg
+                        failed += remaining.subList(idx, remaining.size)
                         return failed
                     }
                     true
@@ -454,6 +455,10 @@ class VirtualDisplayController(context: Context) {
             }
         }
         return failed
+    }
+
+    internal fun attachRemoteForTest(service: IVirtualDisplayService?) {
+        remote = service
     }
 
     fun listThirdPartyPackages(): List<String> = callShellRemote(emptyList()) {
