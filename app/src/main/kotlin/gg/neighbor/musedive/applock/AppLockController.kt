@@ -138,8 +138,9 @@ class AppLockController internal constructor(
     private val homePackagesOverride: (() -> Set<String>)?,
     private val imePackagesOverride: (() -> Set<String>)?,
     private val cameraGalleryOverride: (() -> Set<String>)?,
+    private val installedStoresOverride: (() -> Set<String>)? = null,
 ) : AppLockActions {
-    constructor(context: Context) : this(context, null, null, null, null, null, null)
+    constructor(context: Context) : this(context, null, null, null, null, null, null, null)
 
     private val app = context.applicationContext
     private val museApp by lazy { app.museDive }
@@ -285,6 +286,8 @@ class AppLockController internal constructor(
         prefs.isChildRole() && !isParentDevice() && synchronized(lock) { policy.hideFromRecents }
 
     fun hasSuspendedPackages(): Boolean = synchronized(lock) { suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty() }
+
+    fun isOverlayBlocked(packageName: String): Boolean = synchronized(lock) { packageName in overlayBlockedPackages }
 
     /** Immediately stops watchdog, cancels schedules, clears lock-all/overlays, and unsuspends any local apps when entering Parent Mode. */
     fun onSwitchedToParentMode() {
@@ -548,18 +551,40 @@ class AppLockController internal constructor(
         val hadSuspended: Boolean
         synchronized(lock) {
             policy = policy.copy(enabled = false, hideFromRecents = false)
-            hadSuspended = suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty()
-            knownSuspended = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
+            val prevLockAllSuspended = lockAllState.suspendedPackages
+            lockAllState = LockAllState()
+            hadSuspended = suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty() || prevLockAllSuspended.isNotEmpty()
+            knownSuspended = (
+                suspendedPackages +
+                    pendingUnsuspend +
+                    prevLockAllSuspended +
+                    policy.rules.keys +
+                    AppLockPolicy.YOUTUBE_PACKAGE +
+                    LockAllPackages.ALL_APP_STORE_PACKAGES
+                ).distinct()
             overlayBlockedPackages.clear()
             persistPolicyLocked()
+            persistLockAllLocked()
         }
         val serverUp = vd.isServerConnected
         if (serverUp) {
             runCatching { vd.configureWatchdog(false, app.packageName, "", "", emptyList()) }
-            runCatching { vd.unsuspendAll(knownSuspended) }
+            val serverTracked = runCatching { vd.listTrackedSuspendedPackages() }.getOrDefault(emptyList())
+            val allCandidates = (knownSuspended + serverTracked).distinct()
+            runCatching { vd.unsuspendAll(allCandidates) }
+            val stillSuspended = runCatching { vd.filterSuspendedPackages(allCandidates) }.getOrDefault(emptySet())
+            val finalFailed = if (stillSuspended.isNotEmpty()) {
+                unsuspendVerified(stillSuspended.toList())
+            } else {
+                emptySet()
+            }
             synchronized(lock) {
                 suspendedPackages.clear()
                 pendingUnsuspend.clear()
+                if (finalFailed.isNotEmpty()) {
+                    suspendedPackages += finalFailed
+                    pendingUnsuspend += finalFailed
+                }
                 persistSuspensionStateLocked()
             }
         }
@@ -583,7 +608,15 @@ class AppLockController internal constructor(
         val toUnsuspend: List<String>
         synchronized(lock) {
             policy = policy.copy(enabled = false, hideFromRecents = false)
-            toUnsuspend = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
+            toUnsuspend = (
+                suspendedPackages +
+                    pendingUnsuspend +
+                    lockAllState.suspendedPackages +
+                    policy.rules.keys +
+                    AppLockPolicy.YOUTUBE_PACKAGE +
+                    LockAllPackages.ALL_APP_STORE_PACKAGES
+                ).distinct()
+            lockAllState = LockAllState()
             suspendedPackages.clear()
             pendingUnsuspend.clear()
             overlayBlockedPackages.clear()
@@ -661,6 +694,8 @@ class AppLockController internal constructor(
     private fun isPushWorthyAlert(code: String): Boolean =
         code.startsWith("tamper_attempt") ||
             code.startsWith("suspend_reasserted") ||
+            code.startsWith("store_suspend_failed") ||
+            code.startsWith("suspend_failed") ||
             code == "accessibility_disabled" ||
             code == "device_admin_disabled" ||
             code == "shizuku_server_died" ||

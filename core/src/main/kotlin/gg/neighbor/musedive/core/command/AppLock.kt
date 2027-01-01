@@ -231,6 +231,16 @@ object AppLockEvaluator {
                 )
             }
             AppOverrideMode.INHERIT -> {
+                if (LockAllPackages.isAppStorePackage(packageName)) {
+                    return AppLockDecision(
+                        locked = true,
+                        reason = "app_store_blocked",
+                        group = group,
+                        usedSeconds = ownUsed,
+                        limitMinutes = 0,
+                        isGroupLimit = false,
+                    )
+                }
                 val groupLimit = when (group) {
                     AppGroup.GAMES -> policy.gamesLimitMinutes
                     AppGroup.SOCIAL -> policy.socialLimitMinutes
