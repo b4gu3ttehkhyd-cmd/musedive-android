@@ -82,6 +82,7 @@ class MuseLinkService : Service() {
     }
 
     val isWifiLockHeld: Boolean get() = wifiLock?.isHeld == true
+    val isConnected: Boolean get() = connection?.session?.isRegistered == true
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -215,6 +216,9 @@ class MuseLinkService : Service() {
         dispatcher.stopAll()
         scope.cancel()
         app.status.link.value = AppStatus.Link.Off
+        if (app.appLock.isParentDevice()) {
+            app.parentSync.onParentLinkDisconnected()
+        }
         getSystemService(NotificationManager::class.java).cancel(Notifications.ID_WORK)
         super.onDestroy()
     }
@@ -381,6 +385,9 @@ class MuseLinkService : Service() {
                 app.appLock.maybeRebindAccessibilityAsync()
             }
         } else {
+            if (app.appLock.isParentDevice()) {
+                app.parentSync.onParentLinkDisconnected()
+            }
             dispatcher.museGone()
         }
     }

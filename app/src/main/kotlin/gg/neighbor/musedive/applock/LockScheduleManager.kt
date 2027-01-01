@@ -9,12 +9,13 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
+import gg.neighbor.musedive.core.command.ChildPresencePolicy
 import gg.neighbor.musedive.core.command.LockSchedule
 
 /**
  * Arms exact Doze-exempt alarms for:
  * - Local scheduled night-lock / morning-unlock (fires reliably even when offline)
- * - Child sleep keepalive ping (wakes CPU briefly every ~4 min when screen is off to keep Noise WebSocket online)
+ * - Child sleep keepalive ping (wakes CPU briefly every ~3 min when screen is off to keep Noise WebSocket online)
  */
 object LockScheduleManager {
     const val ACTION_SCHEDULE_NIGHT_LOCK = "gg.neighbor.musedive.SCHEDULE_NIGHT_LOCK"
@@ -24,7 +25,7 @@ object LockScheduleManager {
     private const val REQ_NIGHT_LOCK = 4301
     private const val REQ_MORNING_UNLOCK = 4302
     private const val REQ_KEEPALIVE = 4303
-    const val KEEPALIVE_INTERVAL_MS = 4L * 60_000L
+    const val KEEPALIVE_INTERVAL_MS = ChildPresencePolicy.HEARTBEAT_SLEEP_INTERVAL_MS
 
     fun syncScheduleAlarms(context: Context, schedule: LockSchedule, isParentDevice: Boolean) {
         if (isParentDevice || !schedule.enabled) {

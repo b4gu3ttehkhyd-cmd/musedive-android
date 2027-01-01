@@ -52,6 +52,9 @@ import gg.neighbor.musedive.core.command.AppGroup
 import gg.neighbor.musedive.core.command.AppOverrideMode
 import gg.neighbor.musedive.core.command.ChildAppEntry
 import gg.neighbor.musedive.core.command.ChildGroupUsage
+import gg.neighbor.musedive.core.command.ChildOnlineState
+import gg.neighbor.musedive.core.command.ChildPresence
+import gg.neighbor.musedive.core.command.ChildPresencePolicy
 import gg.neighbor.musedive.core.command.CommandKind
 import gg.neighbor.musedive.core.command.ExtraTimeState
 import gg.neighbor.musedive.core.command.LockAllMode
@@ -74,6 +77,93 @@ import java.util.Base64
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.delay
+
+/** Pure presentation model for the Parent Mode child-online status indicator, derived solely from [ChildPresence]. */
+internal data class ParentPresenceUi(
+    val isOnline: Boolean,
+    val badgeText: String,
+    val badgeColor: Color,
+    val lampColor: Color,
+    val lampLit: Boolean,
+    val detailText: String,
+    val statusLabel: String,
+) {
+    companion object {
+        fun from(
+            presence: ChildPresence,
+            batteryPct: Int? = null,
+            charging: Boolean? = null,
+            clockLabel: (Long) -> String = ::formatClock,
+        ): ParentPresenceUi {
+            val batterySuffix = batteryPct?.let { pct ->
+                "  •  ${pct}%${if (charging == true) " ⚡" else ""}"
+            }.orEmpty()
+            val seenSuffix = if (presence.hasBeenSeen) {
+                val ageText = presence.ageMs?.let(ChildPresencePolicy::formatRelativeAge) ?: "unknown"
+                val clock = clockLabel(presence.lastSeenMs)
+                val clockPart = if (clock.isNotEmpty()) " ($clock)" else ""
+                "Last seen $ageText$clockPart"
+            } else {
+                ""
+            }
+            return when (presence.state) {
+                ChildOnlineState.ONLINE -> ParentPresenceUi(
+                    isOnline = true,
+                    badgeText = "ONLINE",
+                    badgeColor = Signal.done,
+                    lampColor = Signal.done,
+                    lampLit = true,
+                    detailText = "$seenSuffix$batterySuffix",
+                    statusLabel = presence.statusLabel,
+                )
+                ChildOnlineState.OFFLINE -> {
+                    val parentDisconnected = presence.reason == ChildPresencePolicy.REASON_PARENT_DISCONNECTED
+                    val color = if (parentDisconnected) Signal.hero else Signal.stop
+                    val badge = if (parentDisconnected) "PARENT OFFLINE" else "OFFLINE"
+                    val detail = when {
+                        parentDisconnected && seenSuffix.isNotEmpty() ->
+                            "Connect Muse to update  •  $seenSuffix"
+                        parentDisconnected ->
+                            "Connect Muse on Home screen to check child status"
+                        presence.reason == ChildPresencePolicy.REASON_UNREACHABLE && seenSuffix.isNotEmpty() ->
+                            "Child unreachable  •  $seenSuffix$batterySuffix"
+                        presence.reason == ChildPresencePolicy.REASON_UNREACHABLE ->
+                            "Child unreachable — tap Refresh Now"
+                        seenSuffix.isNotEmpty() ->
+                            "$seenSuffix$batterySuffix"
+                        else ->
+                            "Child offline"
+                    }
+                    ParentPresenceUi(
+                        isOnline = false,
+                        badgeText = badge,
+                        badgeColor = color,
+                        lampColor = color,
+                        lampLit = true,
+                        detailText = detail,
+                        statusLabel = presence.statusLabel,
+                    )
+                }
+                ChildOnlineState.UNKNOWN -> {
+                    val parentDisconnected = presence.reason == ChildPresencePolicy.REASON_PARENT_DISCONNECTED
+                    ParentPresenceUi(
+                        isOnline = false,
+                        badgeText = if (parentDisconnected) "PARENT OFFLINE" else "NOT SEEN",
+                        badgeColor = if (parentDisconnected) Signal.hero else Signal.socket,
+                        lampColor = if (parentDisconnected) Signal.hero else Signal.socket,
+                        lampLit = parentDisconnected,
+                        detailText = if (parentDisconnected) {
+                            "Connect Muse on Home screen to check child status"
+                        } else {
+                            "Child not seen yet — tap Refresh Now"
+                        },
+                        statusLabel = presence.statusLabel,
+                    )
+                }
+            }
+        }
+    }
+}
 
 private enum class AppFilter(val label: String) {
     ALL("All"),
@@ -100,13 +190,15 @@ fun ParentScreen(onBack: () -> Unit) {
     val statusNote by controller.statusNote.collectAsState()
     val error by controller.error.collectAsState()
     val pendingCommands by controller.pendingCommands.collectAsState()
-    val childLastSeenMs by controller.childLastSeenMs.collectAsState()
+    val childPresence by controller.childPresence.collectAsState()
 
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
+        controller.refreshPresence()
         while (true) {
-            delay(15_000L)
+            delay(ChildPresencePolicy.STALE_CHECK_TICK_MS)
             nowMs = System.currentTimeMillis()
+            controller.refreshPresence(nowMs)
         }
     }
 
@@ -127,8 +219,12 @@ fun ParentScreen(onBack: () -> Unit) {
 
     LaunchedEffect(Unit) {
         controller.markAlertsRead()
-        if (snapshot == null && link == AppStatus.Link.Ready) {
-            controller.refreshSnapshot()
+    }
+    LaunchedEffect(link) {
+        val connected = link == AppStatus.Link.Ready
+        controller.onParentLinkStateChanged(connected)
+        if (connected) {
+            controller.refreshSnapshotIfStale()
         }
     }
     DisposableEffect(Unit) {
@@ -215,17 +311,14 @@ fun ParentScreen(onBack: () -> Unit) {
                 )
             }
 
-            // Target child + Last Seen + Sync bar
+            // Target child + Online Status + Last Seen + Sync bar
             val snap = snapshot
             val activePendingCount = pendingCommands.count { it.status.isActive }
-            val lastSeenEffective = maxOf(childLastSeenMs, snap?.lastSeenMs ?: 0L, snap?.syncedAtMs ?: 0L)
-            val ageMs = if (lastSeenEffective > 0L) (nowMs - lastSeenEffective).coerceAtLeast(0L) else Long.MAX_VALUE
-            val presenceColor = when {
-                lastSeenEffective <= 0L -> Signal.socket
-                ageMs < 3L * 60_000L -> Signal.done
-                ageMs < 15L * 60_000L -> Signal.hero
-                else -> Signal.stop
-            }
+            val presenceUi = ParentPresenceUi.from(
+                presence = childPresence,
+                batteryPct = snap?.batteryPct,
+                charging = snap?.charging,
+            )
 
             Module {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -244,23 +337,22 @@ fun ParentScreen(onBack: () -> Unit) {
                     )
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Lamp(color = presenceColor, lit = lastSeenEffective > 0L, size = 10.dp)
+                    Lamp(color = presenceUi.lampColor, lit = presenceUi.lampLit, size = 10.dp)
                     Spacer(Modifier.width(Space.s))
-                    val lastSeenText = if (lastSeenEffective > 0L) {
-                        "Last seen ${formatRelativeAge(ageMs)} (${formatClock(lastSeenEffective)})"
-                    } else {
-                        "Child not seen yet"
-                    }
-                    val batterySuffix = snap?.batteryPct?.let { pct ->
-                        "  •  ${pct}%${if (snap.charging == true) " ⚡" else ""}"
-                    }.orEmpty()
                     Text(
-                        lastSeenText + batterySuffix,
+                        presenceUi.badgeText,
+                        style = MuseType.mono,
+                        color = presenceUi.badgeColor,
+                    )
+                    Spacer(Modifier.width(Space.s))
+                    Text(
+                        presenceUi.detailText,
                         style = MuseType.small,
                         color = palette.ink,
                         modifier = Modifier.weight(1f),
                     )
                     if (activePendingCount > 0) {
+                        Spacer(Modifier.width(Space.xs))
                         Text("$activePendingCount pending", style = MuseType.mono, color = Signal.hero)
                     }
                 }
@@ -512,6 +604,12 @@ fun ParentScreen(onBack: () -> Unit) {
             // Child Health & Protection Status
             Module {
                 Text("Child Status", style = MuseType.phase)
+                StatusRow(
+                    name = "Child phone",
+                    ok = childPresence.isOnline,
+                    value = presenceUi.statusLabel,
+                    onOff = presenceUi.statusLabel,
+                )
                 if (snap == null) {
                     Text(
                         "Not synced yet. Make sure both phones are connected to Muse, then tap Refresh Now.",
@@ -833,16 +931,6 @@ private fun QueueItemRow(
             Spacer(Modifier.width(Space.xs))
             SmallChip("Cancel", selected = false, onClick = onCancel)
         }
-    }
-}
-
-private fun formatRelativeAge(ageMs: Long): String {
-    val sec = (ageMs / 1000L).coerceAtLeast(0L)
-    return when {
-        sec < 60L -> "just now"
-        sec < 3600L -> "${sec / 60L}m ago"
-        sec < 86400L -> "${sec / 3600L}h ${(sec % 3600L) / 60L}m ago"
-        else -> "${sec / 86400L}d ago"
     }
 }
 

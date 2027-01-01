@@ -29,6 +29,7 @@ import gg.neighbor.musedive.core.command.AppLockJson
 import gg.neighbor.musedive.core.command.AppLockPolicy
 import gg.neighbor.musedive.core.command.AppLockRule
 import gg.neighbor.musedive.core.command.AppOverrideMode
+import gg.neighbor.musedive.core.command.ChildPresencePolicy
 import gg.neighbor.musedive.core.command.ChildRelayPrompt
 import gg.neighbor.musedive.core.command.ExtraTimeState
 import gg.neighbor.musedive.core.command.InstalledAppMeta
@@ -182,7 +183,7 @@ class AppLockController internal constructor(
     @Volatile private var lastScreenOnMs: Long = 0L
     @Volatile private var clockAnchorWallMs: Long = System.currentTimeMillis()
     @Volatile private var clockAnchorElapsedMs: Long = SystemClock.elapsedRealtime()
-    @Volatile private var lastOnlineBeaconMs: Long = 0L
+    @Volatile private var lastOnlineBeaconMs: Long = -1L
     @Volatile private var lastScheduleCheckMs: Long = 0L
     @Volatile private var lastTimeRequestMs: Long = 0L
     @Volatile private var consecutivePinFailures: Int = 0
@@ -678,13 +679,15 @@ class AppLockController internal constructor(
 
     fun sendDeviceOnlineBeaconAsync(force: Boolean) {
         if (isParentDevice()) return
+        val svc = MuseLinkService.instance ?: return
+        if (!svc.isConnected) return
         val nowElapsed = SystemClock.elapsedRealtime()
-        val cooldown = if (force) ONLINE_BEACON_MIN_MS else ONLINE_BEACON_PERIODIC_MS
-        if (nowElapsed - lastOnlineBeaconMs < cooldown) return
+        if (!ChildPresencePolicy.shouldSendChildHeartbeat(lastOnlineBeaconMs, nowElapsed, force)) return
         if (!sendingOnlineBeacon.compareAndSet(false, true)) return
         relayScope.launch {
             try {
-                val svc = MuseLinkService.instance ?: return@launch
+                val liveSvc = MuseLinkService.instance ?: return@launch
+                if (!liveSvc.isConnected) return@launch
                 val nowMs = System.currentTimeMillis()
                 val (batteryPct, charging) = readBatteryInfo()
                 val compactStatus = buildStatusJson(compact = true).toString()
@@ -696,13 +699,15 @@ class AppLockController internal constructor(
                     charging = charging,
                     statusJson = compactStatus,
                 )
-                val outcome = svc.sendParentRelay(
+                val outcome = liveSvc.sendParentRelay(
                     chatId = CHILD_ALERT_CHAT_UUID,
                     message = prompt,
                     isSatisfied = { false },
                     onReply = {},
                 )
-                if (outcome is ParentRelayTurn.Outcome.Completed) {
+                if (outcome is ParentRelayTurn.Outcome.Completed &&
+                    (outcome.satisfiedByPush || outcome.replies.isNotEmpty())
+                ) {
                     lastOnlineBeaconMs = SystemClock.elapsedRealtime()
                 }
             } finally {
@@ -716,6 +721,7 @@ class AppLockController internal constructor(
         val now = System.currentTimeMillis()
         if (interactive) {
             lastScreenOnMs = now
+            sendDeviceOnlineBeaconAsync(force = false)
         } else {
             lastScreenOffMs = now
             flushUsageNow()
@@ -962,6 +968,13 @@ class AppLockController internal constructor(
             if (synchronized(lock) { lockSchedule.enabled }) {
                 checkScheduleCatchUpAsync()
             }
+        }
+
+        // Periodic child online heartbeat while Muse link is connected (awake or backgrounded).
+        if (MuseLinkService.instance?.isConnected == true &&
+            ChildPresencePolicy.shouldSendChildHeartbeat(lastOnlineBeaconMs, nowElapsed, force = false)
+        ) {
+            sendDeviceOnlineBeaconAsync(force = false)
         }
 
         // Authoritative sync from Android UsageStatsManager every ~10s so limits fire even across Accessibility gaps.
@@ -2497,8 +2510,8 @@ class AppLockController internal constructor(
         private const val USAGE_STATS_SYNC_INTERVAL_MS = 10_000L
         private const val SCHEDULE_CHECK_INTERVAL_MS = 30_000L
         private const val CLOCK_TAMPER_THRESHOLD_MS = 120_000L
-        private const val ONLINE_BEACON_MIN_MS = 45_000L
-        private const val ONLINE_BEACON_PERIODIC_MS = 10L * 60_000L
+        private const val ONLINE_BEACON_MIN_MS = ChildPresencePolicy.HEARTBEAT_MIN_COOLDOWN_MS
+        private const val ONLINE_BEACON_PERIODIC_MS = ChildPresencePolicy.HEARTBEAT_AWAKE_INTERVAL_MS
         private const val TIME_REQUEST_COOLDOWN_MS = 60_000L
         private val CHILD_ALERT_CHAT_UUID: UUID = UUID.fromString("4d757365-4368-496c-8441-6c6572740001")
     }

@@ -616,7 +616,11 @@ fun ParentSettingsPage(onOpenParentDashboard: () -> Unit, onBack: () -> Unit) {
     val parentMode by app.prefs.parentMode.collectAsState()
     val childLabel by app.prefs.parentChildLabel.collectAsState()
     val unreadAlerts by app.parentSync.unreadAlerts.collectAsState()
-    val snapshot by app.parentSync.snapshot.collectAsState()
+    val childPresence by app.parentSync.childPresence.collectAsState()
+
+    LaunchedEffect(Unit) {
+        app.parentSync.refreshPresence()
+    }
 
     var showSwitchToParentPin by remember { mutableStateOf(false) }
     var showChangePin by remember { mutableStateOf(false) }
@@ -695,10 +699,10 @@ fun ParentSettingsPage(onOpenParentDashboard: () -> Unit, onBack: () -> Unit) {
             Module {
                 Text("Remote Child Control", style = MuseType.phase)
                 StatusRow(
-                    name = "Target child phone",
-                    ok = snapshot != null,
-                    value = childLabel,
-                    onOff = childLabel,
+                    name = childLabel,
+                    ok = childPresence.isOnline,
+                    value = childPresence.statusLabel,
+                    onOff = childPresence.statusLabel,
                 )
                 val dashLabel = if (unreadAlerts > 0) {
                     "Open Parent Dashboard ($unreadAlerts alerts)"
