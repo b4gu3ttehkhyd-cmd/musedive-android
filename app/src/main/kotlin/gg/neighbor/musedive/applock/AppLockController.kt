@@ -1475,7 +1475,10 @@ class AppLockController(context: Context) : AppLockActions {
         val toSuspend: List<String>
         synchronized(lock) {
             // Never unsuspend Play Store / AppMarket or anything that should remain locked under normal caps.
-            toUnsuspend = ((suspendedPackages + pendingUnsuspend) - desiredLocked - LockAllPackages.APP_STORE_PACKAGES).toList()
+            // Include every installed candidate, not only tracked suspendedPackages: if tracking
+            // was lost (reboot, restore already ran, server restart) Android may still have apps
+            // suspended while our set is empty, and restore must clear that real state.
+            toUnsuspend = ((installedSet + suspendedPackages + pendingUnsuspend) - desiredLocked - LockAllPackages.APP_STORE_PACKAGES - protectedPackages()).toList()
             toSuspend = desiredLocked.filter { it !in suspendedPackages }
         }
 

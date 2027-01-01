@@ -454,14 +454,17 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             return false
         }
         val cmd = if (suspended) "suspend" else "unsuspend"
-        val ok = runCmd("cmd", "package", cmd, "--user", "0", pkg) || runCmd("pm", cmd, pkg)
+        val ok = setSuspendedVerified(pkg, suspended)
         if (!ok) {
             lastErr = "${cmd}_failed:$pkg"
             return false
         }
         synchronized(watchdogLock) {
             loadTrackedSuspendedLocked()
-            if (suspended) suspendedByUs += pkg else suspendedByUs.remove(pkg)
+            if (suspended) suspendedByUs += pkg else {
+                suspendedByUs.remove(pkg)
+                watchdogLockedPackages = watchdogLockedPackages.filterNot { it == pkg }
+            }
             saveTrackedSuspendedLocked()
         }
         if (suspended) {
@@ -482,7 +485,7 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         var unsuspendedCount = 0
         val cleared = linkedSetOf<String>()
         for (pkg in targets) {
-            val ok = runCmd("cmd", "package", "unsuspend", "--user", "0", pkg) || runCmd("pm", "unsuspend", pkg)
+            val ok = setSuspendedVerified(pkg, false)
             if (ok) {
                 unsuspendedCount++
                 cleared += pkg
@@ -511,19 +514,10 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         if (deduped.isEmpty()) return failed.toTypedArray()
 
         val succeeded = linkedSetOf<String>()
-        for (chunk in deduped.chunked(BATCH_CHUNK_SIZE)) {
-            val batchOk = runCmd(*buildList {
-                add("cmd"); add("package"); add("suspend"); add("--user"); add("0"); addAll(chunk)
-            }.toTypedArray())
-            if (batchOk) {
-                succeeded += chunk
-            } else {
-                // Retry individually only for chunks that failed so blocked/failed counts remain exact.
-                for (pkg in chunk) {
-                    val ok = runCmd("cmd", "package", "suspend", "--user", "0", pkg) || runCmd("pm", "suspend", pkg)
-                    if (ok) succeeded += pkg else failed += pkg
-                }
-            }
+        // Never trust a multi-package cmd exit code: on HarmonyOS it can report success
+        // while packages stay in their old state. Suspend and verify every package.
+        for (pkg in deduped) {
+            if (setSuspendedVerified(pkg, true)) succeeded += pkg else failed += pkg
         }
         if (succeeded.isNotEmpty()) {
             // Single-pass force-stop for newly suspended apps.
@@ -549,23 +543,18 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         if (deduped.isEmpty()) return emptyArray()
         val succeeded = linkedSetOf<String>()
         val failed = linkedSetOf<String>()
-        for (chunk in deduped.chunked(BATCH_CHUNK_SIZE)) {
-            val batchOk = runCmd(*buildList {
-                add("cmd"); add("package"); add("unsuspend"); add("--user"); add("0"); addAll(chunk)
-            }.toTypedArray())
-            if (batchOk) {
-                succeeded += chunk
-            } else {
-                for (pkg in chunk) {
-                    val ok = runCmd("cmd", "package", "unsuspend", "--user", "0", pkg) || runCmd("pm", "unsuspend", pkg)
-                    if (ok) succeeded += pkg else failed += pkg
-                }
-            }
+        // pm unsuspend per package + readback. A batch cmd exit code previously made
+        // restore report 177 restored while Android still had every app suspended.
+        for (pkg in deduped) {
+            if (setSuspendedVerified(pkg, false)) succeeded += pkg else failed += pkg
         }
         if (succeeded.isNotEmpty()) {
             synchronized(watchdogLock) {
                 loadTrackedSuspendedLocked()
                 suspendedByUs.removeAll(succeeded)
+                // Critical: drop restored packages from watchdog re-assert list,
+                // otherwise it re-suspends them seconds after a successful restore.
+                watchdogLockedPackages = watchdogLockedPackages.filterNot { it in succeeded }
                 saveTrackedSuspendedLocked()
             }
         }
@@ -808,6 +797,20 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             }
             tick++
         }
+    }
+
+    /**
+     * Set suspended state and verify by reading Android's actual state back.
+     * Tries `pm` first (proven on Huawei/HarmonyOS), then `cmd package`.
+     * Returns true only when the readback matches the requested state.
+     */
+    private fun setSuspendedVerified(pkg: String, suspended: Boolean): Boolean {
+        if (isPackageSuspended(pkg) == suspended) return true
+        val cmd = if (suspended) "suspend" else "unsuspend"
+        runCmd("pm", cmd, pkg)
+        if (isPackageSuspended(pkg) == suspended) return true
+        runCmd("cmd", "package", cmd, "--user", "0", pkg)
+        return isPackageSuspended(pkg) == suspended
     }
 
     private fun runCmd(vararg args: String): Boolean = runCatching {
