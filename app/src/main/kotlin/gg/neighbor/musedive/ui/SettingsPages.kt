@@ -59,10 +59,13 @@ import androidx.compose.ui.unit.dp
 import gg.neighbor.musedive.AppStatus
 import gg.neighbor.musedive.BuildConfig
 import gg.neighbor.musedive.R
+import gg.neighbor.musedive.applock.LockScheduleManager
 import gg.neighbor.musedive.applock.MuseDeviceAdminReceiver
 import gg.neighbor.musedive.core.command.AppGroup
 import gg.neighbor.musedive.core.command.AppLockPolicy
 import gg.neighbor.musedive.core.command.AppOverrideMode
+import gg.neighbor.musedive.core.command.LockAllMode
+import gg.neighbor.musedive.core.command.LockSchedule
 import gg.neighbor.musedive.core.command.Params
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
@@ -409,10 +412,86 @@ fun AppLockPage(onOpenParentDashboard: () -> Unit, onOpenServer: () -> Unit, onB
     var repairBusy by remember { mutableStateOf(false) }
     var repairResult by remember { mutableStateOf<gg.neighbor.musedive.applock.AppLockController.CleanRemovalResult?>(null) }
     val summary = remember(refreshTick, parentMode) { app.appLock.readLocalSummary() }
+    val savedSchedule = summary.schedule
+    var schedEnabled by remember(savedSchedule) { mutableStateOf(savedSchedule.enabled) }
+    var schedNight by remember(savedSchedule) { mutableStateOf(savedSchedule.nightLockTime) }
+    var schedMorning by remember(savedSchedule) { mutableStateOf(savedSchedule.morningUnlockTime) }
+    var schedMode by remember(savedSchedule) { mutableStateOf(savedSchedule.nightLockMode) }
+    var schedError by remember { mutableStateOf<String?>(null) }
+    var schedNotice by remember { mutableStateOf<String?>(null) }
 
     fun runLockAction(vararg pairs: Pair<String, JsonPrimitive>) {
         scope.launch {
             app.appLock.handleAppLock(Params(JsonObject(pairs.toMap())))
+            refreshTick++
+        }
+    }
+
+    fun saveLocalSchedule(targetEnabled: Boolean, targetMode: LockAllMode = schedMode) {
+        val normalized = LockSchedule.normalizeWindow(schedNight, schedMorning)
+        if (normalized == null) {
+            if (!targetEnabled) {
+                schedEnabled = false
+                schedError = null
+                scope.launch {
+                    val res = app.appLock.handleAppLock(
+                        Params(
+                            JsonObject(
+                                mapOf(
+                                    "action" to JsonPrimitive("set_schedule"),
+                                    "enabled" to JsonPrimitive(false),
+                                    "mode" to JsonPrimitive(targetMode.wire),
+                                ),
+                            ),
+                        ),
+                    )
+                    val ok = (res["ok"] as? JsonPrimitive)?.content == "true"
+                    if (ok) {
+                        schedNotice = "Night schedule disabled."
+                        schedError = null
+                    } else {
+                        schedNotice = null
+                        schedError = (res["error"] as? JsonPrimitive)?.content ?: "Could not save schedule."
+                    }
+                    refreshTick++
+                }
+            } else {
+                schedError = "Enter valid, different 24h times like 23:30 and 06:00."
+                schedNotice = null
+            }
+            return
+        }
+        schedError = null
+        schedEnabled = targetEnabled
+        schedNight = normalized.first
+        schedMorning = normalized.second
+        schedMode = targetMode
+        scope.launch {
+            val res = app.appLock.handleAppLock(
+                Params(
+                    JsonObject(
+                        mapOf(
+                            "action" to JsonPrimitive("set_schedule"),
+                            "enabled" to JsonPrimitive(targetEnabled),
+                            "night_lock_time" to JsonPrimitive(normalized.first),
+                            "morning_unlock_time" to JsonPrimitive(normalized.second),
+                            "mode" to JsonPrimitive(targetMode.wire),
+                        ),
+                    ),
+                ),
+            )
+            val ok = (res["ok"] as? JsonPrimitive)?.content == "true"
+            if (ok) {
+                schedError = null
+                schedNotice = if (targetEnabled) {
+                    "Night schedule enabled (${normalized.first}–${normalized.second})."
+                } else {
+                    "Night schedule disabled."
+                }
+            } else {
+                schedNotice = null
+                schedError = (res["error"] as? JsonPrimitive)?.content ?: "Could not save schedule."
+            }
             refreshTick++
         }
     }
@@ -507,6 +586,85 @@ fun AppLockPage(onOpenParentDashboard: () -> Unit, onOpenServer: () -> Unit, onB
                     feedbackText,
                     style = MuseType.small,
                     color = if (feedbackOk) Signal.done else Signal.stop,
+                )
+            }
+        }
+
+        Module {
+            val activeNow = summary.lockAll.isLocked && summary.lockAll.source == "schedule"
+            val scheduleStatus = when {
+                activeNow -> "Active now (${savedSchedule.nightLockTime}–${savedSchedule.morningUnlockTime})"
+                savedSchedule.enabled -> "On (${savedSchedule.nightLockTime}–${savedSchedule.morningUnlockTime})"
+                else -> "Off"
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Night-Lock Schedule", style = MuseType.phase)
+                    Text(
+                        "Locks apps automatically on this device at night and restores normal limits in the morning. Works locally offline without Muse pairing.",
+                        style = MuseType.small,
+                        color = palette.ink2,
+                    )
+                }
+                Spacer(Modifier.width(Space.m))
+                Switch(
+                    checked = schedEnabled,
+                    onCheckedChange = { saveLocalSchedule(targetEnabled = it) },
+                )
+            }
+            StatusRow(
+                name = "Night schedule",
+                ok = savedSchedule.enabled,
+                value = scheduleStatus,
+                onOff = scheduleStatus,
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                OutlinedTextField(
+                    value = schedNight,
+                    onValueChange = { schedNight = it.take(5); schedError = null; schedNotice = null },
+                    label = { Text("Night lock (HH:mm)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = schedMorning,
+                    onValueChange = { schedMorning = it.take(5); schedError = null; schedNotice = null },
+                    label = { Text("Morning unlock") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(Space.xs),
+            ) {
+                PageChip("Lock all", schedMode == LockAllMode.ALL) {
+                    schedMode = LockAllMode.ALL
+                    if (schedEnabled) saveLocalSchedule(targetEnabled = true, targetMode = LockAllMode.ALL)
+                }
+                PageChip("Except Camera + Gallery", schedMode == LockAllMode.EXCEPT_CAMERA_GALLERY) {
+                    schedMode = LockAllMode.EXCEPT_CAMERA_GALLERY
+                    if (schedEnabled) saveLocalSchedule(targetEnabled = true, targetMode = LockAllMode.EXCEPT_CAMERA_GALLERY)
+                }
+            }
+            schedError?.let { Text(it, style = MuseType.small, color = Signal.stop) }
+            schedNotice?.let { Text(it, style = MuseType.small, color = Signal.done) }
+            Key(
+                text = "Save Schedule",
+                onClick = { saveLocalSchedule(targetEnabled = schedEnabled) },
+                modifier = Modifier.fillMaxWidth(),
+                fill = Signal.hero,
+            )
+            val exactAlarmsOk = remember(refreshTick) { LockScheduleManager.canScheduleExactAlarms(context) }
+            if (savedSchedule.enabled && !exactAlarmsOk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                ActionRow(
+                    title = "Allow Exact Alarms in Settings for on-the-minute night lock",
+                    onClick = {
+                        SettingsLinks.open(
+                            context,
+                            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${context.packageName}")),
+                        )
+                    },
                 )
             }
         }

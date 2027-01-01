@@ -63,6 +63,9 @@ class MainActivity : ComponentActivity() {
         museDive.status.appInFront.value = true
         syncRecentsExclusion()
         museDive.appLock.maybeRebindAccessibilityAsync()
+        if (!museDive.appLock.isParentDevice() && museDive.appLock.currentLockSchedule().enabled) {
+            museDive.appLock.checkScheduleCatchUpAsync()
+        }
         val shizuku = museDive.virtualDisplay.refreshShizukuStatus()
         if (museDive.appLock.hasPendingCleanRemoval() || museDive.appLock.hasSuspendedPackages()) {
             museDive.virtualDisplay.ensureShellService()

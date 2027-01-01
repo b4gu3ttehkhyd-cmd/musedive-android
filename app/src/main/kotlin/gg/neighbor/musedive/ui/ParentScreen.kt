@@ -118,11 +118,13 @@ fun ParentScreen(onBack: () -> Unit) {
     var showPinDialog by remember { mutableStateOf(false) }
     var showFailedPackages by remember { mutableStateOf(false) }
 
-    val syncedSchedule = snapshot?.schedule ?: LockSchedule()
-    var schedEnabled by remember(syncedSchedule) { mutableStateOf(syncedSchedule.enabled) }
-    var schedNight by remember(syncedSchedule) { mutableStateOf(syncedSchedule.nightLockTime) }
-    var schedMorning by remember(syncedSchedule) { mutableStateOf(syncedSchedule.morningUnlockTime) }
-    var schedMode by remember(syncedSchedule) { mutableStateOf(syncedSchedule.nightLockMode) }
+    val (effectiveSchedule, schedulePending) = remember(snapshot?.schedule, pendingCommands) {
+        gg.neighbor.musedive.parent.ParentSyncController.resolveDisplayedSchedule(snapshot, pendingCommands)
+    }
+    var schedEnabled by remember(effectiveSchedule) { mutableStateOf(effectiveSchedule.enabled) }
+    var schedNight by remember(effectiveSchedule) { mutableStateOf(effectiveSchedule.nightLockTime) }
+    var schedMorning by remember(effectiveSchedule) { mutableStateOf(effectiveSchedule.morningUnlockTime) }
+    var schedMode by remember(effectiveSchedule) { mutableStateOf(effectiveSchedule.nightLockMode) }
     var schedError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
@@ -442,16 +444,55 @@ fun ParentScreen(onBack: () -> Unit) {
 
             // Night-Lock / Morning-Unlock Schedule (23:30–06:00 default)
             Module {
+                fun submitSchedule(targetEnabled: Boolean, targetMode: LockAllMode = schedMode) {
+                    val normalized = LockSchedule.normalizeWindow(schedNight, schedMorning)
+                    if (normalized == null) {
+                        if (!targetEnabled) {
+                            schedEnabled = false
+                            schedError = null
+                            controller.setLockSchedule(
+                                effectiveSchedule.copy(
+                                    enabled = false,
+                                    nightLockMode = targetMode,
+                                ),
+                            )
+                        } else {
+                            schedError = "Enter valid, different 24h times like 23:30 and 06:00."
+                        }
+                        return
+                    }
+                    schedError = null
+                    schedEnabled = targetEnabled
+                    schedNight = normalized.first
+                    schedMorning = normalized.second
+                    schedMode = targetMode
+                    controller.setLockSchedule(
+                        effectiveSchedule.copy(
+                            enabled = targetEnabled,
+                            nightLockTime = normalized.first,
+                            morningUnlockTime = normalized.second,
+                            nightLockMode = targetMode,
+                        ),
+                    )
+                }
+
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Night-Lock Schedule", style = MuseType.phase)
                         Text(
-                            "Runs locally on child phone (works offline) & queues updates if offline. Default 23:30–06:00.",
+                            if (schedulePending) {
+                                "Pending delivery to child (${effectiveSchedule.nightLockTime}–${effectiveSchedule.morningUnlockTime})."
+                            } else {
+                                "Runs locally on child phone (works offline) & queues updates if offline. Default 23:30–06:00."
+                            },
                             style = MuseType.small,
-                            color = palette.ink2,
+                            color = if (schedulePending) Signal.hero else palette.ink2,
                         )
                     }
-                    Switch(checked = schedEnabled, onCheckedChange = { schedEnabled = it })
+                    Switch(
+                        checked = schedEnabled,
+                        onCheckedChange = { submitSchedule(targetEnabled = it) },
+                    )
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     OutlinedTextField(
@@ -482,20 +523,7 @@ fun ParentScreen(onBack: () -> Unit) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
                     Key(
                         text = "Save Schedule",
-                        onClick = {
-                            if (LockSchedule.parseTimeMinutes(schedNight) == null || LockSchedule.parseTimeMinutes(schedMorning) == null) {
-                                schedError = "Enter valid 24h times like 23:30 and 06:00."
-                            } else {
-                                controller.setLockSchedule(
-                                    syncedSchedule.copy(
-                                        enabled = schedEnabled,
-                                        nightLockTime = schedNight.trim(),
-                                        morningUnlockTime = schedMorning.trim(),
-                                        nightLockMode = schedMode,
-                                    ),
-                                )
-                            }
-                        },
+                        onClick = { submitSchedule(targetEnabled = schedEnabled) },
                         modifier = Modifier.weight(1f),
                         fill = Signal.hero,
                     )

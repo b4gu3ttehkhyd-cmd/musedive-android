@@ -170,7 +170,9 @@ class AppPrefs(context: Context) {
     }
 
     fun loadLockScheduleJson(): String? = prefs.getString(APP_LOCK_SCHEDULE_JSON, null)
-    fun saveLockScheduleJson(json: String) = prefs.edit().putString(APP_LOCK_SCHEDULE_JSON, json).apply()
+    fun saveLockScheduleJson(json: String) {
+        prefs.edit().putString(APP_LOCK_SCHEDULE_JSON, json).commit()
+    }
 
     fun loadExtraTimeJson(): String? = prefs.getString(APP_LOCK_EXTRA_TIME_JSON, null)
     fun saveExtraTimeJson(json: String) = prefs.edit().putString(APP_LOCK_EXTRA_TIME_JSON, json).apply()
@@ -185,7 +187,9 @@ class AppPrefs(context: Context) {
         prefs.edit().putString(APP_LOCK_APPLIED_REQS, ids.takeLast(50).joinToString(",")).apply()
 
     fun loadParentPendingQueueJson(): String? = prefs.getString(PARENT_PENDING_QUEUE_JSON, null)
-    fun saveParentPendingQueueJson(json: String) = prefs.edit().putString(PARENT_PENDING_QUEUE_JSON, json).apply()
+    fun saveParentPendingQueueJson(json: String) {
+        prefs.edit().putString(PARENT_PENDING_QUEUE_JSON, json).commit()
+    }
 
     fun loadParentChildLastSeenMs(): Long = prefs.getLong(PARENT_CHILD_LAST_SEEN_MS, 0L)
     fun saveParentChildLastSeenMs(ms: Long) = prefs.edit().putLong(PARENT_CHILD_LAST_SEEN_MS, ms).apply()

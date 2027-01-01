@@ -81,6 +81,14 @@ data class LockSchedule(
             val clamped = ((totalMinutes % 1440) + 1440) % 1440
             return "%02d:%02d".format(clamped / 60, clamped % 60)
         }
+
+        /** Validates and normalizes `(nightLockTime, morningUnlockTime)` to `HH:mm`, returning null if invalid or equal. */
+        fun normalizeWindow(nightLockTime: String?, morningUnlockTime: String?): Pair<String, String>? {
+            val nightMin = parseTimeMinutes(nightLockTime) ?: return null
+            val morningMin = parseTimeMinutes(morningUnlockTime) ?: return null
+            if (nightMin == morningMin) return null
+            return formatTimeMinutes(nightMin) to formatTimeMinutes(morningMin)
+        }
     }
 
     /** True when [nowMs] falls inside the scheduled night-lock window for [zone]. */
@@ -120,6 +128,7 @@ data class LockSchedule(
         val targetMin = parseTimeMinutes(if (isNightLock) nightLockTime else morningUnlockTime) ?: return null
         val nightMin = parseTimeMinutes(nightLockTime) ?: return null
         val morningMin = parseTimeMinutes(morningUnlockTime) ?: return null
+        if (nightMin == morningMin) return null
         val targetTime = LocalTime.of(targetMin / 60, targetMin % 60)
         val nowZdt = Instant.ofEpochMilli(nowMs).atZone(zone)
         val overnight = nightMin > morningMin

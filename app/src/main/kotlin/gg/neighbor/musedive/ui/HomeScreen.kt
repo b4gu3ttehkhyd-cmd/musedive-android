@@ -112,11 +112,16 @@ fun HomeScreen(
     }
     val appLockSummary = when {
         parentMode -> "Managed from Parent Mode"
-        !lockSummary.enabled -> "Paused"
         else -> {
-            val g = lockSummary.gamesLimitMin?.let { "${it}m" } ?: "Unlimited"
-            val s = lockSummary.socialLimitMin?.let { "${it}m" } ?: "Unlimited"
-            "On • Games $g, Social $s"
+            val base = if (!lockSummary.enabled) {
+                "Paused"
+            } else {
+                val g = lockSummary.gamesLimitMin?.let { "${it}m" } ?: "Unlimited"
+                val s = lockSummary.socialLimitMin?.let { "${it}m" } ?: "Unlimited"
+                "On • Games $g, Social $s"
+            }
+            val sched = lockSummary.schedule
+            if (sched.enabled) "$base • Night ${sched.nightLockTime}–${sched.morningUnlockTime}" else base
         }
     }
     val parentSummary = when {

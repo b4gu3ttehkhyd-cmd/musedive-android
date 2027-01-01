@@ -806,5 +806,46 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         private const val LIVE_VIEW_INTERVAL_MS = 5_000L
         private const val QUEUE_RETRY_MIN_MS = 15_000L
         private const val QUEUE_RETRY_MAX_MS = 120_000L
+
+        /**
+         * Resolves the Night-Lock Schedule to display in Parent Mode: overlays the latest active queued
+         * `SET_SCHEDULE` command onto [snapshot]'s schedule so enabling/editing persists across screen
+         * navigation and app restarts even before the child device syncs back.
+         */
+        fun resolveDisplayedSchedule(
+            snapshot: ChildSnapshot?,
+            pendingCommands: List<PendingChildCommand>,
+        ): Pair<LockSchedule, Boolean> {
+            val base = snapshot?.schedule ?: LockSchedule()
+            val pending = pendingCommands.lastOrNull { it.status.isActive && it.kind == CommandKind.SET_SCHEDULE }
+                ?: return base to false
+            val params = pending.params
+            val enabled = params["enabled"]?.jsonPrimitive?.booleanOrNull ?: base.enabled
+            val night = params["night_lock_time"]?.jsonPrimitive?.content
+                ?.takeIf { LockSchedule.parseTimeMinutes(it) != null }
+                ?: base.nightLockTime
+            val morning = params["morning_unlock_time"]?.jsonPrimitive?.content
+                ?.takeIf { LockSchedule.parseTimeMinutes(it) != null }
+                ?: base.morningUnlockTime
+            val modeRaw = params["mode"]?.jsonPrimitive?.content
+            val mode = if (modeRaw != null) {
+                LockAllMode.parse(modeRaw).takeIf { it != LockAllMode.NONE } ?: base.nightLockMode
+            } else {
+                base.nightLockMode
+            }
+            val daysRaw = params["days"]?.jsonPrimitive?.content
+            val days = daysRaw?.split(',')
+                ?.mapNotNull { it.trim().toIntOrNull()?.takeIf { d -> d in 1..7 } }
+                ?.toSet()
+                ?.takeIf { it.isNotEmpty() }
+                ?: base.daysOfWeek
+            return base.copy(
+                enabled = enabled,
+                nightLockTime = night,
+                morningUnlockTime = morning,
+                nightLockMode = mode,
+                daysOfWeek = days,
+            ) to true
+        }
     }
 }
