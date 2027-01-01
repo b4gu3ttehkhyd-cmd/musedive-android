@@ -311,6 +311,8 @@ fun ParentScreen(onBack: () -> Unit) {
                         LockAllMode.EXCEPT_CAMERA_GALLERY -> "LOCKED (CAMERA + GALLERY ONLY)" to Signal.stop
                         else -> "LOCKED (ALL APPS)" to Signal.stop
                     }
+                    lockAll != null && lockAll.lastRestoreFailedCount > 0 ->
+                        "RESTORE FAILED (${lockAll.lastRestoreFailedCount})" to Signal.stop
                     failedLockCmd != null -> "FAILED" to Signal.stop
                     else -> "NORMAL LIMITS" to Signal.done
                 }
@@ -347,8 +349,22 @@ fun ParentScreen(onBack: () -> Unit) {
                     Text(
                         "Restored ${lockAll.lastRestoreRestoredCount} apps (${lockAll.lastRestoreFailedCount} failed) at ${formatClock(lockAll.lastRestoreAtMs)} • Play Store/AppMarket kept locked.",
                         style = MuseType.small,
-                        color = palette.ink2,
+                        color = if (lockAll.lastRestoreFailedCount > 0) Signal.stop else palette.ink2,
                     )
+                    if (lockAll.lastRestoreFailedPackages.isNotEmpty()) {
+                        SmallChip(
+                            text = if (showFailedPackages) "Hide failed (${lockAll.lastRestoreFailedPackages.size})" else "Show failed (${lockAll.lastRestoreFailedPackages.size})",
+                            selected = showFailedPackages,
+                            onClick = { showFailedPackages = !showFailedPackages },
+                        )
+                        if (showFailedPackages) {
+                            Text(
+                                lockAll.lastRestoreFailedPackages.joinToString(", "),
+                                style = MuseType.mono,
+                                color = Signal.stop,
+                            )
+                        }
+                    }
                 } else {
                     Text(
                         "Suspends all child apps locally in one pass while keeping MuseDive & critical system apps safe. Restores exact previous caps & keeps Play Store/AppMarket locked.",

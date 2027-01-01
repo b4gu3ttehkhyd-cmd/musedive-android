@@ -36,6 +36,7 @@ import gg.neighbor.musedive.core.command.LockAllJson
 import gg.neighbor.musedive.core.command.LockAllMode
 import gg.neighbor.musedive.core.command.LockAllPackages
 import gg.neighbor.musedive.core.command.LockAllPolicySnapshot
+import gg.neighbor.musedive.core.command.LockAllRestore
 import gg.neighbor.musedive.core.command.LockAllState
 import gg.neighbor.musedive.core.command.LockSchedule
 import gg.neighbor.musedive.core.command.OwnerPinCrypto
@@ -65,22 +66,93 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
+internal interface PackageSuspensionBackend {
+    val isServerConnected: Boolean
+    val isEmbeddedServer: Boolean
+    val adbStartCommand: String
+    fun setPackageSuspended(packageName: String, suspended: Boolean): Boolean
+    fun suspendPackagesBatch(packages: Collection<String>): Set<String>
+    fun unsuspendPackagesBatch(packages: Collection<String>): Set<String>
+    fun unsuspendAll(knownPackages: Collection<String>): Int
+    fun listThirdPartyPackages(): List<String>
+    fun listTrackedSuspendedPackages(): List<String>
+    fun filterSuspendedPackages(packages: Collection<String>): Set<String>
+    fun isPackageSuspended(packageName: String): Boolean
+    fun configureWatchdog(
+        active: Boolean,
+        appPackage: String,
+        a11yComponent: String,
+        serviceComponent: String,
+        lockedPackages: List<String>,
+    )
+    fun drainWatchdogEvents(): List<String>
+    fun rebindAccessibility(a11yComponent: String): Boolean
+}
+
+private class VirtualDisplaySuspensionBackend(
+    private val controller: gg.neighbor.musedive.vdisplay.VirtualDisplayController,
+) : PackageSuspensionBackend {
+    override val isServerConnected: Boolean get() = controller.isServerConnected
+    override val isEmbeddedServer: Boolean get() = controller.isEmbeddedServer
+    override val adbStartCommand: String get() = controller.adbStartCommand
+    override fun setPackageSuspended(packageName: String, suspended: Boolean): Boolean =
+        controller.setPackageSuspended(packageName, suspended)
+    override fun suspendPackagesBatch(packages: Collection<String>): Set<String> =
+        controller.suspendPackagesBatch(packages)
+    override fun unsuspendPackagesBatch(packages: Collection<String>): Set<String> =
+        controller.unsuspendPackagesBatch(packages)
+    override fun unsuspendAll(knownPackages: Collection<String>): Int =
+        controller.unsuspendAll(knownPackages)
+    override fun listThirdPartyPackages(): List<String> =
+        controller.listThirdPartyPackages()
+    override fun listTrackedSuspendedPackages(): List<String> =
+        controller.listTrackedSuspendedPackages()
+    override fun filterSuspendedPackages(packages: Collection<String>): Set<String> =
+        controller.filterSuspendedPackages(packages)
+    override fun isPackageSuspended(packageName: String): Boolean =
+        controller.isPackageSuspended(packageName)
+    override fun configureWatchdog(
+        active: Boolean,
+        appPackage: String,
+        a11yComponent: String,
+        serviceComponent: String,
+        lockedPackages: List<String>,
+    ) = controller.configureWatchdog(active, appPackage, a11yComponent, serviceComponent, lockedPackages)
+    override fun drainWatchdogEvents(): List<String> =
+        controller.drainWatchdogEvents()
+    override fun rebindAccessibility(a11yComponent: String): Boolean =
+        controller.rebindAccessibility(a11yComponent)
+}
+
 /**
  * Child app-lock engine: auto-groups Games & Social with shared daily pools, YouTube 20 min/day default,
  * one-pass lock_all / restore_normal with exact cap snapshotting, local night-lock/morning-unlock schedule,
  * today-only extra time, embedded Shizuku batch `pm suspend` + Accessibility overlay fallback, UID 2000 watchdog
  * coordination, Owner PIN maintenance window & clean removal, and tamper alerts in `device.health`.
  */
-class AppLockController(context: Context) : AppLockActions {
+class AppLockController internal constructor(
+    context: Context,
+    private val prefsOverride: gg.neighbor.musedive.AppPrefs?,
+    private val backendOverride: PackageSuspensionBackend?,
+    private val installedAppsOverride: (() -> List<InstalledAppMeta>)?,
+    private val homePackagesOverride: (() -> Set<String>)?,
+    private val imePackagesOverride: (() -> Set<String>)?,
+    private val cameraGalleryOverride: (() -> Set<String>)?,
+) : AppLockActions {
+    constructor(context: Context) : this(context, null, null, null, null, null, null)
+
     private val app = context.applicationContext
     private val museApp by lazy { app.museDive }
-    private val prefs by lazy { museApp.prefs }
-    private val vd by lazy { museApp.virtualDisplay }
+    private val prefs by lazy { prefsOverride ?: museApp.prefs }
+    private val vd: PackageSuspensionBackend by lazy {
+        backendOverride ?: VirtualDisplaySuspensionBackend(museApp.virtualDisplay)
+    }
     private val launcher = AppLauncher(app)
     private val worker = Executors.newSingleThreadExecutor()
     private val relayScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val flushingAlerts = AtomicBoolean(false)
     private val sendingOnlineBeacon = AtomicBoolean(false)
+    private val enforcementLock = Any()
     private val lock = Any()
 
     private var policy: AppLockPolicy
@@ -1078,17 +1150,25 @@ class AppLockController(context: Context) : AppLockActions {
                 val reqId = params.string("request_id")?.trim()?.takeIf { it.isNotEmpty() }
                 val source = params.string("source")?.trim()?.takeIf { it.isNotEmpty() } ?: "manual"
                 val res = restoreNormalInternal(source = source, requestId = reqId)
-                LinkResult.ok(
-                    buildStatusJson(
-                        extra = mapOf(
-                            "restored" to JsonPrimitive(res.restored),
-                            "still_locked" to JsonPrimitive(res.stillLocked),
-                            "failed" to JsonPrimitive(res.failed),
-                            "failed_packages" to JsonArray(res.failedPackages.map(::JsonPrimitive)),
-                            "restored_at_ms" to JsonPrimitive(res.restoredAtMs),
-                        ),
+                val payload = buildStatusJson(
+                    extra = mapOf(
+                        "restored" to JsonPrimitive(res.restored),
+                        "still_locked" to JsonPrimitive(res.stillLocked),
+                        "failed" to JsonPrimitive(res.failed),
+                        "failed_packages" to JsonArray(res.failedPackages.map(::JsonPrimitive)),
+                        "verified" to JsonPrimitive(res.failed == 0),
+                        "restored_at_ms" to JsonPrimitive(res.restoredAtMs),
                     ),
                 )
+                if (res.failed > 0) {
+                    val sample = res.failedPackages.take(5).joinToString(", ")
+                    LinkResult.error(
+                        "restore_unsuspend_failed: ${res.failed} package(s) remain suspended ($sample)",
+                        payload,
+                    )
+                } else {
+                    LinkResult.ok(payload)
+                }
             }
             "grant_extra_time" -> {
                 val reqId = params.string("request_id")?.trim()?.takeIf { it.isNotEmpty() }
@@ -1276,13 +1356,25 @@ class AppLockController(context: Context) : AppLockActions {
             }
             "set_enabled" -> {
                 val enabled = params.flag("enabled") ?: return@withContext LinkResult.error("enabled boolean is required")
-                synchronized(lock) {
-                    policy = policy.copy(enabled = enabled)
-                    mirrorPolicyIntoSnapshotLocked()
-                    persistPolicyLocked()
+                val res = setEnabledInternal(enabled)
+                val payload = buildStatusJson(
+                    extra = mapOf(
+                        "restored" to JsonPrimitive(res.restored),
+                        "failed" to JsonPrimitive(res.failedPackages.size),
+                        "failed_packages" to JsonArray(res.failedPackages.map(::JsonPrimitive)),
+                        "kept_suspended_stores" to JsonArray(res.keptSuspendedStores.map(::JsonPrimitive)),
+                        "verified" to JsonPrimitive(res.failedPackages.isEmpty()),
+                    ),
+                )
+                if (res.failedPackages.isNotEmpty()) {
+                    val sample = res.failedPackages.take(5).joinToString(", ")
+                    LinkResult.error(
+                        "enforcement_off_unsuspend_failed: ${res.failedPackages.size} package(s) remain suspended ($sample)",
+                        payload,
+                    )
+                } else {
+                    LinkResult.ok(payload)
                 }
-                reconcileNow()
-                LinkResult.ok(buildStatusJson())
             }
             "set_hide_recents" -> {
                 val enabled = params.flag("enabled") ?: return@withContext LinkResult.error("enabled boolean is required")
@@ -1324,7 +1416,13 @@ class AppLockController(context: Context) : AppLockActions {
         val restoredAtMs: Long,
     )
 
-    private fun applyLockAllInternal(mode: LockAllMode, source: String, requestId: String?): LockAllState {
+    private data class SetEnabledResult(
+        val restored: Int,
+        val failedPackages: List<String>,
+        val keptSuspendedStores: List<String>,
+    )
+
+    private fun applyLockAllInternal(mode: LockAllMode, source: String, requestId: String?): LockAllState = synchronized(enforcementLock) {
         if (isParentDevice()) return LockAllState()
         val nowMs = System.currentTimeMillis()
         if (requestId != null && hasAppliedRequest(requestId)) {
@@ -1360,29 +1458,45 @@ class AppLockController(context: Context) : AppLockActions {
         val camGallery = cameraGalleryAllowlist()
         val targets = LockAllPackages.selectLockAllTargets(candidates, mode, protected, camGallery)
 
-        // If switching from ALL -> EXCEPT_CAMERA_GALLERY, unsuspend Camera + Gallery right away.
+        // If switching from ALL -> EXCEPT_CAMERA_GALLERY, sync watchdog first then unsuspend Camera + Gallery right away.
         val toUnsuspendForMode = if (mode == LockAllMode.EXCEPT_CAMERA_GALLERY) {
-            synchronized(lock) { suspendedPackages.filter { it in camGallery && it !in LockAllPackages.APP_STORE_PACKAGES } }
+            val trackedAndOs = linkedSetOf<String>()
+            synchronized(lock) {
+                trackedAndOs += suspendedPackages
+                trackedAndOs += pendingUnsuspend
+                trackedAndOs += lockAllState.suspendedPackages
+            }
+            if (vd.isServerConnected) {
+                trackedAndOs += vd.filterSuspendedPackages(camGallery)
+            }
+            trackedAndOs.filter { it in camGallery && it !in LockAllPackages.APP_STORE_PACKAGES }
         } else {
             emptyList()
         }
 
         val failedPkgs: List<String>
+        val actuallySuspendedForLockAll: List<String>
         if (vd.isServerConnected) {
             if (toUnsuspendForMode.isNotEmpty()) {
-                val unsFailed = vd.unsuspendPackagesBatch(toUnsuspendForMode)
+                syncWatchdogWithDesiredLocked(targets.toSet())
+                val unsFailed = unsuspendVerified(toUnsuspendForMode)
                 synchronized(lock) {
                     for (pkg in toUnsuspendForMode) {
-                        if (pkg !in unsFailed) {
+                        if (pkg in unsFailed) {
+                            suspendedPackages += pkg
+                            pendingUnsuspend += pkg
+                        } else {
                             suspendedPackages.remove(pkg)
                             pendingUnsuspend.remove(pkg)
                             overlayBlockedPackages.remove(pkg)
                         }
                     }
+                    persistSuspensionStateLocked()
                 }
             }
             val failedSet = vd.suspendPackagesBatch(targets)
             failedPkgs = failedSet.toList().sorted()
+            actuallySuspendedForLockAll = targets.filter { it !in failedSet }
             synchronized(lock) {
                 for (pkg in targets) {
                     if (pkg in failedSet) {
@@ -1403,6 +1517,7 @@ class AppLockController(context: Context) : AppLockActions {
                 persistSuspensionStateLocked()
             }
             failedPkgs = (targets - suspendedPackages).sorted()
+            actuallySuspendedForLockAll = synchronized(lock) { targets.filter { it in suspendedPackages } }
         }
 
         val blockedCount = (targets.size - failedPkgs.size).coerceAtLeast(0)
@@ -1417,12 +1532,13 @@ class AppLockController(context: Context) : AppLockActions {
                 failedPackages = failedPkgs.take(30),
                 source = source,
                 requestId = requestId,
+                suspendedPackages = actuallySuspendedForLockAll,
             )
             requestId?.let(::recordAppliedRequestLocked)
             persistLockAllLocked()
             lockAllState
         }
-        syncWatchdogLockedOrAsync()
+        syncWatchdogWithDesiredLocked(targets.toSet())
 
         // If a locked app is currently in front without UID 2000 suspension, bounce it immediately via overlay.
         val front = currentFrontPackage
@@ -1432,10 +1548,10 @@ class AppLockController(context: Context) : AppLockActions {
                 PilotAccessibilityService.current?.enforceOverlayBlock(front, labelFor(front), reasonLabel(dec))
             }
         }
-        return finalState
+        finalState
     }
 
-    private fun restoreNormalInternal(source: String, requestId: String?): RestoreResult {
+    private fun restoreNormalInternal(source: String, requestId: String?): RestoreResult = synchronized(enforcementLock) {
         if (isParentDevice()) return RestoreResult(0, 0, 0, emptyList(), System.currentTimeMillis())
         val nowMs = System.currentTimeMillis()
         if (requestId != null && hasAppliedRequest(requestId)) {
@@ -1444,13 +1560,16 @@ class AppLockController(context: Context) : AppLockActions {
                 restored = st.lastRestoreRestoredCount,
                 stillLocked = synchronized(lock) { suspendedPackages.size },
                 failed = st.lastRestoreFailedCount,
-                failedPackages = emptyList(),
+                failedPackages = st.lastRestoreFailedPackages,
                 restoredAtMs = st.lastRestoreAtMs,
             )
         }
 
-        val installedSet = enumerateLockableCandidates().toSet()
+        val candidates = enumerateLockableCandidates()
+        val installedSet = candidates.toSet()
+        val prevLockAllSuspended: List<String>
         synchronized(lock) {
+            prevLockAllSuspended = lockAllState.suspendedPackages
             policy = LockAllPackages.restorePolicyFromSnapshot(
                 snapshot = lockAllState.snapshot,
                 fallbackPolicy = policy,
@@ -1471,24 +1590,52 @@ class AppLockController(context: Context) : AppLockActions {
 
         syncUsageFromSystem(force = true)
         val desiredLocked = computeAllLockedPackages()
-        val toUnsuspend: List<String>
-        val toSuspend: List<String>
+
+        // Update UID 2000 watchdog BEFORE unsuspending so it cannot re-suspend freshly restored packages.
+        syncWatchdogWithDesiredLocked(desiredLocked)
+
+        val trackedSnapshot: Set<String>
+        val pendingSnapshot: Set<String>
         synchronized(lock) {
-            // Never unsuspend Play Store / AppMarket or anything that should remain locked under normal caps.
-            toUnsuspend = ((suspendedPackages + pendingUnsuspend) - desiredLocked - LockAllPackages.APP_STORE_PACKAGES).toList()
-            toSuspend = desiredLocked.filter { it !in suspendedPackages }
+            trackedSnapshot = suspendedPackages.toSet()
+            pendingSnapshot = pendingUnsuspend.toSet()
+        }
+
+        val serverUp = vd.isServerConnected
+        val serverTracked = if (serverUp) vd.listTrackedSuspendedPackages() else emptyList()
+        val probeCandidates = linkedSetOf<String>().apply {
+            addAll(candidates)
+            addAll(trackedSnapshot)
+            addAll(pendingSnapshot)
+            addAll(prevLockAllSuspended)
+            addAll(serverTracked)
+            addAll(LockAllPackages.APP_STORE_PACKAGES)
+        }
+        val osSuspended = if (serverUp) vd.filterSuspendedPackages(probeCandidates) else emptySet()
+
+        val toUnsuspend = LockAllRestore.selectRestoreUnsuspendTargets(
+            trackedSuspended = trackedSnapshot,
+            pendingUnsuspend = pendingSnapshot,
+            lockAllSuspended = prevLockAllSuspended,
+            serverTrackedSuspended = serverTracked,
+            osSuspendedCandidates = osSuspended,
+            desiredLocked = desiredLocked,
+        )
+        val toSuspend = desiredLocked.filter { pkg ->
+            if (serverUp) pkg !in osSuspended else pkg !in trackedSnapshot
         }
 
         val failedList: List<String>
         val restoredCount: Int
-        if (vd.isServerConnected) {
-            val unsFailed = vd.unsuspendPackagesBatch(toUnsuspend)
-            val susFailed = vd.suspendPackagesBatch(toSuspend)
+        if (serverUp) {
+            val unsFailed = unsuspendVerified(toUnsuspend)
+            val susFailed = if (toSuspend.isNotEmpty()) vd.suspendPackagesBatch(toSuspend) else emptySet()
             failedList = unsFailed.toList().sorted()
             restoredCount = (toUnsuspend.size - unsFailed.size).coerceAtLeast(0)
             synchronized(lock) {
                 for (pkg in toUnsuspend) {
                     if (pkg in unsFailed) {
+                        suspendedPackages += pkg
                         pendingUnsuspend += pkg
                     } else {
                         suspendedPackages.remove(pkg)
@@ -1505,6 +1652,12 @@ class AppLockController(context: Context) : AppLockActions {
                         overlayBlockedPackages.remove(pkg)
                     }
                 }
+                // Keep confirmed OS-suspended store packages reflected in tracked state.
+                for (store in LockAllPackages.APP_STORE_PACKAGES) {
+                    if (store in osSuspended || store in serverTracked) {
+                        suspendedPackages += store
+                    }
+                }
                 overlayBlockedPackages.retainAll(desiredLocked)
                 persistSuspensionStateLocked()
             }
@@ -1512,6 +1665,7 @@ class AppLockController(context: Context) : AppLockActions {
             failedList = toUnsuspend.sorted()
             restoredCount = 0
             synchronized(lock) {
+                suspendedPackages += toUnsuspend
                 pendingUnsuspend += toUnsuspend
                 overlayBlockedPackages.clear()
                 overlayBlockedPackages += (desiredLocked - suspendedPackages)
@@ -1524,18 +1678,185 @@ class AppLockController(context: Context) : AppLockActions {
                 lastRestoreAtMs = nowMs,
                 lastRestoreRestoredCount = restoredCount,
                 lastRestoreFailedCount = failedList.size,
+                lastRestoreFailedPackages = failedList.take(30),
+                suspendedPackages = failedList,
             )
-            requestId?.let(::recordAppliedRequestLocked)
+            // Only mark requestId applied on verified success so failed restores remain retryable.
+            if (failedList.isEmpty()) {
+                requestId?.let(::recordAppliedRequestLocked)
+            }
             persistLockAllLocked()
         }
-        syncWatchdogLockedOrAsync()
-        return RestoreResult(
+        if (failedList.isNotEmpty()) {
+            val sample = failedList.take(5).joinToString(", ")
+            recordAlert(
+                "restore_unsuspend_failed",
+                "Failed to unsuspend ${failedList.size} package(s) on restore: $sample",
+            )
+        }
+        syncWatchdogWithDesiredLocked(desiredLocked)
+        RestoreResult(
             restored = restoredCount,
             stillLocked = desiredLocked.size,
             failed = failedList.size,
             failedPackages = failedList.take(30),
             restoredAtMs = nowMs,
         )
+    }
+
+    private fun setEnabledInternal(enabled: Boolean): SetEnabledResult = synchronized(enforcementLock) {
+        if (enabled) {
+            synchronized(lock) {
+                policy = policy.copy(enabled = true)
+                mirrorPolicyIntoSnapshotLocked()
+                persistPolicyLocked()
+            }
+            reconcileNowLocked()
+            val keptStores = synchronized(lock) {
+                suspendedPackages.filter { it in LockAllPackages.APP_STORE_PACKAGES }.sorted()
+            }
+            return SetEnabledResult(restored = 0, failedPackages = emptyList(), keptSuspendedStores = keptStores)
+        }
+
+        val prevLockAllSuspended: List<String>
+        synchronized(lock) {
+            prevLockAllSuspended = lockAllState.suspendedPackages
+            policy = policy.copy(enabled = false)
+            lockAllState = lockAllState.copy(
+                active = false,
+                mode = LockAllMode.NONE,
+                snapshot = null,
+                failedCount = 0,
+                failedPackages = emptyList(),
+            )
+            persistPolicyLocked()
+            persistLockAllLocked()
+        }
+
+        // Disable UID 2000 watchdog BEFORE unsuspending so nothing is re-suspended.
+        syncWatchdogWithDesiredLocked(emptySet())
+
+        val candidates = enumerateLockableCandidates()
+        val trackedSnapshot: Set<String>
+        val pendingSnapshot: Set<String>
+        synchronized(lock) {
+            trackedSnapshot = suspendedPackages.toSet()
+            pendingSnapshot = pendingUnsuspend.toSet()
+        }
+
+        val serverUp = vd.isServerConnected
+        val serverTracked = if (serverUp) vd.listTrackedSuspendedPackages() else emptyList()
+        val probeCandidates = linkedSetOf<String>().apply {
+            addAll(candidates)
+            addAll(trackedSnapshot)
+            addAll(pendingSnapshot)
+            addAll(prevLockAllSuspended)
+            addAll(serverTracked)
+            addAll(LockAllPackages.APP_STORE_PACKAGES)
+        }
+        val osSuspended = if (serverUp) vd.filterSuspendedPackages(probeCandidates) else emptySet()
+
+        val toUnsuspend = LockAllRestore.selectEnforcementOffUnsuspendTargets(
+            trackedSuspended = trackedSnapshot,
+            pendingUnsuspend = pendingSnapshot,
+            lockAllSuspended = prevLockAllSuspended,
+            serverTrackedSuspended = serverTracked,
+            osSuspendedCandidates = osSuspended,
+        )
+        val keptStores = ((trackedSnapshot + prevLockAllSuspended + serverTracked + osSuspended) intersect LockAllPackages.APP_STORE_PACKAGES)
+            .sorted()
+
+        val failedList: List<String>
+        val restoredCount: Int
+        if (toUnsuspend.isEmpty()) {
+            failedList = emptyList()
+            restoredCount = 0
+            synchronized(lock) {
+                suspendedPackages.retainAll(LockAllPackages.APP_STORE_PACKAGES)
+                suspendedPackages += keptStores
+                pendingUnsuspend.clear()
+                overlayBlockedPackages.clear()
+                lockAllState = lockAllState.copy(suspendedPackages = emptyList())
+                persistSuspensionStateLocked()
+                persistLockAllLocked()
+            }
+        } else if (serverUp) {
+            val unsFailed = unsuspendVerified(toUnsuspend)
+            failedList = unsFailed.toList().sorted()
+            restoredCount = (toUnsuspend.size - unsFailed.size).coerceAtLeast(0)
+            synchronized(lock) {
+                for (pkg in toUnsuspend) {
+                    if (pkg in unsFailed) {
+                        suspendedPackages += pkg
+                        pendingUnsuspend += pkg
+                    } else {
+                        suspendedPackages.remove(pkg)
+                        pendingUnsuspend.remove(pkg)
+                        overlayBlockedPackages.remove(pkg)
+                    }
+                }
+                suspendedPackages += keptStores
+                overlayBlockedPackages.clear()
+                lockAllState = lockAllState.copy(suspendedPackages = failedList)
+                persistSuspensionStateLocked()
+                persistLockAllLocked()
+            }
+        } else {
+            failedList = toUnsuspend.sorted()
+            restoredCount = 0
+            synchronized(lock) {
+                suspendedPackages += toUnsuspend
+                suspendedPackages += keptStores
+                pendingUnsuspend += toUnsuspend
+                overlayBlockedPackages.clear()
+                lockAllState = lockAllState.copy(suspendedPackages = failedList)
+                persistSuspensionStateLocked()
+                persistLockAllLocked()
+            }
+        }
+
+        if (failedList.isNotEmpty()) {
+            val sample = failedList.take(5).joinToString(", ")
+            recordAlert(
+                "enforcement_off_unsuspend_failed",
+                "Failed to unsuspend ${failedList.size} package(s) when turning enforcement off: $sample",
+            )
+        }
+        syncWatchdogWithDesiredLocked(emptySet())
+        SetEnabledResult(
+            restored = restoredCount,
+            failedPackages = failedList.take(30),
+            keptSuspendedStores = keptStores,
+        )
+    }
+
+    /**
+     * Unsuspends [packages] via the UID 2000 backend and verifies per-package OS state (`isPackageSuspended`).
+     * Any package that still reports suspended (or could not be verified because the server dropped) is returned as failed.
+     */
+    private fun unsuspendVerified(packages: List<String>): Set<String> {
+        if (packages.isEmpty()) return emptySet()
+        if (!vd.isServerConnected) return packages.toSet()
+        val failed = linkedSetOf<String>()
+        failed += vd.unsuspendPackagesBatch(packages)
+        val claimedOk = packages.filter { it !in failed }
+        if (claimedOk.isEmpty()) return failed
+        if (!vd.isServerConnected) {
+            failed += claimedOk
+            return failed
+        }
+        val stillSuspended = vd.filterSuspendedPackages(claimedOk)
+        for (pkg in stillSuspended) {
+            if (!vd.isServerConnected) {
+                failed += pkg
+                continue
+            }
+            vd.setPackageSuspended(pkg, false)
+            if (!vd.isServerConnected || vd.isPackageSuspended(pkg)) {
+                failed += pkg
+            }
+        }
+        return failed
     }
 
     override fun appLockHealthJson(): JsonObject? =
@@ -1720,7 +2041,11 @@ class AppLockController(context: Context) : AppLockActions {
         return true
     }
 
-    private fun reconcileNow() {
+    internal fun reconcileNow() = synchronized(enforcementLock) {
+        reconcileNowLocked()
+    }
+
+    private fun reconcileNowLocked() {
         if (isParentDevice()) {
             val toUnsuspend: List<String>
             synchronized(lock) {
@@ -1751,35 +2076,84 @@ class AppLockController(context: Context) : AppLockActions {
         }
 
         checkMidnightRollover()
-        if (vd.isServerConnected && !hasUsageStatsPermission()) {
-            syncWatchdogLockedOrAsync()
-        }
         syncUsageFromSystem(force = true)
         val desiredLocked = computeAllLockedPackages()
+        val enforcementOff = synchronized(lock) { !policy.enabled && !lockAllState.isLocked }
         val serverUp = vd.isServerConnected
 
-        val toSuspend: List<String>
-        val toUnsuspend: List<String>
+        // Always update watchdog BEFORE unsuspending so it cannot re-suspend packages being released.
+        syncWatchdogWithDesiredLocked(desiredLocked)
+
+        val candidates = enumerateLockableCandidates()
+        val trackedSnapshot: Set<String>
+        val pendingSnapshot: Set<String>
+        val lockAllSnapshot: List<String>
         synchronized(lock) {
-            toSuspend = desiredLocked.filter { it !in suspendedPackages }
-            toUnsuspend = ((suspendedPackages + pendingUnsuspend) - desiredLocked).toList()
+            trackedSnapshot = suspendedPackages.toSet()
+            pendingSnapshot = pendingUnsuspend.toSet()
+            lockAllSnapshot = lockAllState.suspendedPackages
+        }
+
+        val serverTracked = if (serverUp) vd.listTrackedSuspendedPackages() else emptyList()
+        val probeCandidates = linkedSetOf<String>().apply {
+            addAll(candidates)
+            addAll(trackedSnapshot)
+            addAll(pendingSnapshot)
+            addAll(lockAllSnapshot)
+            addAll(serverTracked)
+            addAll(LockAllPackages.APP_STORE_PACKAGES)
+        }
+        val osSuspended = if (serverUp) vd.filterSuspendedPackages(probeCandidates) else emptySet()
+
+        val toSuspend = desiredLocked.filter { pkg ->
+            if (serverUp) pkg !in osSuspended else pkg !in trackedSnapshot
+        }
+        val toUnsuspend = if (enforcementOff) {
+            LockAllRestore.selectEnforcementOffUnsuspendTargets(
+                trackedSuspended = trackedSnapshot,
+                pendingUnsuspend = pendingSnapshot,
+                lockAllSuspended = lockAllSnapshot,
+                serverTrackedSuspended = serverTracked,
+                osSuspendedCandidates = osSuspended,
+            )
+        } else {
+            ((trackedSnapshot + pendingSnapshot + lockAllSnapshot + serverTracked + osSuspended) - desiredLocked)
+                .map(String::trim)
+                .filter(String::isNotEmpty)
+                .distinct()
         }
 
         if (serverUp) {
             if (toSuspend.isNotEmpty()) {
-                suspendBatchAndTrack(toSuspend)
+                suspendBatchAndTrackLocked(toSuspend)
             }
             if (toUnsuspend.isNotEmpty()) {
-                val failed = vd.unsuspendPackagesBatch(toUnsuspend)
+                val failed = unsuspendVerified(toUnsuspend)
                 synchronized(lock) {
                     for (pkg in toUnsuspend) {
                         if (pkg in failed) {
+                            suspendedPackages += pkg
                             pendingUnsuspend += pkg
                         } else {
                             suspendedPackages.remove(pkg)
                             pendingUnsuspend.remove(pkg)
                             overlayBlockedPackages.remove(pkg)
                         }
+                    }
+                    if (enforcementOff) {
+                        for (store in LockAllPackages.APP_STORE_PACKAGES) {
+                            if (store in trackedSnapshot || store in serverTracked || store in osSuspended) {
+                                suspendedPackages += store
+                            }
+                        }
+                    }
+                    if (pendingUnsuspend.isEmpty() && !lockAllState.isLocked && lockAllState.lastRestoreFailedCount > 0) {
+                        lockAllState = lockAllState.copy(
+                            lastRestoreFailedCount = 0,
+                            lastRestoreFailedPackages = emptyList(),
+                            suspendedPackages = emptyList(),
+                        )
+                        persistLockAllLocked()
                     }
                     persistSuspensionStateLocked()
                 }
@@ -1794,10 +2168,14 @@ class AppLockController(context: Context) : AppLockActions {
                 persistSuspensionStateLocked()
             }
         }
-        syncWatchdogLockedOrAsync()
+        syncWatchdogWithDesiredLocked(desiredLocked)
     }
 
-    private fun suspendBatchAndTrack(packages: Collection<String>) {
+    private fun suspendBatchAndTrack(packages: Collection<String>) = synchronized(enforcementLock) {
+        suspendBatchAndTrackLocked(packages)
+    }
+
+    private fun suspendBatchAndTrackLocked(packages: Collection<String>) {
         val safe = packages.filterNot(::isProtected).distinct()
         if (safe.isEmpty()) return
         val failed = vd.suspendPackagesBatch(safe)
@@ -1816,33 +2194,43 @@ class AppLockController(context: Context) : AppLockActions {
     }
 
     private fun enforceLockOnPackage(pkg: String) {
-        if (isParentDevice() || isProtected(pkg)) return
-        if (vd.isServerConnected) {
-            val ok = vd.setPackageSuspended(pkg, true)
-            synchronized(lock) {
-                if (ok) {
-                    suspendedPackages += pkg
-                    pendingUnsuspend.remove(pkg)
-                    overlayBlockedPackages.remove(pkg)
-                } else {
-                    overlayBlockedPackages += pkg
+        synchronized(enforcementLock) {
+            if (isParentDevice() || isProtected(pkg)) return
+            // Re-check live policy under enforcementLock so a queued worker call never re-suspends after restore/set_enabled(false).
+            if (!evaluatePackage(pkg).locked) return
+            if (vd.isServerConnected) {
+                val ok = vd.setPackageSuspended(pkg, true)
+                synchronized(lock) {
+                    if (ok) {
+                        suspendedPackages += pkg
+                        pendingUnsuspend.remove(pkg)
+                        overlayBlockedPackages.remove(pkg)
+                    } else {
+                        overlayBlockedPackages += pkg
+                    }
+                    persistSuspensionStateLocked()
                 }
-                persistSuspensionStateLocked()
+                if (!ok) {
+                    recordAlert("suspend_failed:$pkg", "pm suspend failed for $pkg; using overlay fallback.")
+                }
+            } else {
+                synchronized(lock) { overlayBlockedPackages += pkg }
             }
-            if (!ok) {
-                recordAlert("suspend_failed:$pkg", "pm suspend failed for $pkg; using overlay fallback.")
-            }
-        } else {
-            synchronized(lock) { overlayBlockedPackages += pkg }
         }
     }
 
     private fun syncWatchdogAsync() = worker.execute { syncWatchdogLockedOrAsync() }
 
-    private fun syncWatchdogLockedOrAsync() {
+    private fun syncWatchdogLockedOrAsync() = synchronized(enforcementLock) {
+        val active = isEnabled() && !isOwnerUnlocked()
+        val locked = if (active) computeAllLockedPackages() else emptySet()
+        syncWatchdogWithDesiredLocked(locked)
+    }
+
+    private fun syncWatchdogWithDesiredLocked(desiredLocked: Set<String>) {
         if (!vd.isServerConnected) return
         val active = isEnabled() && !isOwnerUnlocked()
-        val locked = if (active) computeAllLockedPackages().toList() else emptyList()
+        val locked = if (active) desiredLocked.toList() else emptyList()
         val a11yComp = ComponentName(app.packageName, PilotAccessibilityService::class.java.name).flattenToShortString()
         val svcComp = ComponentName(app.packageName, MuseLinkService::class.java.name).flattenToShortString()
         vd.configureWatchdog(active, app.packageName, a11yComp, svcComp, locked)
@@ -1922,6 +2310,7 @@ class AppLockController(context: Context) : AppLockActions {
     }
 
     private fun cameraGalleryAllowlist(): Set<String> {
+        cameraGalleryOverride?.let { return it() }
         val now = System.currentTimeMillis()
         if (cachedCameraGallery.isNotEmpty() && now - cachedCameraGalleryAtMs < 60_000L) {
             return cachedCameraGallery
@@ -1951,10 +2340,13 @@ class AppLockController(context: Context) : AppLockActions {
         return result
     }
 
-    private fun activeImePackages(): Set<String> = runCatching {
-        val imm = app.getSystemService(InputMethodManager::class.java) ?: return emptySet()
-        imm.enabledInputMethodList.mapNotNull { it.packageName?.takeIf(String::isNotBlank) }.toSet()
-    }.getOrDefault(emptySet())
+    private fun activeImePackages(): Set<String> {
+        imePackagesOverride?.let { return it() }
+        return runCatching {
+            val imm = app.getSystemService(InputMethodManager::class.java) ?: return emptySet()
+            imm.enabledInputMethodList.mapNotNull { it.packageName?.takeIf(String::isNotBlank) }.toSet()
+        }.getOrDefault(emptySet())
+    }
 
     private fun readBatteryInfo(): Pair<Int?, Boolean?> = runCatching {
         val intent = app.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return null to null
@@ -1984,6 +2376,7 @@ class AppLockController(context: Context) : AppLockActions {
     }
 
     private fun scanInstalledApps(force: Boolean): List<InstalledAppMeta> {
+        installedAppsOverride?.let { return it() }
         val now = System.currentTimeMillis()
         if (!force && cachedInstalled.isNotEmpty() && now - cachedInstalledAtMs < 60_000L) {
             return cachedInstalled
@@ -2049,7 +2442,7 @@ class AppLockController(context: Context) : AppLockActions {
     }
 
     private fun protectedPackages(): Set<String> =
-        AppLockClassifier.PROTECTED_PACKAGES + launcher.homePackages() + activeImePackages() + app.packageName
+        AppLockClassifier.PROTECTED_PACKAGES + (homePackagesOverride?.invoke() ?: launcher.homePackages()) + activeImePackages() + app.packageName
 
     private fun isProtected(pkg: String): Boolean = pkg in protectedPackages()
 

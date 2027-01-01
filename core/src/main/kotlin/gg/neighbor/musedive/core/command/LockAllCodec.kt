@@ -30,8 +30,14 @@ object LockAllJson {
         put("last_restore_at_ms", JsonPrimitive(state.lastRestoreAtMs))
         put("last_restore_restored", JsonPrimitive(state.lastRestoreRestoredCount))
         put("last_restore_failed", JsonPrimitive(state.lastRestoreFailedCount))
-        if (includeSnapshot && state.snapshot != null) {
-            put("snapshot", encodeSnapshot(state.snapshot))
+        put("last_restore_failed_packages", JsonArray(state.lastRestoreFailedPackages.map(::JsonPrimitive)))
+        if (includeSnapshot) {
+            if (state.suspendedPackages.isNotEmpty()) {
+                put("suspended_packages", JsonArray(state.suspendedPackages.map(::JsonPrimitive)))
+            }
+            if (state.snapshot != null) {
+                put("snapshot", encodeSnapshot(state.snapshot))
+            }
         }
     }
 
@@ -40,6 +46,12 @@ object LockAllJson {
         val mode = LockAllMode.parse(o.strOrNull("mode"))
         val active = (o["active"]?.jsonPrimitive?.booleanOrNull ?: false) && mode != LockAllMode.NONE
         val failedPkgs = (o["failed_packages"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
+            .orEmpty()
+        val restoreFailedPkgs = (o["last_restore_failed_packages"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
+            .orEmpty()
+        val lockAllSuspendedPkgs = (o["suspended_packages"] as? JsonArray)
             ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
             .orEmpty()
         return LockAllState(
@@ -55,7 +67,9 @@ object LockAllJson {
             snapshot = decodeSnapshot(o["snapshot"]),
             lastRestoreAtMs = o["last_restore_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
             lastRestoreRestoredCount = o["last_restore_restored"]?.jsonPrimitive?.intOrNull ?: 0,
-            lastRestoreFailedCount = o["last_restore_failed"]?.jsonPrimitive?.intOrNull ?: 0,
+            lastRestoreFailedCount = o["last_restore_failed"]?.jsonPrimitive?.intOrNull ?: restoreFailedPkgs.size,
+            lastRestoreFailedPackages = restoreFailedPkgs,
+            suspendedPackages = lockAllSuspendedPkgs,
         )
     }
 

@@ -27,4 +27,6 @@ interface IVirtualDisplayService {
     String[] suspendPackagesBatch(in String[] packages) = 20;
     String[] unsuspendPackagesBatch(in String[] packages) = 21;
     String[] listThirdPartyPackages() = 22;
+    String[] listTrackedSuspendedPackages() = 23;
+    String[] filterSuspendedPackages(in String[] packages) = 24;
 }
