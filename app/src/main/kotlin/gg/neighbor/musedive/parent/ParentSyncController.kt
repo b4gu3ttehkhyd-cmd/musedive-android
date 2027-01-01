@@ -7,6 +7,8 @@ import android.app.NotificationManager
 import android.content.Context
 import gg.neighbor.musedive.core.command.AppGroup
 import gg.neighbor.musedive.core.command.AppLockAlert
+import gg.neighbor.musedive.core.command.ChildPresence
+import gg.neighbor.musedive.core.command.ChildPresencePolicy
 import gg.neighbor.musedive.core.command.ChildScreenFrame
 import gg.neighbor.musedive.core.command.ChildSnapshot
 import gg.neighbor.musedive.core.command.CommandKind
@@ -38,6 +40,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -50,14 +53,33 @@ import kotlinx.serialization.json.longOrNull
 /**
  * Owner-side Parent Mode controller:
  * - Receives child snapshots, front-screen JPEG frames, online presence heartbeats, and tamper alerts via `phone.parent_sync`.
+ * - Maintains a single source-of-truth [ChildPresence] (with automatic stale -> offline transitions and reachability tracking).
  * - Maintains a durable offline outbound command queue (Lock-All, Unlock-to-Normal, Extra Time, Night-Lock/Morning-Unlock,
  *   Schedule updates, and rule mutations) with per-kind expiry, supersede rules, backoff retries, and immediate reconnect flush.
  * - Never triggers local locking on the Parent device.
  */
-class ParentSyncController(context: Context) : ParentSyncActions {
+class ParentSyncController internal constructor(
+    context: Context,
+    private val prefsOverride: gg.neighbor.musedive.AppPrefs?,
+    private val nowMsProvider: () -> Long,
+    private val relayExecutor: (suspend (chatId: UUID, message: String, isSatisfied: () -> Boolean, onReply: (String) -> Unit) -> ParentRelayTurn.Outcome)?,
+    initialParentLinkConnected: Boolean?,
+    private val enableStaleTicker: Boolean,
+    private val staleCheckIntervalMs: Long = ChildPresencePolicy.STALE_CHECK_TICK_MS,
+) : ParentSyncActions {
+    constructor(context: Context) : this(
+        context = context,
+        prefsOverride = null,
+        nowMsProvider = { System.currentTimeMillis() },
+        relayExecutor = null,
+        initialParentLinkConnected = null,
+        enableStaleTicker = true,
+        staleCheckIntervalMs = ChildPresencePolicy.STALE_CHECK_TICK_MS,
+    )
+
     private val app = context.applicationContext
     private val museApp by lazy { app.museDive }
-    private val prefs by lazy { museApp.prefs }
+    private val prefs by lazy { prefsOverride ?: museApp.prefs }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val satisfiedReqs = ConcurrentHashMap.newKeySet<String>()
     private val queueLock = Any()
@@ -90,10 +112,24 @@ class ParentSyncController(context: Context) : ParentSyncActions {
     private val _childLastSeenMs = MutableStateFlow(0L)
     val childLastSeenMs: StateFlow<Long> = _childLastSeenMs.asStateFlow()
 
+    private val _childPresence = MutableStateFlow(ChildPresence())
+    /** Unified online/offline presence state for the child device across UI and health reporting. */
+    val childPresence: StateFlow<ChildPresence> = _childPresence.asStateFlow()
+
+    val isChildOnline: Boolean get() = _childPresence.value.isOnline
+
+    @Volatile private var parentLinkConnected: Boolean =
+        initialParentLinkConnected ?: (MuseLinkService.instance?.isConnected == true)
+    @Volatile private var lastUnreachableAtMs: Long = 0L
+    @Volatile private var explicitOfflineAtMs: Long = 0L
+    @Volatile private var lastAutoRefreshAtMs: Long = 0L
+
     private var liveViewJob: Job? = null
     private var retryLoopJob: Job? = null
+    private var staleCheckJob: Job? = null
 
     init {
+        val now = nowMsProvider()
         runCatching {
             val cached = prefs.loadParentSnapshotJson()
             if (!cached.isNullOrBlank()) {
@@ -103,14 +139,13 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         }
         runCatching {
             val savedSeen = prefs.loadParentChildLastSeenMs()
-            val snapSeen = _snapshot.value?.lastSeenMs ?: _snapshot.value?.syncedAtMs ?: 0L
-            _childLastSeenMs.value = maxOf(savedSeen, snapSeen)
+            _childLastSeenMs.value = ChildPresencePolicy.effectiveLastSeenMs(savedSeen, _snapshot.value)
         }
         runCatching {
             val rawQueue = prefs.loadParentPendingQueueJson()
             if (!rawQueue.isNullOrBlank()) {
                 val loaded = OfflineCommandQueue.decode(Json.parseToJsonElement(rawQueue))
-                val swept = OfflineCommandQueue.sweepExpired(loaded, System.currentTimeMillis())
+                val swept = OfflineCommandQueue.sweepExpired(loaded, now)
                 _pendingCommands.value = swept
                 persistQueueLocked(swept)
                 if (swept.any { it.status == QueueItemStatus.PENDING }) {
@@ -118,6 +153,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
                 }
             }
         }
+        refreshPresence(now)
     }
 
     override suspend fun handleParentSync(params: JsonObject): JsonObject {
@@ -125,20 +161,41 @@ class ParentSyncController(context: Context) : ParentSyncActions {
             ?: return LinkResult.error("phone.parent_sync requires action")
         return when (action) {
             "status" -> LinkResult.ok(parentSyncHealthJson())
-            "push_snapshot" -> handlePushSnapshot(params)
-            "push_frame" -> handlePushFrame(params)
-            "push_alert" -> handlePushAlert(params)
-            "child_online" -> handleChildOnline(params)
+            "push_snapshot" -> {
+                parentLinkConnected = true
+                handlePushSnapshot(params)
+            }
+            "push_frame" -> {
+                parentLinkConnected = true
+                handlePushFrame(params)
+            }
+            "push_alert" -> {
+                parentLinkConnected = true
+                handlePushAlert(params)
+            }
+            "child_online" -> {
+                parentLinkConnected = true
+                handleChildOnline(params)
+            }
+            "child_offline" -> {
+                parentLinkConnected = true
+                handleChildOffline(params)
+            }
             else -> LinkResult.error("unknown parent_sync action: $action")
         }
     }
 
     override fun parentSyncHealthJson(): JsonObject = buildJsonObject {
+        val presence = refreshPresence()
         val queue = _pendingCommands.value
         put("parent_mode", JsonPrimitive(prefs.parentMode.value))
         put("target_child", JsonPrimitive(prefs.parentChildLabel.value))
         put("last_synced_ms", JsonPrimitive(_snapshot.value?.syncedAtMs ?: 0L))
-        put("child_last_seen_ms", JsonPrimitive(_childLastSeenMs.value))
+        put("child_last_seen_ms", JsonPrimitive(presence.lastSeenMs))
+        put("child_online", JsonPrimitive(presence.isOnline))
+        put("child_presence", JsonPrimitive(presence.state.wire))
+        put("child_presence_reason", JsonPrimitive(presence.reason))
+        put("child_last_seen_age_ms", presence.ageMs?.let(::JsonPrimitive) ?: JsonNull)
         put("pending_commands_count", JsonPrimitive(queue.count { it.status.isActive }))
         put("has_frame", JsonPrimitive(_frame.value != null))
         put("unread_alerts", JsonPrimitive(_unreadAlerts.value))
@@ -149,11 +206,55 @@ class ParentSyncController(context: Context) : ParentSyncActions {
     }
 
     fun onParentLinkConnected() {
+        parentLinkConnected = true
+        refreshPresence()
         if (!prefs.parentMode.value) return
         sweepExpiredNow()
         if (_pendingCommands.value.any { it.status == QueueItemStatus.PENDING }) {
             flushPendingCommandsAsync()
         }
+    }
+
+    fun onParentLinkDisconnected() {
+        parentLinkConnected = false
+        refreshPresence()
+    }
+
+    fun onParentLinkStateChanged(connected: Boolean) {
+        if (connected == parentLinkConnected) {
+            refreshPresence()
+            return
+        }
+        if (connected) onParentLinkConnected() else onParentLinkDisconnected()
+    }
+
+    /** Re-evaluates child online/offline presence against [nowMs] and updates [childPresence]. */
+    fun refreshPresence(nowMs: Long = nowMsProvider()): ChildPresence {
+        val effectiveSeen = ChildPresencePolicy.effectiveLastSeenMs(_childLastSeenMs.value, _snapshot.value)
+        val evaluated = ChildPresencePolicy.evaluate(
+            lastSeenMs = effectiveSeen,
+            nowMs = nowMs,
+            unreachableSinceMs = lastUnreachableAtMs,
+            explicitOfflineAtMs = explicitOfflineAtMs,
+            parentLinkConnected = parentLinkConnected,
+        )
+        _childPresence.value = evaluated
+        if (evaluated.isOnline) {
+            ensureStaleCheckLoop()
+        }
+        return evaluated
+    }
+
+    /** Refreshes child snapshot when parent link is connected and presence is unknown or stale (debounced). */
+    fun refreshSnapshotIfStale() {
+        val connected = parentLinkConnected || MuseLinkService.instance?.isConnected == true
+        if (!connected || _syncing.value) return
+        val presence = refreshPresence()
+        if (_snapshot.value != null && presence.isOnline) return
+        val now = nowMsProvider()
+        if (lastAutoRefreshAtMs > 0L && now - lastAutoRefreshAtMs < ChildPresencePolicy.AUTO_REFRESH_COOLDOWN_MS) return
+        lastAutoRefreshAtMs = now
+        refreshSnapshot()
     }
 
     fun refreshSnapshot() {
@@ -543,8 +644,20 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         }
     }
 
+    private fun ensureStaleCheckLoop() {
+        if (!enableStaleTicker) return
+        if (staleCheckJob?.isActive == true) return
+        staleCheckJob = scope.launch {
+            while (isActive) {
+                delay(staleCheckIntervalMs)
+                val updated = refreshPresence()
+                if (!updated.isOnline) break
+            }
+        }
+    }
+
     private fun sweepExpiredNow() {
-        val now = System.currentTimeMillis()
+        val now = nowMsProvider()
         synchronized(queueLock) {
             val swept = OfflineCommandQueue.sweepExpired(_pendingCommands.value, now)
             if (swept != _pendingCommands.value) {
@@ -558,10 +671,26 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         scope.launch { runRelayOnce(reqId, prompt, label, parseAsFrame) }
     }
 
+    /** Runs a live snapshot probe synchronously; used by tests and diagnostics to await relay outcome. */
+    internal suspend fun probeChildSnapshot(): Boolean {
+        val reqId = nextReqId()
+        val prompt = ParentRelayPrompt.refreshSnapshot(reqId, prefs.parentChildLabel.value)
+        return runRelayOnce(reqId, prompt, label = "Refreshing child status…", parseAsFrame = false)
+    }
+
+    /** Runs a live front-screen capture probe synchronously; used by tests to verify locked-screen non-offline behavior. */
+    internal suspend fun probeFrontFrame(): Boolean {
+        val reqId = nextReqId()
+        val prompt = ParentRelayPrompt.captureFrontScreen(reqId, prefs.parentChildLabel.value, quality = 0.55)
+        return runRelayOnce(reqId, prompt, label = "Capturing front screen…", parseAsFrame = true)
+    }
+
     /** Returns true when satisfied by a push snapshot/frame or fallback JSON payload for [reqId]. */
     private suspend fun runRelayOnce(reqId: String, prompt: String, label: String, parseAsFrame: Boolean): Boolean {
-        val svc = MuseLinkService.instance
-        if (svc == null) {
+        val executor = relayExecutor
+        val svc = if (executor == null) MuseLinkService.instance else null
+        if (executor == null && svc == null) {
+            onParentLinkDisconnected()
             _error.value = "Press Start on the home screen first to connect to Muse."
             return false
         }
@@ -570,12 +699,21 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         _statusNote.value = label
         var ok = false
         try {
-            val outcome = svc.sendParentRelay(
-                chatId = PARENT_RELAY_CHAT_UUID,
-                message = prompt,
-                isSatisfied = { reqId in satisfiedReqs },
-                onReply = { replyText -> tryFallbackFromReply(reqId, replyText, parseAsFrame) },
-            )
+            val outcome = if (executor != null) {
+                executor(
+                    PARENT_RELAY_CHAT_UUID,
+                    prompt,
+                    { reqId in satisfiedReqs },
+                    { replyText -> tryFallbackFromReply(reqId, replyText, parseAsFrame) },
+                )
+            } else {
+                svc!!.sendParentRelay(
+                    chatId = PARENT_RELAY_CHAT_UUID,
+                    message = prompt,
+                    isSatisfied = { reqId in satisfiedReqs },
+                    onReply = { replyText -> tryFallbackFromReply(reqId, replyText, parseAsFrame) },
+                )
+            }
             when (outcome) {
                 is ParentRelayTurn.Outcome.Completed -> {
                     if (reqId in satisfiedReqs) {
@@ -591,12 +729,19 @@ class ParentSyncController(context: Context) : ParentSyncActions {
                         } else {
                             val lastReply = outcome.replies.last().take(140)
                             _error.value = "Child did not confirm ($lastReply)"
+                            if (!parseAsFrame || outcome.replies.any(ChildPresencePolicy::looksLikeUnreachableReply)) {
+                                recordChildUnreachable(nowMsProvider())
+                            }
                         }
                     } else {
                         _error.value = "Child unreachable / timed out. Command stays queued."
+                        recordChildUnreachable(nowMsProvider())
                     }
                 }
                 is ParentRelayTurn.Outcome.Failed -> {
+                    if (outcome.reason == "not_connected" || outcome.reason == "session_not_ready") {
+                        onParentLinkDisconnected()
+                    }
                     _error.value = when (outcome.reason) {
                         "not_connected", "session_not_ready" -> "Not connected to Muse yet."
                         else -> "Sync failed (${outcome.reason})"
@@ -611,7 +756,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
     }
 
     private fun handlePushSnapshot(params: JsonObject): JsonObject {
-        val now = System.currentTimeMillis()
+        val now = nowMsProvider()
         val reqId = params["req_id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
         val childName = params["child_name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: prefs.parentChildLabel.value
@@ -621,18 +766,32 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         val decoded = ParentSyncJson.decodeSnapshot(statusObj, appsEl, childNameFallback = childName, syncedAtMs = now)
             ?: return LinkResult.error("push_snapshot requires status_json/status or apps_json/apps")
 
+        val innerStatus = (statusObj?.get("payload") as? JsonObject) ?: statusObj
+        val hasExplicitSynced = innerStatus?.get("synced_at_ms")?.jsonPrimitive?.longOrNull != null
+        val (resolvedSynced, resolvedSeen) = if (!hasExplicitSynced) {
+            // Live snapshot response just received from child over Muse: parent wall-clock is authoritative
+            // so slight child clock drift (fast or slow) cannot cause false offline or future-timestamp poisoning.
+            now to now
+        } else {
+            val clampedSynced = ChildPresencePolicy.resolveReportedLastSeenMs(decoded.syncedAtMs, now, fallbackToNow = false)
+            val clampedSeen = ChildPresencePolicy.resolveReportedLastSeenMs(decoded.lastSeenMs, now, fallbackToNow = false)
+            clampedSynced to maxOf(clampedSynced, clampedSeen)
+        }
+
         val prev = _snapshot.value
-        val merged = if (decoded.apps.isEmpty() && prev != null && prev.apps.isNotEmpty()) {
+        val base = if (decoded.apps.isEmpty() && prev != null && prev.apps.isNotEmpty()) {
             decoded.copy(apps = prev.apps)
         } else {
             decoded
         }
-        recordChildSeen(maxOf(now, merged.lastSeenMs))
+        val merged = base.copy(syncedAtMs = resolvedSynced, lastSeenMs = resolvedSeen)
         applySnapshot(merged, reqId)
+        recordChildSeen(resolvedSeen, now)
         return LinkResult.ok(buildJsonObject {
             put("received", JsonPrimitive(true))
             put("apps_count", JsonPrimitive(merged.apps.size))
             put("alerts_count", JsonPrimitive(merged.alerts.size))
+            put("child_online", JsonPrimitive(_childPresence.value.isOnline))
         })
     }
 
@@ -640,7 +799,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         val b64 = params["jpeg_base64"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: params["data_base64"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: return LinkResult.error("push_frame requires jpeg_base64")
-        val now = System.currentTimeMillis()
+        val now = nowMsProvider()
         val reqId = params["req_id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
         val width = params["width"]?.jsonPrimitive?.intOrNull ?: 0
         val height = params["height"]?.jsonPrimitive?.intOrNull ?: 0
@@ -653,7 +812,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
             currentApp = currentApp,
             capturedAtMs = now,
         )
-        recordChildSeen(now)
+        recordChildSeen(now, now)
         reqId?.let { satisfiedReqs += it }
         _error.value = null
         return LinkResult.ok(buildJsonObject { put("received", JsonPrimitive(true)) })
@@ -662,19 +821,23 @@ class ParentSyncController(context: Context) : ParentSyncActions {
     private fun handlePushAlert(params: JsonObject): JsonObject {
         val code = params["code"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: return LinkResult.error("push_alert requires code")
-        val now = System.currentTimeMillis()
+        val now = nowMsProvider()
         val message = params["message"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: code
-        val epochMs = params["epoch_ms"]?.jsonPrimitive?.longOrNull ?: now
+        val epochMs = ChildPresencePolicy.resolveReportedLastSeenMs(
+            params["epoch_ms"]?.jsonPrimitive?.longOrNull,
+            nowMs = now,
+            fallbackToNow = true,
+        )
         val childName = params["child_name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: prefs.parentChildLabel.value
         val alert = AppLockAlert(code, message, epochMs)
 
-        val current = _snapshot.value ?: ChildSnapshot(childName = childName, syncedAtMs = now, lastSeenMs = now)
+        val current = _snapshot.value ?: ChildSnapshot(childName = childName, syncedAtMs = 0L, lastSeenMs = now)
         val updatedAlerts = (current.alerts + alert).takeLast(30)
-        val updated = current.copy(alerts = updatedAlerts, syncedAtMs = now, lastSeenMs = now)
+        val updated = current.copy(alerts = updatedAlerts, lastSeenMs = now)
         _snapshot.value = updated
         prefs.saveParentSnapshotJson(ParentSyncJson.encodeSnapshot(updated).toString())
-        recordChildSeen(now)
+        recordChildSeen(now, now)
         notifyIfNewAlerts(childName, listOf(alert))
         if (_pendingCommands.value.any { it.status == QueueItemStatus.PENDING }) {
             flushPendingCommandsAsync()
@@ -683,33 +846,40 @@ class ParentSyncController(context: Context) : ParentSyncActions {
     }
 
     private fun handleChildOnline(params: JsonObject): JsonObject {
-        val now = System.currentTimeMillis()
-        val seenMs = params["last_seen_ms"]?.jsonPrimitive?.longOrNull?.coerceAtMost(now + 60_000L) ?: now
+        val onlineFlag = params["online"]?.jsonPrimitive?.booleanOrNull
+        if (onlineFlag == false) {
+            return handleChildOffline(params)
+        }
+        val now = nowMsProvider()
+        val rawSeen = params["last_seen_ms"]?.jsonPrimitive?.longOrNull
+        val seenMs = ChildPresencePolicy.resolveReportedLastSeenMs(rawSeen, nowMs = now, fallbackToNow = true)
         val batteryPct = params["battery_pct"]?.jsonPrimitive?.intOrNull
         val charging = params["charging"]?.jsonPrimitive?.booleanOrNull
         val childName = params["child_name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: prefs.parentChildLabel.value
-        recordChildSeen(maxOf(seenMs, now))
 
         val statusEl = ParentSyncJson.parseElementOrString(params["status_json"] ?: params["status"])
         val statusObj = statusEl as? JsonObject
         if (statusObj != null) {
-            val decoded = ParentSyncJson.decodeSnapshot(statusObj, null, childNameFallback = childName, syncedAtMs = now)
+            val decoded = ParentSyncJson.decodeSnapshot(statusObj, null, childNameFallback = childName, syncedAtMs = seenMs)
             if (decoded != null) {
                 val prev = _snapshot.value
+                val clampedSynced = ChildPresencePolicy.resolveReportedLastSeenMs(decoded.syncedAtMs, now, fallbackToNow = false)
                 val merged = decoded.copy(
                     apps = if (decoded.apps.isEmpty() && prev != null) prev.apps else decoded.apps,
                     batteryPct = batteryPct ?: decoded.batteryPct ?: prev?.batteryPct,
                     charging = charging ?: decoded.charging ?: prev?.charging,
-                    lastSeenMs = maxOf(seenMs, now),
+                    syncedAtMs = clampedSynced,
+                    lastSeenMs = seenMs,
                 )
                 applySnapshot(merged, reqId = null)
             }
         } else {
             val prev = _snapshot.value
             if (prev != null) {
+                val prevSafeSeen = if (prev.lastSeenMs > now + ChildPresencePolicy.FUTURE_CLOCK_SKEW_TOLERANCE_MS) 0L else prev.lastSeenMs
                 val updated = prev.copy(
-                    lastSeenMs = maxOf(seenMs, now),
+                    lastSeenMs = maxOf(prevSafeSeen, seenMs),
                     batteryPct = batteryPct ?: prev.batteryPct,
                     charging = charging ?: prev.charging,
                 )
@@ -717,21 +887,77 @@ class ParentSyncController(context: Context) : ParentSyncActions {
                 prefs.saveParentSnapshotJson(ParentSyncJson.encodeSnapshot(updated).toString())
             }
         }
+        recordChildSeen(seenMs, now)
 
-        val pendingCount = _pendingCommands.value.count { it.status == QueueItemStatus.PENDING }
+        val pendingCount = if (_childPresence.value.isOnline) {
+            _pendingCommands.value.count { it.status == QueueItemStatus.PENDING }
+        } else {
+            0
+        }
         if (pendingCount > 0) {
             flushPendingCommandsAsync()
         }
         return LinkResult.ok(buildJsonObject {
             put("received", JsonPrimitive(true))
+            put("child_online", JsonPrimitive(_childPresence.value.isOnline))
             put("pending_flushed", JsonPrimitive(pendingCount))
         })
     }
 
-    private fun recordChildSeen(epochMs: Long) {
-        if (epochMs <= _childLastSeenMs.value) return
-        _childLastSeenMs.value = epochMs
-        prefs.saveParentChildLastSeenMs(epochMs)
+    private fun handleChildOffline(params: JsonObject): JsonObject {
+        val now = nowMsProvider()
+        val rawSeen = params["last_seen_ms"]?.jsonPrimitive?.longOrNull
+        val reportedSeen = ChildPresencePolicy.resolveReportedLastSeenMs(rawSeen, nowMs = now, fallbackToNow = false)
+        if (reportedSeen > 0L && (reportedSeen > _childLastSeenMs.value ||
+                _childLastSeenMs.value > now + ChildPresencePolicy.FUTURE_CLOCK_SKEW_TOLERANCE_MS)
+        ) {
+            _childLastSeenMs.value = reportedSeen
+            prefs.saveParentChildLastSeenMs(reportedSeen)
+        }
+        explicitOfflineAtMs = maxOf(explicitOfflineAtMs, now)
+        lastUnreachableAtMs = maxOf(lastUnreachableAtMs, now)
+        refreshPresence(now)
+        return LinkResult.ok(buildJsonObject {
+            put("received", JsonPrimitive(true))
+            put("child_online", JsonPrimitive(_childPresence.value.isOnline))
+        })
+    }
+
+    private fun recordChildSeen(seenMs: Long, nowMs: Long = nowMsProvider()) {
+        if (seenMs <= 0L) {
+            refreshPresence(nowMs)
+            return
+        }
+        val clamped = seenMs.coerceAtMost(nowMs)
+        val prev = _childLastSeenMs.value
+        val prevPoisonedFuture = prev > nowMs + ChildPresencePolicy.FUTURE_CLOCK_SKEW_TOLERANCE_MS
+        if (clamped > prev || prevPoisonedFuture) {
+            _childLastSeenMs.value = clamped
+            prefs.saveParentChildLastSeenMs(clamped)
+        }
+        // Also heal any previously poisoned future timestamp inside the cached snapshot.
+        val snap = _snapshot.value
+        if (snap != null && (snap.lastSeenMs > nowMs + ChildPresencePolicy.FUTURE_CLOCK_SKEW_TOLERANCE_MS ||
+                snap.syncedAtMs > nowMs + ChildPresencePolicy.FUTURE_CLOCK_SKEW_TOLERANCE_MS)
+        ) {
+            val healed = snap.copy(
+                lastSeenMs = clamped,
+                syncedAtMs = snap.syncedAtMs.coerceAtMost(nowMs),
+            )
+            _snapshot.value = healed
+            prefs.saveParentSnapshotJson(ParentSyncJson.encodeSnapshot(healed).toString())
+        }
+        // Only a genuinely fresh sighting clears a prior unreachable/offline state.
+        if (nowMs - clamped < ChildPresencePolicy.ONLINE_TIMEOUT_MS) {
+            lastUnreachableAtMs = 0L
+            explicitOfflineAtMs = 0L
+        }
+        refreshPresence(nowMs)
+    }
+
+    private fun recordChildUnreachable(nowMs: Long) {
+        lastUnreachableAtMs = maxOf(lastUnreachableAtMs, nowMs)
+        refreshPresence(nowMs)
     }
 
     private fun applySnapshot(snapshot: ChildSnapshot, reqId: String?) {
@@ -745,7 +971,7 @@ class ParentSyncController(context: Context) : ParentSyncActions {
     private fun tryFallbackFromReply(reqId: String, replyText: String, parseAsFrame: Boolean) {
         if (reqId in satisfiedReqs) return
         val obj = ParentSyncJson.extractJsonObjectFromReply(replyText) ?: return
-        val now = System.currentTimeMillis()
+        val now = nowMsProvider()
         if (parseAsFrame) {
             val b64 = obj["jpeg_base64"]?.jsonPrimitive?.content ?: obj["data_base64"]?.jsonPrimitive?.content
             if (!b64.isNullOrBlank()) {
@@ -756,11 +982,12 @@ class ParentSyncController(context: Context) : ParentSyncActions {
                     currentApp = obj["current_app"]?.jsonPrimitive?.content ?: _snapshot.value?.currentApp,
                     capturedAtMs = now,
                 )
-                recordChildSeen(now)
+                recordChildSeen(now, now)
                 satisfiedReqs += reqId
             }
             return
         }
+        if (!ChildPresencePolicy.isValidSnapshotFallback(obj)) return
         val decoded = ParentSyncJson.decodeSnapshot(
             statusObj = obj,
             appsEl = obj["apps"],
@@ -768,13 +995,14 @@ class ParentSyncController(context: Context) : ParentSyncActions {
             syncedAtMs = now,
         ) ?: return
         val prev = _snapshot.value
-        val merged = if (decoded.apps.isEmpty() && prev != null && prev.apps.isNotEmpty()) {
+        val base = if (decoded.apps.isEmpty() && prev != null && prev.apps.isNotEmpty()) {
             decoded.copy(apps = prev.apps)
         } else {
             decoded
         }
-        recordChildSeen(now)
+        val merged = base.copy(syncedAtMs = now, lastSeenMs = now)
         applySnapshot(merged, reqId)
+        recordChildSeen(now, now)
     }
 
     private fun notifyIfNewAlerts(childName: String, alerts: List<AppLockAlert>) {
@@ -806,5 +1034,46 @@ class ParentSyncController(context: Context) : ParentSyncActions {
         private const val LIVE_VIEW_INTERVAL_MS = 5_000L
         private const val QUEUE_RETRY_MIN_MS = 15_000L
         private const val QUEUE_RETRY_MAX_MS = 120_000L
+
+        /**
+         * Resolves the Night-Lock Schedule to display in Parent Mode: overlays the latest active queued
+         * `SET_SCHEDULE` command onto [snapshot]'s schedule so enabling/editing persists across screen
+         * navigation and app restarts even before the child device syncs back.
+         */
+        fun resolveDisplayedSchedule(
+            snapshot: ChildSnapshot?,
+            pendingCommands: List<PendingChildCommand>,
+        ): Pair<LockSchedule, Boolean> {
+            val base = snapshot?.schedule ?: LockSchedule()
+            val pending = pendingCommands.lastOrNull { it.status.isActive && it.kind == CommandKind.SET_SCHEDULE }
+                ?: return base to false
+            val params = pending.params
+            val enabled = params["enabled"]?.jsonPrimitive?.booleanOrNull ?: base.enabled
+            val night = params["night_lock_time"]?.jsonPrimitive?.content
+                ?.takeIf { LockSchedule.parseTimeMinutes(it) != null }
+                ?: base.nightLockTime
+            val morning = params["morning_unlock_time"]?.jsonPrimitive?.content
+                ?.takeIf { LockSchedule.parseTimeMinutes(it) != null }
+                ?: base.morningUnlockTime
+            val modeRaw = params["mode"]?.jsonPrimitive?.content
+            val mode = if (modeRaw != null) {
+                LockAllMode.parse(modeRaw).takeIf { it != LockAllMode.NONE } ?: base.nightLockMode
+            } else {
+                base.nightLockMode
+            }
+            val daysRaw = params["days"]?.jsonPrimitive?.content
+            val days = daysRaw?.split(',')
+                ?.mapNotNull { it.trim().toIntOrNull()?.takeIf { d -> d in 1..7 } }
+                ?.toSet()
+                ?.takeIf { it.isNotEmpty() }
+                ?: base.daysOfWeek
+            return base.copy(
+                enabled = enabled,
+                nightLockTime = night,
+                morningUnlockTime = morning,
+                nightLockMode = mode,
+                daysOfWeek = days,
+            ) to true
+        }
     }
 }

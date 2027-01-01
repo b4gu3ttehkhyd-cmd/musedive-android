@@ -121,8 +121,10 @@ object ParentSyncJson {
         val currentApp = s.strOrNull("current_app")
         val currentAppLabel = s.strOrNull("current_app_label")
             ?: currentApp?.let { pkg -> apps.firstOrNull { it.packageName == pkg }?.label }
-        val resolvedSynced = s["synced_at_ms"]?.jsonPrimitive?.longOrNull ?: syncedAtMs
-        val resolvedLastSeen = s["last_seen_ms"]?.jsonPrimitive?.longOrNull ?: resolvedSynced
+        val rawSynced = s["synced_at_ms"]?.jsonPrimitive?.longOrNull
+        val resolvedSynced = if (rawSynced != null) ChildPresencePolicy.normalizeEpochMs(rawSynced) else syncedAtMs
+        val rawLastSeen = s["last_seen_ms"]?.jsonPrimitive?.longOrNull
+        val resolvedLastSeen = if (rawLastSeen != null) ChildPresencePolicy.normalizeEpochMs(rawLastSeen) else resolvedSynced
 
         return ChildSnapshot(
             childName = s.strOrNull("child_name") ?: childNameFallback,

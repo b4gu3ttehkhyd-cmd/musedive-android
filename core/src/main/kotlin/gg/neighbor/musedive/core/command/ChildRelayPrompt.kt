@@ -47,15 +47,19 @@ object ChildRelayPrompt {
         val extras = buildString {
             batteryPct?.let { append(", battery_pct=$it") }
             charging?.let { append(", charging=$it") }
-            if (!statusJson.isNullOrBlank()) {
-                val safe = statusJson.replace('"', '\'').take(1600)
-                append(", status_json=\"$safe\"")
+            val cleanStatus = statusJson?.replace('\n', ' ')?.trim()
+            if (!cleanStatus.isNullOrEmpty() && cleanStatus.length <= MAX_BEACON_STATUS_CHARS &&
+                cleanStatus.startsWith('{') && cleanStatus.endsWith('}')
+            ) {
+                append(", status_json=$cleanStatus")
             }
         }
         return "[MUSEDIVE_CHILD_ONLINE epoch_ms=$epochMs lock_mode=$lockMode] " +
             "Child device is online now. Immediately notify the parent's MuseDive device using " +
             "phone.parent_sync(action=\"child_online\", last_seen_ms=$epochMs$extras). Reply OK."
     }
+
+    private const val MAX_BEACON_STATUS_CHARS = 1600
 
     /** Encodes structured metadata into the alert message so ParentScreen can offer one-tap Approve. */
     fun encodeTimeRequestMessage(

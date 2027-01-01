@@ -74,6 +74,17 @@ class AppPrefs(context: Context) {
         prefs.edit().putStringSet(APP_LOCK_PENDING_UNSUSPEND, packages.toSet()).commit()
     }
 
+    fun loadPendingCleanRemoval(): Boolean = prefs.getBoolean(APP_LOCK_PENDING_CLEAN_REMOVAL, false)
+    fun savePendingCleanRemoval(pending: Boolean) {
+        prefs.edit().putBoolean(APP_LOCK_PENDING_CLEAN_REMOVAL, pending).commit()
+    }
+
+    fun loadPendingCleanRemovalPackages(): Set<String> =
+        prefs.getStringSet(APP_LOCK_PENDING_CLEAN_REMOVAL_PACKAGES, emptySet()).orEmpty().toSet()
+    fun savePendingCleanRemovalPackages(packages: Set<String>) {
+        prefs.edit().putStringSet(APP_LOCK_PENDING_CLEAN_REMOVAL_PACKAGES, packages.toSet()).commit()
+    }
+
     private val _parentMode = MutableStateFlow(prefs.getBoolean(PARENT_MODE, false))
     /** Owner's Parent Mode: remotely monitor and control the child's MuseDive through Tofu/Muse. */
     val parentMode: StateFlow<Boolean> = _parentMode.asStateFlow()
@@ -159,7 +170,9 @@ class AppPrefs(context: Context) {
     }
 
     fun loadLockScheduleJson(): String? = prefs.getString(APP_LOCK_SCHEDULE_JSON, null)
-    fun saveLockScheduleJson(json: String) = prefs.edit().putString(APP_LOCK_SCHEDULE_JSON, json).apply()
+    fun saveLockScheduleJson(json: String) {
+        prefs.edit().putString(APP_LOCK_SCHEDULE_JSON, json).commit()
+    }
 
     fun loadExtraTimeJson(): String? = prefs.getString(APP_LOCK_EXTRA_TIME_JSON, null)
     fun saveExtraTimeJson(json: String) = prefs.edit().putString(APP_LOCK_EXTRA_TIME_JSON, json).apply()
@@ -174,7 +187,9 @@ class AppPrefs(context: Context) {
         prefs.edit().putString(APP_LOCK_APPLIED_REQS, ids.takeLast(50).joinToString(",")).apply()
 
     fun loadParentPendingQueueJson(): String? = prefs.getString(PARENT_PENDING_QUEUE_JSON, null)
-    fun saveParentPendingQueueJson(json: String) = prefs.edit().putString(PARENT_PENDING_QUEUE_JSON, json).apply()
+    fun saveParentPendingQueueJson(json: String) {
+        prefs.edit().putString(PARENT_PENDING_QUEUE_JSON, json).commit()
+    }
 
     fun loadParentChildLastSeenMs(): Long = prefs.getLong(PARENT_CHILD_LAST_SEEN_MS, 0L)
     fun saveParentChildLastSeenMs(ms: Long) = prefs.edit().putLong(PARENT_CHILD_LAST_SEEN_MS, ms).apply()
@@ -192,6 +207,8 @@ class AppPrefs(context: Context) {
         private const val APP_LOCK_USAGE_FLOOR_JSON = "app_lock_usage_floor_json"
         private const val APP_LOCK_SUSPENDED = "app_lock_suspended"
         private const val APP_LOCK_PENDING_UNSUSPEND = "app_lock_pending_unsuspend"
+        private const val APP_LOCK_PENDING_CLEAN_REMOVAL = "app_lock_pending_clean_removal"
+        private const val APP_LOCK_PENDING_CLEAN_REMOVAL_PACKAGES = "app_lock_pending_clean_removal_packages"
         private const val APP_LOCK_ALERTS = "app_lock_alerts"
         private const val PENDING_PUSH_ALERTS = "pending_push_alerts"
         private const val APP_LOCK_LOCK_ALL_JSON = "app_lock_lock_all_json"

@@ -29,6 +29,7 @@ import gg.neighbor.musedive.core.command.AppLockJson
 import gg.neighbor.musedive.core.command.AppLockPolicy
 import gg.neighbor.musedive.core.command.AppLockRule
 import gg.neighbor.musedive.core.command.AppOverrideMode
+import gg.neighbor.musedive.core.command.ChildPresencePolicy
 import gg.neighbor.musedive.core.command.ChildRelayPrompt
 import gg.neighbor.musedive.core.command.ExtraTimeState
 import gg.neighbor.musedive.core.command.InstalledAppMeta
@@ -46,13 +47,18 @@ import gg.neighbor.musedive.core.link.LinkResult
 import gg.neighbor.musedive.core.link.ParentRelayTurn
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -138,8 +144,11 @@ class AppLockController internal constructor(
     private val homePackagesOverride: (() -> Set<String>)?,
     private val imePackagesOverride: (() -> Set<String>)?,
     private val cameraGalleryOverride: (() -> Set<String>)?,
+    private val installedStoresOverride: (() -> Set<String>)? = null,
+    private val nowMsProvider: () -> Long = System::currentTimeMillis,
+    private val zoneIdProvider: () -> ZoneId = ZoneId::systemDefault,
 ) : AppLockActions {
-    constructor(context: Context) : this(context, null, null, null, null, null, null)
+    constructor(context: Context) : this(context, null, null, null, null, null, null, null)
 
     private val app = context.applicationContext
     private val museApp by lazy { app.museDive }
@@ -165,11 +174,16 @@ class AppLockController internal constructor(
     private val usageFloorByPackage = linkedMapOf<String, Int>()
     private val suspendedPackages = linkedSetOf<String>()
     private val pendingUnsuspend = linkedSetOf<String>()
+    private var pendingCleanRemoval: Boolean = false
+    private val pendingCleanRemovalPackages = linkedSetOf<String>()
     private val overlayBlockedPackages = linkedSetOf<String>()
     private val alerts = ArrayDeque<AppLockAlert>()
     private val pendingPushAlerts = ArrayDeque<AppLockAlert>()
     private val appliedRequestIds = ArrayDeque<String>()
     private val lastPushMsByCode = hashMapOf<String, Long>()
+
+    private val _cleanRemovalState = MutableStateFlow(CleanRemovalState())
+    val cleanRemovalState: StateFlow<CleanRemovalState> = _cleanRemovalState.asStateFlow()
 
     @Volatile private var currentFrontPackage: String? = null
     @Volatile private var ownerUnlockedUntilMs: Long = 0L
@@ -180,9 +194,9 @@ class AppLockController internal constructor(
     @Volatile private var usageAccessWasGranted: Boolean = false
     @Volatile private var lastScreenOffMs: Long = 0L
     @Volatile private var lastScreenOnMs: Long = 0L
-    @Volatile private var clockAnchorWallMs: Long = System.currentTimeMillis()
+    @Volatile private var clockAnchorWallMs: Long = nowMsProvider()
     @Volatile private var clockAnchorElapsedMs: Long = SystemClock.elapsedRealtime()
-    @Volatile private var lastOnlineBeaconMs: Long = 0L
+    @Volatile private var lastOnlineBeaconMs: Long = -1L
     @Volatile private var lastScheduleCheckMs: Long = 0L
     @Volatile private var lastTimeRequestMs: Long = 0L
     @Volatile private var consecutivePinFailures: Int = 0
@@ -253,6 +267,23 @@ class AppLockController internal constructor(
         }
         suspendedPackages += prefs.loadSuspendedPackages()
         pendingUnsuspend += prefs.loadPendingUnsuspend()
+        pendingCleanRemoval = prefs.loadPendingCleanRemoval()
+        pendingCleanRemovalPackages += prefs.loadPendingCleanRemovalPackages()
+        if (pendingCleanRemoval) {
+            val pendingList = (pendingCleanRemovalPackages + pendingUnsuspend + suspendedPackages)
+                .map(String::trim)
+                .filter(String::isNotEmpty)
+                .distinct()
+                .sorted()
+            pendingCleanRemovalPackages += pendingList
+            _cleanRemovalState.value = CleanRemovalState(
+                pending = true,
+                status = CleanRemovalStatus.BLOCKED_SERVER_OFFLINE,
+                pendingPackages = pendingList,
+                message = "Clean removal is pending for ${pendingList.size} app(s)/store(s). Reconnect Built-in Server (Shizuku) before uninstalling so suspended apps are not left stuck.",
+                lastUpdatedAtMs = System.currentTimeMillis(),
+            )
+        }
         prefs.loadAppliedRequestIds().takeLast(MAX_APPLIED_REQS).forEach(appliedRequestIds::addLast)
         runCatching {
             val rawAlerts = prefs.loadAppLockAlertsJson()
@@ -267,8 +298,8 @@ class AppLockController internal constructor(
             }
         }
         usageAccessWasGranted = hasUsageStatsPermission()
-        if (!isParentDevice()) {
-            LockScheduleManager.syncScheduleAlarms(app, lockSchedule, isParentDevice = false)
+        if (!isParentDevice() && !pendingCleanRemoval) {
+            LockScheduleManager.syncScheduleAlarms(app, lockSchedule, isParentDevice = false, nowMs = nowMs(), zone = zoneId())
         }
     }
 
@@ -284,12 +315,45 @@ class AppLockController internal constructor(
     fun shouldHideFromRecents(): Boolean =
         prefs.isChildRole() && !isParentDevice() && synchronized(lock) { policy.hideFromRecents }
 
-    fun hasSuspendedPackages(): Boolean = synchronized(lock) { suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty() }
+    fun hasPendingCleanRemoval(): Boolean = synchronized(lock) { pendingCleanRemoval }
 
-    /** Immediately stops watchdog, cancels schedules, clears lock-all/overlays, and unsuspends any local apps when entering Parent Mode. */
+    fun hasSuspendedPackages(): Boolean = synchronized(lock) {
+        suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty() || pendingCleanRemovalPackages.isNotEmpty() || pendingCleanRemoval
+    }
+
+    fun isOverlayBlocked(packageName: String): Boolean = synchronized(lock) { packageName in overlayBlockedPackages }
+
+    /** Immediately stops watchdog, cancels schedules, clears lock-all/overlays, and unsuspends any local apps + stores when entering Parent Mode. */
     fun onSwitchedToParentMode() {
         synchronized(lock) {
-            lockAllState = LockAllState()
+            val hadEnforcementOrSuspended = policy.enabled ||
+                lockAllState.isLocked ||
+                lockAllState.suspendedPackages.isNotEmpty() ||
+                suspendedPackages.isNotEmpty() ||
+                pendingUnsuspend.isNotEmpty() ||
+                pendingCleanRemoval
+            val prevLockAllSuspended = lockAllState.suspendedPackages
+            policy = policy.copy(enabled = false, hideFromRecents = false)
+            if (hadEnforcementOrSuspended) {
+                val pendingTargets = LockAllRestore.selectCleanRemovalUnsuspendTargets(
+                    trackedSuspended = suspendedPackages,
+                    pendingUnsuspend = pendingUnsuspend,
+                    pendingCleanRemovalPackages = pendingCleanRemovalPackages,
+                    lockAllSuspended = prevLockAllSuspended,
+                    serverTrackedSuspended = emptyList(),
+                    osSuspendedCandidates = emptyList(),
+                    extraCandidates = policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE,
+                    includeAllAppStores = true,
+                ).sorted()
+                pendingCleanRemoval = true
+                pendingCleanRemovalPackages.clear()
+                pendingCleanRemovalPackages += pendingTargets
+                pendingUnsuspend += pendingTargets
+                persistCleanRemovalStateLocked()
+                persistSuspensionStateLocked()
+            }
+            lockAllState = LockAllState(suspendedPackages = prevLockAllSuspended)
+            persistPolicyLocked()
             persistLockAllLocked()
         }
         LockScheduleManager.cancelScheduleAlarms(app)
@@ -330,6 +394,8 @@ class AppLockController internal constructor(
         val youtubeMode: AppOverrideMode,
         val youtubeUsedSec: Int,
         val alerts: List<AppLockAlert>,
+        val schedule: LockSchedule = LockSchedule(),
+        val lockAll: LockAllState = LockAllState(),
     )
 
     fun hasUsageStatsPermission(): Boolean = UsageStatsReader.hasPermission(app)
@@ -349,6 +415,8 @@ class AppLockController internal constructor(
                 youtubeMode = ytRule?.mode ?: AppOverrideMode.INHERIT,
                 youtubeUsedSec = usageByPackage[AppLockPolicy.YOUTUBE_PACKAGE] ?: 0,
                 alerts = alerts.toList(),
+                schedule = lockSchedule,
+                lockAll = lockAllState,
             )
         }
     }
@@ -529,76 +597,418 @@ class AppLockController internal constructor(
         syncWatchdogAsync()
     }
 
+    enum class CleanRemovalStatus {
+        IDLE,
+        COMPLETE,
+        BLOCKED_SERVER_OFFLINE,
+        BLOCKED_UNSUSPEND_FAILED,
+        PIN_REJECTED,
+    }
+
+    data class CleanRemovalState(
+        val pending: Boolean = false,
+        val status: CleanRemovalStatus = CleanRemovalStatus.IDLE,
+        val pendingPackages: List<String> = emptyList(),
+        val message: String? = null,
+        val lastUpdatedAtMs: Long = 0L,
+    ) {
+        val isBlocked: Boolean
+            get() = pending ||
+                status == CleanRemovalStatus.BLOCKED_SERVER_OFFLINE ||
+                status == CleanRemovalStatus.BLOCKED_UNSUSPEND_FAILED
+
+        val isComplete: Boolean
+            get() = !pending && status == CleanRemovalStatus.COMPLETE
+    }
+
     data class CleanRemovalResult(
         val ok: Boolean,
+        val complete: Boolean = ok,
+        val status: CleanRemovalStatus = if (ok) CleanRemovalStatus.COMPLETE else CleanRemovalStatus.PIN_REJECTED,
+        val pinValid: Boolean = status != CleanRemovalStatus.PIN_REJECTED,
         val serverWasOffline: Boolean = false,
+        val unsuspendedCount: Int = 0,
         val remainingSuspendedCount: Int = 0,
+        val remainingSuspendedPackages: List<String> = emptyList(),
+        val message: String = "",
     )
 
     /**
-     * PIN-gated clean removal flow for the owner: awaits UID 2000 watchdog stop + full unsuspension of
-     * every MuseDive-suspended app BEFORE deactivating Device Admin so nothing stays blocked after uninstall.
+     * PIN-gated clean removal flow for the owner: disables watchdog, schedules, and enforcement,
+     * unsuspends EVERY MuseDive-suspended package (including app stores), and verifies via OS check
+     * that 0 packages remain suspended BEFORE deactivating Device Admin or reporting completion.
+     * If Shizuku / embedded server is dead or verification fails, persists pending clean-removal
+     * state synchronously with `commit()` and returns a blocked/incomplete result.
      */
     suspend fun prepareCleanRemovalSuspend(pin: String?): CleanRemovalResult = withContext(Dispatchers.IO) {
-        if (!isParentDevice() && hasOwnerPin() && (pin == null || !verifyOwnerPin(pin))) {
-            return@withContext CleanRemovalResult(ok = false)
+        prepareCleanRemovalInternal(pin)
+    }
+
+    /** Synchronous wrapper retained for callers that cannot suspend; returns true ONLY when verified complete. */
+    fun prepareCleanRemoval(pin: String?): Boolean = prepareCleanRemovalInternal(pin).complete
+
+    /**
+     * Out-of-band cleanup/repair path usable outside the uninstall flow: unsuspends ALL MuseDive-suspended
+     * apps AND app stores, disables watchdog/enforcement so nothing is re-suspended, and verifies 0 remain
+     * suspended without removing Device Admin.
+     */
+    suspend fun repairSuspendedAppsSuspend(pin: String? = null): CleanRemovalResult = withContext(Dispatchers.IO) {
+        repairSuspendedAppsInternal(pin)
+    }
+
+    /** Retries any persisted pending clean removal / repair if active and reports live verification status. */
+    suspend fun retryPendingCleanRemovalSuspend(): CleanRemovalResult = withContext(Dispatchers.IO) {
+        retryPendingCleanRemovalNow()
+    }
+
+    fun retryPendingCleanRemovalAsync() {
+        worker.execute { retryPendingCleanRemovalNow() }
+    }
+
+    internal fun retryPendingCleanRemovalNow(): CleanRemovalResult = synchronized(enforcementLock) {
+        if (!hasPendingCleanRemoval() && !hasSuspendedPackages()) {
+            val cur = _cleanRemovalState.value
+            return CleanRemovalResult(
+                ok = true,
+                complete = true,
+                status = if (cur.status == CleanRemovalStatus.IDLE) CleanRemovalStatus.IDLE else CleanRemovalStatus.COMPLETE,
+                pinValid = true,
+                serverWasOffline = false,
+                unsuspendedCount = 0,
+                remainingSuspendedCount = 0,
+                remainingSuspendedPackages = emptyList(),
+                message = "No pending suspended packages to recover.",
+            )
         }
-        ownerUnlockedUntilMs = System.currentTimeMillis() + 10 * 60_000L
-        val knownSuspended: List<String>
-        val hadSuspended: Boolean
-        synchronized(lock) {
-            policy = policy.copy(enabled = false, hideFromRecents = false)
-            hadSuspended = suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty()
-            knownSuspended = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
-            overlayBlockedPackages.clear()
-            persistPolicyLocked()
+        if (!hasPendingCleanRemoval()) {
+            // Normal non-clean-removal reconciliation (preserves PR #24 store rules when not in clean removal).
+            reconcileNowLocked()
+            val stillPending = synchronized(lock) { pendingUnsuspend.toList().sorted() }
+            return CleanRemovalResult(
+                ok = stillPending.isEmpty(),
+                complete = stillPending.isEmpty(),
+                status = if (stillPending.isEmpty()) CleanRemovalStatus.COMPLETE else CleanRemovalStatus.BLOCKED_UNSUSPEND_FAILED,
+                pinValid = true,
+                serverWasOffline = !vd.isServerConnected && stillPending.isNotEmpty(),
+                remainingSuspendedCount = stillPending.size,
+                remainingSuspendedPackages = stillPending,
+            )
         }
-        val serverUp = vd.isServerConnected
-        if (serverUp) {
-            runCatching { vd.configureWatchdog(false, app.packageName, "", "", emptyList()) }
-            runCatching { vd.unsuspendAll(knownSuspended) }
-            synchronized(lock) {
-                suspendedPackages.clear()
-                pendingUnsuspend.clear()
-                persistSuspensionStateLocked()
-            }
-        }
-        runCatching {
-            val dpm = app.getSystemService(DevicePolicyManager::class.java)
-            val comp = MuseDeviceAdminReceiver.component(app)
-            if (dpm?.isAdminActive(comp) == true) dpm.removeActiveAdmin(comp)
-        }
-        val remaining = synchronized(lock) { (suspendedPackages + pendingUnsuspend).size }
-        CleanRemovalResult(
-            ok = true,
-            serverWasOffline = !serverUp && hadSuspended,
-            remainingSuspendedCount = remaining,
+        executeFullCleanUnsuspendLocked(
+            removeDeviceAdminOnSuccess = false,
+            reason = "pending_clean_removal_recovery",
         )
     }
 
-    /** Synchronous wrapper retained for callers that cannot suspend. */
-    fun prepareCleanRemoval(pin: String?): Boolean {
-        if (!isParentDevice() && hasOwnerPin() && (pin == null || !verifyOwnerPin(pin))) return false
+    internal fun awaitWorkerIdle() {
+        worker.submit { }.get()
+    }
+
+    private fun prepareCleanRemovalInternal(pin: String?): CleanRemovalResult {
+        if (!isParentDevice() && hasOwnerPin() && (pin == null || !verifyOwnerPin(pin))) {
+            return CleanRemovalResult(
+                ok = false,
+                complete = false,
+                status = CleanRemovalStatus.PIN_REJECTED,
+                pinValid = false,
+                message = "Incorrect Owner PIN.",
+            )
+        }
         ownerUnlockedUntilMs = System.currentTimeMillis() + 10 * 60_000L
-        val toUnsuspend: List<String>
+        return synchronized(enforcementLock) {
+            executeFullCleanUnsuspendLocked(
+                removeDeviceAdminOnSuccess = true,
+                reason = "uninstall",
+            )
+        }
+    }
+
+    private fun repairSuspendedAppsInternal(pin: String?): CleanRemovalResult {
+        if (!isParentDevice() && hasOwnerPin() && !isOwnerUnlocked() && (pin == null || !verifyOwnerPin(pin))) {
+            return CleanRemovalResult(
+                ok = false,
+                complete = false,
+                status = CleanRemovalStatus.PIN_REJECTED,
+                pinValid = false,
+                message = "Owner PIN required to repair suspended apps.",
+            )
+        }
+        ownerUnlockedUntilMs = maxOf(ownerUnlockedUntilMs, System.currentTimeMillis() + OWNER_MAINTENANCE_MS)
+        return synchronized(enforcementLock) {
+            executeFullCleanUnsuspendLocked(
+                removeDeviceAdminOnSuccess = false,
+                reason = "manual_repair",
+            )
+        }
+    }
+
+    private fun executeFullCleanUnsuspendLocked(
+        removeDeviceAdminOnSuccess: Boolean,
+        reason: String,
+        onlyIfAnythingToClean: Boolean = false,
+    ): CleanRemovalResult {
+        val nowMs = System.currentTimeMillis()
+        val trackedSnapshot: Set<String>
+        val pendingSnapshot: Set<String>
+        val pendingCleanSnapshot: Set<String>
+        val lockAllSnapshot: List<String>
+        val rulePackages: Set<String>
         synchronized(lock) {
-            policy = policy.copy(enabled = false, hideFromRecents = false)
-            toUnsuspend = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
+            trackedSnapshot = suspendedPackages.toSet()
+            pendingSnapshot = pendingUnsuspend.toSet()
+            pendingCleanSnapshot = pendingCleanRemovalPackages.toSet()
+            lockAllSnapshot = lockAllState.suspendedPackages
+            rulePackages = policy.rules.keys.toSet()
+            if (!onlyIfAnythingToClean) {
+                policy = policy.copy(enabled = false, hideFromRecents = false)
+                lockAllState = lockAllState.copy(
+                    active = false,
+                    mode = LockAllMode.NONE,
+                    snapshot = null,
+                    failedCount = 0,
+                    failedPackages = emptyList(),
+                )
+                overlayBlockedPackages.clear()
+                persistPolicyLocked()
+                persistLockAllLocked()
+            }
+        }
+        if (!onlyIfAnythingToClean) {
+            LockScheduleManager.cancelScheduleAlarms(app)
+            LockScheduleManager.cancelKeepalivePing(app)
+        }
+
+        fun persistBlockedOffline(extraUnverified: Collection<String> = emptyList()): CleanRemovalResult {
+            val offlinePending = LockAllRestore.selectCleanRemovalUnsuspendTargets(
+                trackedSuspended = trackedSnapshot,
+                pendingUnsuspend = pendingSnapshot,
+                pendingCleanRemovalPackages = pendingCleanSnapshot,
+                lockAllSuspended = lockAllSnapshot,
+                serverTrackedSuspended = emptyList(),
+                osSuspendedCandidates = emptyList(),
+                extraCandidates = rulePackages + AppLockPolicy.YOUTUBE_PACKAGE + extraUnverified,
+                includeAllAppStores = true,
+            ).sorted()
+            val msg = "Built-in server / Shizuku is offline; ${offlinePending.size} app(s)/store(s) could not be verified unsuspended. Reconnect Built-in Server (ADB / Wireless Debugging) before uninstalling so suspended apps and app stores are not left stuck."
+            synchronized(lock) {
+                pendingCleanRemoval = true
+                pendingCleanRemovalPackages.clear()
+                pendingCleanRemovalPackages += offlinePending
+                suspendedPackages += offlinePending
+                pendingUnsuspend += offlinePending
+                overlayBlockedPackages.clear()
+                lockAllState = lockAllState.copy(suspendedPackages = offlinePending)
+                persistSuspensionStateLocked()
+                persistCleanRemovalStateLocked()
+                persistLockAllLocked()
+            }
+            _cleanRemovalState.value = CleanRemovalState(
+                pending = true,
+                status = CleanRemovalStatus.BLOCKED_SERVER_OFFLINE,
+                pendingPackages = offlinePending,
+                message = msg,
+                lastUpdatedAtMs = System.currentTimeMillis(),
+            )
+            recordAlert("clean_removal_blocked_server_offline", msg)
+            return CleanRemovalResult(
+                ok = false,
+                complete = false,
+                status = CleanRemovalStatus.BLOCKED_SERVER_OFFLINE,
+                pinValid = true,
+                serverWasOffline = true,
+                unsuspendedCount = 0,
+                remainingSuspendedCount = offlinePending.size,
+                remainingSuspendedPackages = offlinePending,
+                message = msg,
+            )
+        }
+
+        if (!vd.isServerConnected) {
+            if (onlyIfAnythingToClean) {
+                return CleanRemovalResult(
+                    ok = true,
+                    complete = true,
+                    status = CleanRemovalStatus.IDLE,
+                    pinValid = true,
+                    serverWasOffline = false,
+                )
+            }
+            return persistBlockedOffline()
+        }
+
+        // 1. Disable UID 2000 watchdog FIRST so it cannot re-suspend any package during or after cleanup.
+        runCatching { vd.configureWatchdog(false, app.packageName, "", "", emptyList()) }
+        if (!vd.isServerConnected) {
+            return if (onlyIfAnythingToClean) {
+                CleanRemovalResult(ok = true, complete = true, status = CleanRemovalStatus.IDLE, pinValid = true)
+            } else {
+                persistBlockedOffline()
+            }
+        }
+
+        // 2. Discover EVERY suspended / tracked package from local state, UID 2000 tracked file, and OS state (including app stores).
+        val candidates = enumerateLockableCandidates()
+        val serverTracked = vd.listTrackedSuspendedPackages()
+        val probeCandidates = linkedSetOf<String>().apply {
+            addAll(candidates)
+            addAll(trackedSnapshot)
+            addAll(pendingSnapshot)
+            addAll(pendingCleanSnapshot)
+            addAll(lockAllSnapshot)
+            addAll(serverTracked)
+            addAll(rulePackages)
+            add(AppLockPolicy.YOUTUBE_PACKAGE)
+            addAll(LockAllPackages.APP_STORE_PACKAGES)
+        }
+        val osSuspended = vd.filterSuspendedPackages(probeCandidates)
+        if (!vd.isServerConnected) {
+            return if (onlyIfAnythingToClean) {
+                CleanRemovalResult(ok = true, complete = true, status = CleanRemovalStatus.IDLE, pinValid = true)
+            } else {
+                persistBlockedOffline(serverTracked)
+            }
+        }
+
+        val toUnsuspend = LockAllRestore.selectCleanRemovalUnsuspendTargets(
+            trackedSuspended = trackedSnapshot,
+            pendingUnsuspend = pendingSnapshot,
+            pendingCleanRemovalPackages = pendingCleanSnapshot,
+            lockAllSuspended = lockAllSnapshot,
+            serverTrackedSuspended = serverTracked,
+            osSuspendedCandidates = osSuspended,
+            extraCandidates = emptyList(),
+            includeAllAppStores = false,
+        )
+
+        if (onlyIfAnythingToClean && toUnsuspend.isEmpty()) {
+            return CleanRemovalResult(
+                ok = true,
+                complete = true,
+                status = CleanRemovalStatus.IDLE,
+                pinValid = true,
+            )
+        }
+
+        // 3. Unsuspend every target with per-package verification.
+        val unsFailed = if (toUnsuspend.isNotEmpty()) unsuspendVerified(toUnsuspend) else emptySet()
+        if (!vd.isServerConnected) {
+            val unverified = if (unsFailed.isNotEmpty()) unsFailed else toUnsuspend
+            return persistBlockedOffline(unverified)
+        }
+
+        // 4. Final OS verification check confirming 0 packages (including app stores & UID 2000 tracked) remain suspended.
+        val remainingServerTracked = vd.listTrackedSuspendedPackages()
+        val verifyCandidates = linkedSetOf<String>().apply {
+            addAll(toUnsuspend)
+            addAll(remainingServerTracked)
+            addAll(trackedSnapshot)
+            addAll(pendingSnapshot)
+            addAll(pendingCleanSnapshot)
+            addAll(lockAllSnapshot)
+            addAll(LockAllPackages.APP_STORE_PACKAGES)
+            addAll(osSuspended)
+        }
+        val stillOsSuspended = vd.filterSuspendedPackages(verifyCandidates)
+        if (!vd.isServerConnected) {
+            return persistBlockedOffline(unsFailed + verifyCandidates)
+        }
+
+        val remainingFailed = (unsFailed + stillOsSuspended).distinct().sorted()
+        val unsuspendedCount = toUnsuspend.count { it !in remainingFailed }
+
+        if (remainingFailed.isNotEmpty()) {
+            val sample = remainingFailed.take(5).joinToString(", ")
+            val msg = "Clean removal incomplete ($reason): ${remainingFailed.size} package(s) remain suspended ($sample). Do not uninstall until resolved."
+            synchronized(lock) {
+                pendingCleanRemoval = true
+                pendingCleanRemovalPackages.clear()
+                pendingCleanRemovalPackages += remainingFailed
+                for (pkg in toUnsuspend) {
+                    if (pkg in remainingFailed) {
+                        suspendedPackages += pkg
+                        pendingUnsuspend += pkg
+                    } else {
+                        suspendedPackages.remove(pkg)
+                        pendingUnsuspend.remove(pkg)
+                    }
+                }
+                suspendedPackages += remainingFailed
+                pendingUnsuspend += remainingFailed
+                overlayBlockedPackages.clear()
+                lockAllState = lockAllState.copy(suspendedPackages = remainingFailed)
+                persistSuspensionStateLocked()
+                persistCleanRemovalStateLocked()
+                persistLockAllLocked()
+            }
+            _cleanRemovalState.value = CleanRemovalState(
+                pending = true,
+                status = CleanRemovalStatus.BLOCKED_UNSUSPEND_FAILED,
+                pendingPackages = remainingFailed,
+                message = msg,
+                lastUpdatedAtMs = System.currentTimeMillis(),
+            )
+            recordAlert("clean_removal_unsuspend_failed", msg)
+            return CleanRemovalResult(
+                ok = false,
+                complete = false,
+                status = CleanRemovalStatus.BLOCKED_UNSUSPEND_FAILED,
+                pinValid = true,
+                serverWasOffline = false,
+                unsuspendedCount = unsuspendedCount,
+                remainingSuspendedCount = remainingFailed.size,
+                remainingSuspendedPackages = remainingFailed,
+                message = msg,
+            )
+        }
+
+        // 5. Verified 0 suspended! Clear persisted state, ensure watchdog stays off, and optionally deactivate Device Admin.
+        runCatching { vd.configureWatchdog(false, app.packageName, "", "", emptyList()) }
+        synchronized(lock) {
+            pendingCleanRemoval = false
+            pendingCleanRemovalPackages.clear()
             suspendedPackages.clear()
             pendingUnsuspend.clear()
             overlayBlockedPackages.clear()
-            persistAllLocked()
+            lockAllState = lockAllState.copy(
+                active = false,
+                mode = LockAllMode.NONE,
+                snapshot = null,
+                failedCount = 0,
+                failedPackages = emptyList(),
+                lastRestoreFailedCount = 0,
+                lastRestoreFailedPackages = emptyList(),
+                suspendedPackages = emptyList(),
+            )
+            persistSuspensionStateLocked()
+            persistCleanRemovalStateLocked()
+            persistLockAllLocked()
         }
-        worker.execute {
-            runCatching { vd.configureWatchdog(false, app.packageName, "", "", emptyList()) }
-            runCatching { vd.unsuspendAll(toUnsuspend) }
+        if (removeDeviceAdminOnSuccess) {
+            runCatching {
+                val dpm = app.getSystemService(DevicePolicyManager::class.java)
+                val comp = MuseDeviceAdminReceiver.component(app)
+                if (dpm?.isAdminActive(comp) == true) dpm.removeActiveAdmin(comp)
+            }
         }
-        runCatching {
-            val dpm = app.getSystemService(DevicePolicyManager::class.java)
-            val comp = MuseDeviceAdminReceiver.component(app)
-            if (dpm?.isAdminActive(comp) == true) dpm.removeActiveAdmin(comp)
-        }
-        return true
+        val doneMsg = "Verified: all apps and app stores are unsuspended ($unsuspendedCount restored)."
+        _cleanRemovalState.value = CleanRemovalState(
+            pending = false,
+            status = CleanRemovalStatus.COMPLETE,
+            pendingPackages = emptyList(),
+            message = doneMsg,
+            lastUpdatedAtMs = nowMs,
+        )
+        return CleanRemovalResult(
+            ok = true,
+            complete = true,
+            status = CleanRemovalStatus.COMPLETE,
+            pinValid = true,
+            serverWasOffline = false,
+            unsuspendedCount = unsuspendedCount,
+            remainingSuspendedCount = 0,
+            remainingSuspendedPackages = emptyList(),
+            message = doneMsg,
+        )
     }
 
     fun recordAlert(code: String, message: String) {
@@ -661,6 +1071,8 @@ class AppLockController internal constructor(
     private fun isPushWorthyAlert(code: String): Boolean =
         code.startsWith("tamper_attempt") ||
             code.startsWith("suspend_reasserted") ||
+            code.startsWith("store_suspend_failed") ||
+            code.startsWith("suspend_failed") ||
             code == "accessibility_disabled" ||
             code == "device_admin_disabled" ||
             code == "shizuku_server_died" ||
@@ -678,13 +1090,15 @@ class AppLockController internal constructor(
 
     fun sendDeviceOnlineBeaconAsync(force: Boolean) {
         if (isParentDevice()) return
+        val svc = MuseLinkService.instance ?: return
+        if (!svc.isConnected) return
         val nowElapsed = SystemClock.elapsedRealtime()
-        val cooldown = if (force) ONLINE_BEACON_MIN_MS else ONLINE_BEACON_PERIODIC_MS
-        if (nowElapsed - lastOnlineBeaconMs < cooldown) return
+        if (!ChildPresencePolicy.shouldSendChildHeartbeat(lastOnlineBeaconMs, nowElapsed, force)) return
         if (!sendingOnlineBeacon.compareAndSet(false, true)) return
         relayScope.launch {
             try {
-                val svc = MuseLinkService.instance ?: return@launch
+                val liveSvc = MuseLinkService.instance ?: return@launch
+                if (!liveSvc.isConnected) return@launch
                 val nowMs = System.currentTimeMillis()
                 val (batteryPct, charging) = readBatteryInfo()
                 val compactStatus = buildStatusJson(compact = true).toString()
@@ -696,13 +1110,15 @@ class AppLockController internal constructor(
                     charging = charging,
                     statusJson = compactStatus,
                 )
-                val outcome = svc.sendParentRelay(
+                val outcome = liveSvc.sendParentRelay(
                     chatId = CHILD_ALERT_CHAT_UUID,
                     message = prompt,
                     isSatisfied = { false },
                     onReply = {},
                 )
-                if (outcome is ParentRelayTurn.Outcome.Completed) {
+                if (outcome is ParentRelayTurn.Outcome.Completed &&
+                    (outcome.satisfiedByPush || outcome.replies.isNotEmpty())
+                ) {
                     lastOnlineBeaconMs = SystemClock.elapsedRealtime()
                 }
             } finally {
@@ -716,32 +1132,45 @@ class AppLockController internal constructor(
         val now = System.currentTimeMillis()
         if (interactive) {
             lastScreenOnMs = now
+            sendDeviceOnlineBeaconAsync(force = false)
         } else {
             lastScreenOffMs = now
             flushUsageNow()
         }
     }
 
-    fun onBootCompleted() {
-        if (isParentDevice()) return
-        clockAnchorWallMs = System.currentTimeMillis()
+    fun onBootCompleted(onComplete: (() -> Unit)? = null) {
+        if (isParentDevice()) {
+            onComplete?.invoke()
+            return
+        }
+        clockAnchorWallMs = nowMs()
         clockAnchorElapsedMs = SystemClock.elapsedRealtime()
-        recordAlert(
-            "reboot_needs_adb",
-            "Phone rebooted: lock state persisted & already-suspended apps stay suspended; run ADB start command to re-enable embedded server.",
-        )
+        if (!hasPendingCleanRemoval()) {
+            recordAlert(
+                "reboot_needs_adb",
+                "Phone rebooted: lock state persisted & already-suspended apps stay suspended; run ADB start command to re-enable embedded server.",
+            )
+        }
         worker.execute {
-            if (isParentDevice()) return@execute
-            val sched = synchronized(lock) { lockSchedule }
-            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
-            checkScheduleCatchUpNow()
-            reconcileNow()
+            try {
+                if (isParentDevice() || hasPendingCleanRemoval()) return@execute
+                val sched = synchronized(lock) { lockSchedule }
+                LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = nowMs(), zone = zoneId())
+                checkScheduleCatchUpNow()
+                reconcileNow()
+            } finally {
+                onComplete?.invoke()
+            }
         }
     }
 
-    fun onSystemClockChanged(actionName: String) {
-        if (isParentDevice()) return
-        val wallNow = System.currentTimeMillis()
+    fun onSystemClockChanged(actionName: String, onComplete: (() -> Unit)? = null) {
+        if (isParentDevice()) {
+            onComplete?.invoke()
+            return
+        }
+        val wallNow = nowMs()
         val elapsedNow = SystemClock.elapsedRealtime()
         val expectedWall = clockAnchorWallMs + (elapsedNow - clockAnchorElapsedMs)
         val driftMs = kotlin.math.abs(wallNow - expectedWall)
@@ -755,74 +1184,156 @@ class AppLockController internal constructor(
             )
         }
         worker.execute {
-            if (isParentDevice()) return@execute
-            val sched = synchronized(lock) { lockSchedule }
-            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
-            checkScheduleCatchUpNow()
+            try {
+                if (isParentDevice() || hasPendingCleanRemoval()) return@execute
+                val sched = synchronized(lock) { lockSchedule }
+                LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = nowMs(), zone = zoneId())
+                checkScheduleCatchUpNow()
+            } finally {
+                onComplete?.invoke()
+            }
         }
     }
 
-    fun onScheduledNightLockAlarm() {
-        if (isParentDevice()) return
+    fun onScheduledNightLockAlarm(onComplete: (() -> Unit)? = null) {
+        if (isParentDevice()) {
+            onComplete?.invoke()
+            return
+        }
         worker.execute {
-            if (isParentDevice()) return@execute
-            val sched = synchronized(lock) { lockSchedule }
-            if (!sched.enabled) return@execute
-            val nowMs = System.currentTimeMillis()
-            val cycleDate = sched.activeNightCycleDate(nowMs) ?: todayStr()
-            if (sched.lastTriggeredNightDate == cycleDate && synchronized(lock) { lockAllState.isLocked }) {
-                LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
-                return@execute
+            try {
+                handleScheduledNightLockNow()
+            } finally {
+                onComplete?.invoke()
             }
-            val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
-            applyLockAllInternal(mode = mode, source = "schedule", requestId = "sched-night-$cycleDate")
+        }
+    }
+
+    internal fun handleScheduledNightLockNow() {
+        if (isParentDevice()) return
+        val sched = synchronized(lock) { lockSchedule }
+        if (!sched.enabled) {
+            LockScheduleManager.cancelScheduleAlarms(app)
+            return
+        }
+        val now = nowMs()
+        val zone = zoneId()
+        // Allow up to 60s early AlarmManager delivery, but ignore stale alarms firing hours outside the window.
+        val cycleDate = sched.activeNightCycleDate(now, zone)
+            ?: sched.activeNightCycleDate(now + EARLY_ALARM_GRACE_MS, zone)
+        if (cycleDate == null) {
+            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = now, zone = zone)
+            return
+        }
+        val curState = synchronized(lock) { lockAllState }
+        val nextAnchor = if (sched.isInsideNightWindow(now, zone)) now else now + EARLY_ALARM_GRACE_MS
+        // Never overwrite an active manual parent Lock-All's source with "schedule".
+        if (curState.isLocked && curState.source != "schedule") {
             synchronized(lock) {
                 lockSchedule = lockSchedule.copy(lastTriggeredNightDate = cycleDate)
                 persistScheduleLocked()
             }
-            LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false)
-            sendDeviceOnlineBeaconAsync(force = true)
+            LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false, nowMs = nextAnchor, zone = zone)
+            return
+        }
+        val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
+        if (sched.lastTriggeredNightDate == cycleDate && curState.isLocked && curState.mode == mode) {
+            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = nextAnchor, zone = zone)
+            return
+        }
+        applyLockAllInternal(mode = mode, source = "schedule", requestId = null)
+        synchronized(lock) {
+            lockSchedule = lockSchedule.copy(lastTriggeredNightDate = cycleDate)
+            persistScheduleLocked()
+        }
+        LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false, nowMs = nextAnchor, zone = zone)
+        sendDeviceOnlineBeaconAsync(force = true)
+    }
+
+    fun onScheduledMorningUnlockAlarm(onComplete: (() -> Unit)? = null) {
+        if (isParentDevice()) {
+            onComplete?.invoke()
+            return
+        }
+        worker.execute {
+            try {
+                handleScheduledMorningUnlockNow()
+            } finally {
+                onComplete?.invoke()
+            }
         }
     }
 
-    fun onScheduledMorningUnlockAlarm() {
+    internal fun handleScheduledMorningUnlockNow() {
         if (isParentDevice()) return
-        worker.execute {
-            if (isParentDevice()) return@execute
-            val sched = synchronized(lock) { lockSchedule }
-            if (!sched.enabled) return@execute
-            val today = todayStr()
-            if (sched.lastTriggeredMorningDate == today && synchronized(lock) { !lockAllState.isLocked }) {
-                LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
-                return@execute
-            }
-            if (synchronized(lock) { lockAllState.isLocked }) {
-                restoreNormalInternal(source = "schedule", requestId = "sched-morning-$today")
-            }
-            synchronized(lock) {
-                lockSchedule = lockSchedule.copy(lastTriggeredMorningDate = today)
-                persistScheduleLocked()
-            }
-            LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false)
-            sendDeviceOnlineBeaconAsync(force = true)
+        val sched = synchronized(lock) { lockSchedule }
+        if (!sched.enabled) {
+            LockScheduleManager.cancelScheduleAlarms(app)
+            return
         }
+        val now = nowMs()
+        val zone = zoneId()
+        // Ignore stale morning alarms that fire firmly inside the night window (allowing up to 60s early delivery).
+        if (sched.isInsideNightWindow(now, zone) && sched.isInsideNightWindow(now + EARLY_ALARM_GRACE_MS, zone)) {
+            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = now, zone = zone)
+            return
+        }
+        val today = todayStr()
+        val curState = synchronized(lock) { lockAllState }
+        val nextAnchor = if (!sched.isInsideNightWindow(now, zone)) now else now + EARLY_ALARM_GRACE_MS
+        if (sched.lastTriggeredMorningDate == today && !curState.isLocked) {
+            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = nextAnchor, zone = zone)
+            return
+        }
+        // Only auto-unlock schedule-initiated locks so manual parent Lock-All is never weakened.
+        if (curState.isLocked && curState.source == "schedule") {
+            restoreNormalInternal(source = "schedule", requestId = null)
+        }
+        synchronized(lock) {
+            lockSchedule = lockSchedule.copy(lastTriggeredMorningDate = today)
+            persistScheduleLocked()
+        }
+        LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false, nowMs = nextAnchor, zone = zone)
+        sendDeviceOnlineBeaconAsync(force = true)
     }
 
     fun checkScheduleCatchUpAsync() {
-        if (isParentDevice()) return
+        if (isParentDevice() || hasPendingCleanRemoval()) return
         worker.execute { checkScheduleCatchUpNow() }
     }
 
-    private fun checkScheduleCatchUpNow() {
+    fun checkScheduleCatchUpIfDue() {
+        if (isParentDevice()) return
+        if (!synchronized(lock) { lockSchedule.enabled }) return
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (nowElapsed - lastScheduleCheckMs >= SCHEDULE_CHECK_INTERVAL_MS) {
+            lastScheduleCheckMs = nowElapsed
+            checkScheduleCatchUpAsync()
+        }
+    }
+
+    internal fun checkScheduleCatchUpNow() {
         if (isParentDevice()) return
         val sched = synchronized(lock) { lockSchedule }
         if (!sched.enabled) return
-        val nowMs = System.currentTimeMillis()
-        val activeCycle = sched.activeNightCycleDate(nowMs)
+        val now = nowMs()
+        val zone = zoneId()
+        val activeCycle = sched.activeNightCycleDate(now, zone)
         if (activeCycle != null) {
-            if (sched.lastTriggeredNightDate != activeCycle) {
-                val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
-                applyLockAllInternal(mode = mode, source = "schedule", requestId = "sched-night-$activeCycle")
+            val curState = synchronized(lock) { lockAllState }
+            val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
+            if (curState.isLocked && curState.source != "schedule") {
+                if (sched.lastTriggeredNightDate != activeCycle) {
+                    synchronized(lock) {
+                        lockSchedule = lockSchedule.copy(lastTriggeredNightDate = activeCycle)
+                        persistScheduleLocked()
+                    }
+                }
+            } else if (
+                sched.lastTriggeredNightDate != activeCycle ||
+                (curState.isLocked && curState.source == "schedule" && curState.mode != mode)
+            ) {
+                applyLockAllInternal(mode = mode, source = "schedule", requestId = null)
                 synchronized(lock) {
                     lockSchedule = lockSchedule.copy(lastTriggeredNightDate = activeCycle)
                     persistScheduleLocked()
@@ -831,15 +1342,15 @@ class AppLockController internal constructor(
         } else {
             val today = todayStr()
             val curState = synchronized(lock) { lockAllState }
-            if (curState.isLocked && curState.source == "schedule" && sched.lastTriggeredMorningDate != today) {
-                restoreNormalInternal(source = "schedule", requestId = "sched-morning-$today")
+            if (curState.isLocked && curState.source == "schedule") {
+                restoreNormalInternal(source = "schedule", requestId = null)
                 synchronized(lock) {
                     lockSchedule = lockSchedule.copy(lastTriggeredMorningDate = today)
                     persistScheduleLocked()
                 }
             }
         }
-        LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false)
+        LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false, nowMs = now, zone = zone)
     }
 
     fun onServerConnected() {
@@ -870,6 +1381,18 @@ class AppLockController internal constructor(
     fun onServerLost(reason: String) {
         recordAlert("shizuku_server_died", "Embedded/Shizuku server stopped ($reason); switched to Accessibility overlay fallback.")
         recordAlert("lock_degraded_to_overlay", "New app locks will use Accessibility overlay until server is restarted via ADB.")
+        val pendingPkgs = synchronized(lock) {
+            if (pendingCleanRemoval) pendingCleanRemovalPackages.toList().sorted() else null
+        }
+        if (pendingPkgs != null) {
+            _cleanRemovalState.value = CleanRemovalState(
+                pending = true,
+                status = CleanRemovalStatus.BLOCKED_SERVER_OFFLINE,
+                pendingPackages = pendingPkgs,
+                message = "Built-in server / Shizuku disconnected ($reason) while clean removal is pending (${pendingPkgs.size} app(s)/store(s)). Reconnect before uninstalling.",
+                lastUpdatedAtMs = System.currentTimeMillis(),
+            )
+        }
     }
 
     fun onPackageInstalled(packageName: String) {
@@ -912,6 +1435,36 @@ class AppLockController internal constructor(
     fun onForegroundApp(packageName: String): AppLockDecision? {
         currentFrontPackage = packageName
         if (isParentDevice()) return null
+        val sched = synchronized(lock) { lockSchedule }
+        if (sched.enabled) {
+            val now = nowMs()
+            val zone = zoneId()
+            val activeCycle = sched.activeNightCycleDate(now, zone)
+            val curState = synchronized(lock) { lockAllState }
+            if (
+                activeCycle != null &&
+                sched.lastTriggeredNightDate != activeCycle &&
+                (!curState.isLocked || curState.source == "schedule")
+            ) {
+                checkScheduleCatchUpAsync()
+                val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
+                val camGallery = cameraGalleryAllowlist()
+                val exempt = isProtected(packageName) ||
+                    (mode == LockAllMode.EXCEPT_CAMERA_GALLERY && packageName in camGallery)
+                if (!exempt) {
+                    if (!vd.isServerConnected) {
+                        synchronized(lock) { overlayBlockedPackages += packageName }
+                    }
+                    val detected = installedMap()
+                    val det = detected[packageName] ?: AppLockClassifier.classify(packageName, -1)
+                    val effGroup = AppLockEvaluator.effectiveGroup(packageName, det, synchronized(lock) { policy })
+                    val ownUsed = synchronized(lock) { usageByPackage[packageName] ?: 0 }
+                    return AppLockDecision(true, "lock_all:${mode.wire}", effGroup, ownUsed, 0, false)
+                }
+            } else if (activeCycle == null && curState.isLocked && curState.source == "schedule") {
+                checkScheduleCatchUpAsync()
+            }
+        }
         val decision = evaluatePackage(packageName)
         if (!decision.locked) {
             synchronized(lock) { overlayBlockedPackages.remove(packageName) }
@@ -931,7 +1484,7 @@ class AppLockController internal constructor(
     /** Called every ~1 second by MuseLinkService to track usage, roll midnight, check schedules, and drain UID 2000 watchdog events. */
     fun tickOneSecond() {
         if (isParentDevice()) return
-        val nowMs = System.currentTimeMillis()
+        val nowMs = nowMs()
         val nowElapsed = SystemClock.elapsedRealtime()
         checkMidnightRollover()
 
@@ -957,11 +1510,13 @@ class AppLockController internal constructor(
         }
 
         // Schedule catch-up every 30s in case an OEM delayed an AlarmManager trigger.
-        if (nowElapsed - lastScheduleCheckMs >= SCHEDULE_CHECK_INTERVAL_MS) {
-            lastScheduleCheckMs = nowElapsed
-            if (synchronized(lock) { lockSchedule.enabled }) {
-                checkScheduleCatchUpAsync()
-            }
+        checkScheduleCatchUpIfDue()
+
+        // Periodic child online heartbeat while Muse link is connected (awake or backgrounded).
+        if (MuseLinkService.instance?.isConnected == true &&
+            ChildPresencePolicy.shouldSendChildHeartbeat(lastOnlineBeaconMs, nowElapsed, force = false)
+        ) {
+            sendDeviceOnlineBeaconAsync(force = false)
         }
 
         // Authoritative sync from Android UsageStatsManager every ~10s so limits fire even across Accessibility gaps.
@@ -1219,14 +1774,20 @@ class AppLockController internal constructor(
                 )
             }
             "set_schedule" -> {
-                val enabled = params.flag("enabled")
-                val nightTime = params.string("night_lock_time")?.trim()?.takeIf { it.isNotEmpty() }
-                val morningTime = params.string("morning_unlock_time")?.trim()?.takeIf { it.isNotEmpty() }
-                if (nightTime != null && LockSchedule.parseTimeMinutes(nightTime) == null) {
-                    return@withContext LinkResult.error("invalid night_lock_time (expected HH:mm)")
+                val reqId = params.string("request_id")?.trim()?.takeIf { it.isNotEmpty() }
+                if (reqId != null && hasAppliedRequest(reqId)) {
+                    return@withContext LinkResult.ok(buildStatusJson(extra = mapOf("idempotent_replay" to JsonPrimitive(true))))
                 }
-                if (morningTime != null && LockSchedule.parseTimeMinutes(morningTime) == null) {
-                    return@withContext LinkResult.error("invalid morning_unlock_time (expected HH:mm)")
+                val enabled = params.flag("enabled")
+                val nightTimeRaw = params.string("night_lock_time")?.trim()?.takeIf { it.isNotEmpty() }
+                val morningTimeRaw = params.string("morning_unlock_time")?.trim()?.takeIf { it.isNotEmpty() }
+                val nightMin = nightTimeRaw?.let {
+                    LockSchedule.parseTimeMinutes(it)
+                        ?: return@withContext LinkResult.error("invalid night_lock_time (expected HH:mm)")
+                }
+                val morningMin = morningTimeRaw?.let {
+                    LockSchedule.parseTimeMinutes(it)
+                        ?: return@withContext LinkResult.error("invalid morning_unlock_time (expected HH:mm)")
                 }
                 val rawMode = params.string("mode")
                 val parsedMode = if (rawMode != null) {
@@ -1236,19 +1797,43 @@ class AppLockController internal constructor(
                 val daysStr = params.string("days")
                 val parsedDays = daysStr?.split(',')?.mapNotNull { it.trim().toIntOrNull()?.takeIf { d -> d in 1..7 } }?.toSet()
                     ?.takeIf { it.isNotEmpty() }
+                val cur = synchronized(lock) { lockSchedule }
+                val effNight = nightMin?.let(LockSchedule::formatTimeMinutes) ?: cur.nightLockTime
+                val effMorning = morningMin?.let(LockSchedule::formatTimeMinutes) ?: cur.morningUnlockTime
+                if (LockSchedule.normalizeWindow(effNight, effMorning) == null) {
+                    return@withContext LinkResult.error("night_lock_time and morning_unlock_time must be different")
+                }
                 val updated = synchronized(lock) {
-                    lockSchedule = lockSchedule.copy(
-                        enabled = enabled ?: lockSchedule.enabled,
-                        nightLockTime = nightTime ?: lockSchedule.nightLockTime,
-                        morningUnlockTime = morningTime ?: lockSchedule.morningUnlockTime,
-                        nightLockMode = parsedMode ?: lockSchedule.nightLockMode,
-                        daysOfWeek = parsedDays ?: lockSchedule.daysOfWeek,
+                    val prev = lockSchedule
+                    val nextEnabled = enabled ?: prev.enabled
+                    val nextMode = parsedMode ?: prev.nightLockMode
+                    val nextDays = parsedDays ?: prev.daysOfWeek
+                    val configChanged = nextEnabled != prev.enabled ||
+                        effNight != prev.nightLockTime ||
+                        effMorning != prev.morningUnlockTime ||
+                        nextMode != prev.nightLockMode ||
+                        nextDays != prev.daysOfWeek
+                    lockSchedule = prev.copy(
+                        enabled = nextEnabled,
+                        nightLockTime = effNight,
+                        morningUnlockTime = effMorning,
+                        nightLockMode = nextMode,
+                        daysOfWeek = nextDays,
+                        lastTriggeredNightDate = if (configChanged) null else prev.lastTriggeredNightDate,
+                        lastTriggeredMorningDate = if (configChanged) null else prev.lastTriggeredMorningDate,
                     )
+                    reqId?.let(::recordAppliedRequestLocked)
                     persistScheduleLocked()
                     lockSchedule
                 }
-                LockScheduleManager.syncScheduleAlarms(app, updated, isParentDevice = false)
-                if (updated.enabled) checkScheduleCatchUpNow()
+                LockScheduleManager.syncScheduleAlarms(app, updated, isParentDevice = false, nowMs = nowMs(), zone = zoneId())
+                if (updated.enabled) {
+                    checkScheduleCatchUpNow()
+                } else if (synchronized(lock) { lockAllState.isLocked && lockAllState.source == "schedule" }) {
+                    // Release an active schedule-initiated night lock when the schedule is turned off;
+                    // never weaken a manual parent Lock-All.
+                    restoreNormalInternal(source = "schedule", requestId = null)
+                }
                 LinkResult.ok(buildStatusJson())
             }
             "block" -> {
@@ -1441,6 +2026,12 @@ class AppLockController internal constructor(
                     rules = policy.rules.toMap(),
                     capturedAtMs = nowMs,
                 )
+            }
+            if (pendingCleanRemoval || pendingCleanRemovalPackages.isNotEmpty()) {
+                pendingCleanRemoval = false
+                pendingCleanRemovalPackages.clear()
+                persistCleanRemovalStateLocked()
+                _cleanRemovalState.value = CleanRemovalState()
             }
             lockAllState = lockAllState.copy(
                 active = true,
@@ -1707,6 +2298,12 @@ class AppLockController internal constructor(
     private fun setEnabledInternal(enabled: Boolean): SetEnabledResult = synchronized(enforcementLock) {
         if (enabled) {
             synchronized(lock) {
+                if (pendingCleanRemoval || pendingCleanRemovalPackages.isNotEmpty()) {
+                    pendingCleanRemoval = false
+                    pendingCleanRemovalPackages.clear()
+                    persistCleanRemovalStateLocked()
+                    _cleanRemovalState.value = CleanRemovalState()
+                }
                 policy = policy.copy(enabled = true)
                 mirrorPolicyIntoSnapshotLocked()
                 persistPolicyLocked()
@@ -1846,6 +2443,10 @@ class AppLockController internal constructor(
             return failed
         }
         val stillSuspended = vd.filterSuspendedPackages(claimedOk)
+        if (!vd.isServerConnected) {
+            failed += claimedOk
+            return failed
+        }
         for (pkg in stillSuspended) {
             if (!vd.isServerConnected) {
                 failed += pkg
@@ -1924,6 +2525,8 @@ class AppLockController internal constructor(
                 "suspended_packages" to JsonArray(suspendedPackages.map(::JsonPrimitive)),
                 "overlay_blocked_packages" to JsonArray(overlayBlockedPackages.map(::JsonPrimitive)),
                 "pending_unsuspend" to JsonArray(pendingUnsuspend.map(::JsonPrimitive)),
+                "clean_removal_pending" to JsonPrimitive(pendingCleanRemoval),
+                "pending_clean_removal_packages" to JsonArray(pendingCleanRemovalPackages.map(::JsonPrimitive)),
                 "alerts" to AppLockJson.encodeAlerts(alerts.toList()),
             )
             batteryPct?.let { map["battery_pct"] = JsonPrimitive(it) }
@@ -2047,9 +2650,7 @@ class AppLockController internal constructor(
 
     private fun reconcileNowLocked() {
         if (isParentDevice()) {
-            val toUnsuspend: List<String>
             synchronized(lock) {
-                toUnsuspend = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
                 overlayBlockedPackages.clear()
                 if (usageByPackage.isNotEmpty() || usageBaselineByPackage.isNotEmpty() || usageFloorByPackage.isNotEmpty()) {
                     usageByPackage.clear()
@@ -2058,24 +2659,35 @@ class AppLockController internal constructor(
                     persistUsageLocked()
                 }
             }
-            if (vd.isServerConnected) {
-                runCatching { vd.configureWatchdog(false, app.packageName, "", "", emptyList()) }
-                runCatching { vd.unsuspendAll(toUnsuspend) }
+            val needsClean = hasPendingCleanRemoval() ||
                 synchronized(lock) {
-                    suspendedPackages.clear()
-                    pendingUnsuspend.clear()
-                    persistSuspensionStateLocked()
+                    suspendedPackages.isNotEmpty() ||
+                        pendingUnsuspend.isNotEmpty() ||
+                        pendingCleanRemovalPackages.isNotEmpty() ||
+                        lockAllState.suspendedPackages.isNotEmpty()
                 }
-            } else {
-                synchronized(lock) {
-                    pendingUnsuspend += suspendedPackages
-                    persistSuspensionStateLocked()
-                }
+            if (needsClean || vd.isServerConnected) {
+                executeFullCleanUnsuspendLocked(
+                    removeDeviceAdminOnSuccess = false,
+                    reason = "parent_mode",
+                    onlyIfAnythingToClean = !needsClean,
+                )
             }
             return
         }
 
+        if (hasPendingCleanRemoval()) {
+            executeFullCleanUnsuspendLocked(
+                removeDeviceAdminOnSuccess = false,
+                reason = "pending_clean_removal_recovery",
+            )
+            return
+        }
+
         checkMidnightRollover()
+        if (synchronized(lock) { lockSchedule.enabled }) {
+            checkScheduleCatchUpNow()
+        }
         syncUsageFromSystem(force = true)
         val desiredLocked = computeAllLockedPackages()
         val enforcementOff = synchronized(lock) { !policy.enabled && !lockAllState.isLocked }
@@ -2476,6 +3088,11 @@ class AppLockController internal constructor(
         prefs.savePendingUnsuspend(pendingUnsuspend.toSet())
     }
 
+    private fun persistCleanRemovalStateLocked() {
+        prefs.savePendingCleanRemoval(pendingCleanRemoval)
+        prefs.savePendingCleanRemovalPackages(pendingCleanRemovalPackages.toSet())
+    }
+
     private fun persistAllLocked() {
         persistPolicyLocked()
         persistLockAllLocked()
@@ -2483,9 +3100,14 @@ class AppLockController internal constructor(
         persistExtraTimeLocked()
         persistUsageLocked()
         persistSuspensionStateLocked()
+        persistCleanRemovalStateLocked()
     }
 
-    private fun todayStr(): String = LocalDate.now().toString()
+    private fun nowMs(): Long = nowMsProvider()
+
+    private fun zoneId(): ZoneId = zoneIdProvider()
+
+    private fun todayStr(): String = Instant.ofEpochMilli(nowMs()).atZone(zoneId()).toLocalDate().toString()
 
     companion object {
         private const val OWNER_MAINTENANCE_MS = 120_000L
@@ -2496,9 +3118,10 @@ class AppLockController internal constructor(
         private const val A11Y_REBIND_COOLDOWN_MS = 30_000L
         private const val USAGE_STATS_SYNC_INTERVAL_MS = 10_000L
         private const val SCHEDULE_CHECK_INTERVAL_MS = 30_000L
+        private const val EARLY_ALARM_GRACE_MS = 60_000L
         private const val CLOCK_TAMPER_THRESHOLD_MS = 120_000L
-        private const val ONLINE_BEACON_MIN_MS = 45_000L
-        private const val ONLINE_BEACON_PERIODIC_MS = 10L * 60_000L
+        private const val ONLINE_BEACON_MIN_MS = ChildPresencePolicy.HEARTBEAT_MIN_COOLDOWN_MS
+        private const val ONLINE_BEACON_PERIODIC_MS = ChildPresencePolicy.HEARTBEAT_AWAKE_INTERVAL_MS
         private const val TIME_REQUEST_COOLDOWN_MS = 60_000L
         private val CHILD_ALERT_CHAT_UUID: UUID = UUID.fromString("4d757365-4368-496c-8441-6c6572740001")
     }

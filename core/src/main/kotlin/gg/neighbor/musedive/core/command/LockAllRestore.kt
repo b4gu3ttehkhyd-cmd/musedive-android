@@ -26,7 +26,7 @@ object LockAllRestore {
         for (src in listOf(trackedSuspended, pendingUnsuspend, lockAllSuspended, serverTrackedSuspended, osSuspendedCandidates)) {
             for (raw in src) {
                 val pkg = raw.trim()
-                if (pkg.isEmpty() || pkg in desiredLocked || pkg in LockAllPackages.APP_STORE_PACKAGES) continue
+                if (pkg.isEmpty() || pkg in desiredLocked || LockAllPackages.isAppStorePackage(pkg)) continue
                 all += pkg
             }
         }
@@ -35,7 +35,7 @@ object LockAllRestore {
 
     /**
      * Computes every package that must be unsuspended when child app-lock enforcement is turned OFF.
-     * Strictly excludes [LockAllPackages.APP_STORE_PACKAGES] so app stores remain suspended even while enforcement is off.
+     * Strictly excludes [LockAllPackages.ALL_APP_STORE_PACKAGES] so app stores remain suspended even while enforcement is off.
      */
     fun selectEnforcementOffUnsuspendTargets(
         trackedSuspended: Collection<String>,
@@ -53,9 +53,47 @@ object LockAllRestore {
     )
 
     /**
+     * Computes every package that must be unsuspended for full clean removal, out-of-band repair,
+     * or switching out of Child Mode.
+     * Unlike [selectRestoreUnsuspendTargets] and [selectEnforcementOffUnsuspendTargets], this includes
+     * [LockAllPackages.APP_STORE_PACKAGES] so app stores are never left suspended after cleanup/uninstall.
+     */
+    fun selectCleanRemovalUnsuspendTargets(
+        trackedSuspended: Collection<String>,
+        pendingUnsuspend: Collection<String>,
+        pendingCleanRemovalPackages: Collection<String>,
+        lockAllSuspended: Collection<String>,
+        serverTrackedSuspended: Collection<String>,
+        osSuspendedCandidates: Collection<String>,
+        extraCandidates: Collection<String> = emptyList(),
+        includeAllAppStores: Boolean = false,
+    ): List<String> {
+        val all = linkedSetOf<String>()
+        for (src in listOf(
+            trackedSuspended,
+            pendingUnsuspend,
+            pendingCleanRemovalPackages,
+            lockAllSuspended,
+            serverTrackedSuspended,
+            osSuspendedCandidates,
+            extraCandidates,
+        )) {
+            for (raw in src) {
+                val pkg = raw.trim()
+                if (pkg.isEmpty()) continue
+                all += pkg
+            }
+        }
+        if (includeAllAppStores) {
+            all += LockAllPackages.APP_STORE_PACKAGES
+        }
+        return all.toList()
+    }
+
+    /**
      * Parses `dumpsys package <pkg>` output for [userId]'s suspension state.
-     * Scopes to the matching `User <userId>:` block when user blocks are present so work profiles
-     * or twin-app users do not cause false positives/negatives, falling back to whole-dump scan otherwise.
+     * Scopes to the matching `User <userId>:` block when user blocks are present so work profiles,
+     * twin-app users, or updated-system-app `Hidden system packages:` stubs do not cause false positives/negatives.
      */
     fun isPackageSuspendedInDumpsys(dump: String, userId: Int = 0): Boolean {
         if (dump.isBlank()) return false
@@ -63,6 +101,9 @@ object LockAllRestore {
         var inTargetUser = false
         var targetIndent = -1
         for (line in dump.lineSequence()) {
+            if (sawAnyUserHeader && line.startsWith("Hidden system packages:", ignoreCase = true)) {
+                break
+            }
             val match = USER_SECTION_REGEX.find(line)
             if (match != null) {
                 sawAnyUserHeader = true

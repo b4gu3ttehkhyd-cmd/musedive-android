@@ -35,8 +35,15 @@ class MuseDiveApp : Application() {
             }
         }
         virtualDisplay.onServerLost = { appLock.onServerLost(it) }
-        if (!prefs.parentMode.value && appLock.isEnabled()) {
+        val needsCleanRecovery = appLock.hasPendingCleanRemoval() || appLock.hasSuspendedPackages()
+        val schedOn = !appLock.isParentDevice() && appLock.currentLockSchedule().enabled
+        if ((!prefs.parentMode.value && appLock.isEnabled()) || needsCleanRecovery || schedOn) {
             virtualDisplay.ensureShellService()
+        }
+        if (needsCleanRecovery) {
+            appLock.retryPendingCleanRemovalAsync()
+        } else if (schedOn) {
+            appLock.checkScheduleCatchUpAsync()
         }
     }
 }

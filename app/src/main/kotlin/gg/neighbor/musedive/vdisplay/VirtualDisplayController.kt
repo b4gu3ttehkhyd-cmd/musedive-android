@@ -59,8 +59,10 @@ class VirtualDisplayController(context: Context) {
     val density: Float = DEFAULT_DENSITY_DPI / 160f
 
     val isActive: Boolean get() = _activeDisplayId.value != null && remote != null
-    val isServerConnected: Boolean get() = remote != null
-    val isEmbeddedServer: Boolean get() = usingEmbedded && remote != null
+    val isServerConnected: Boolean
+        get() = (remote?.let(::isBinderAlive) == true) || EmbeddedServerProvider.isAlive()
+    val isEmbeddedServer: Boolean
+        get() = (usingEmbedded && remote?.let(::isBinderAlive) == true) || EmbeddedServerProvider.isAlive()
     val isExternalShizukuInstalled: Boolean
         get() = runCatching { app.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE) != null }.getOrDefault(false)
 
@@ -344,26 +346,92 @@ class VirtualDisplayController(context: Context) {
     }
 
     /**
-     * Suspends [packages] in one batch pass via UID 2000, returning failed package names.
-     * Falls back to per-package suspension if talking to an older running embedded server.
+     * Suspends [packages] in one batch pass via UID 2000, verifies per-package OS state,
+     * and returns every package that could not be confirmed suspended.
+     * Falls back to per-package suspension and verification if talking to an older running embedded server.
      */
     fun suspendPackagesBatch(packages: Collection<String>): Set<String> {
         val arr = packages.map(String::trim).filter(String::isNotEmpty).distinct().toTypedArray()
         if (arr.isEmpty()) return emptySet()
-        val stub = remote ?: EmbeddedServerProvider.service()?.also {
-            remote = it
-            usingEmbedded = true
-            _embeddedRunning.value = true
-        } ?: return arr.toSet()
-        val failed = runCatching { stub.suspendPackagesBatch(arr) }.getOrNull()
-        if (failed != null) return failed.toSet()
-        val fallbackFailed = linkedSetOf<String>()
-        for (pkg in arr) {
-            if (!runCatching { stub.setPackageSuspended(pkg, true) }.getOrDefault(false)) {
-                fallbackFailed += pkg
+        val stub = resolveShellStub() ?: return arr.toSet()
+
+        val failed = linkedSetOf<String>()
+        val batchResult = try {
+            stub.suspendPackagesBatch(arr)
+        } catch (_: RemoteException) {
+            if (!isBinderAlive(stub)) {
+                handleRemoteLost()
+                return arr.toSet()
+            }
+            null
+        } catch (_: SecurityException) {
+            handleRemoteLost()
+            return arr.toSet()
+        } catch (_: Throwable) {
+            null
+        }
+
+        if (batchResult != null) {
+            failed += batchResult
+        } else {
+            for (pkg in arr) {
+                val ok = try {
+                    stub.setPackageSuspended(pkg, true)
+                } catch (_: RemoteException) {
+                    if (!isBinderAlive(stub)) {
+                        handleRemoteLost()
+                        failed += arr.filter { it !in failed }
+                        return failed
+                    }
+                    false
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!ok) failed += pkg
             }
         }
-        return fallbackFailed
+
+        // Verify per-package OS suspension state even if talking to an older un-restarted embedded server.
+        val toVerify = arr.filter { it !in failed }
+        if (toVerify.isNotEmpty()) {
+            val verifiedSuspended = filterSuspendedWithStub(stub, toVerify)
+                ?: run {
+                    // Binder died during verification; treat unverified packages as failed so nothing is silently trusted.
+                    failed += toVerify
+                    return failed
+                }
+            val notSuspended = toVerify.filter { it !in verifiedSuspended }
+            for (pkg in notSuspended) {
+                val retryOk = try {
+                    stub.setPackageSuspended(pkg, true)
+                } catch (_: RemoteException) {
+                    if (!isBinderAlive(stub)) {
+                        handleRemoteLost()
+                        failed += notSuspended.filter { it !in failed }
+                        return failed
+                    }
+                    false
+                } catch (_: Throwable) {
+                    false
+                }
+                val suspendedAfterRetry = try {
+                    stub.isPackageSuspended(pkg)
+                } catch (_: RemoteException) {
+                    if (!isBinderAlive(stub)) {
+                        handleRemoteLost()
+                        failed += pkg
+                        return failed
+                    }
+                    false
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!retryOk || !suspendedAfterRetry) {
+                    failed += pkg
+                }
+            }
+        }
+        return failed
     }
 
     /**
@@ -421,13 +489,14 @@ class VirtualDisplayController(context: Context) {
                     failed += toVerify
                     return failed
                 }
-            for (pkg in stillSuspended) {
+            val remaining = stillSuspended.toList()
+            for ((idx, pkg) in remaining.withIndex()) {
                 val retryOk = try {
                     stub.setPackageSuspended(pkg, false)
                 } catch (_: RemoteException) {
                     if (!isBinderAlive(stub)) {
                         handleRemoteLost()
-                        failed += stillSuspended
+                        failed += remaining.subList(idx, remaining.size)
                         return failed
                     }
                     false
@@ -439,7 +508,7 @@ class VirtualDisplayController(context: Context) {
                 } catch (_: RemoteException) {
                     if (!isBinderAlive(stub)) {
                         handleRemoteLost()
-                        failed += pkg
+                        failed += remaining.subList(idx, remaining.size)
                         return failed
                     }
                     true
@@ -452,6 +521,10 @@ class VirtualDisplayController(context: Context) {
             }
         }
         return failed
+    }
+
+    internal fun attachRemoteForTest(service: IVirtualDisplayService?) {
+        remote = service
     }
 
     fun listThirdPartyPackages(): List<String> = callShellRemote(emptyList()) {

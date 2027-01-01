@@ -81,6 +81,14 @@ data class LockSchedule(
             val clamped = ((totalMinutes % 1440) + 1440) % 1440
             return "%02d:%02d".format(clamped / 60, clamped % 60)
         }
+
+        /** Validates and normalizes `(nightLockTime, morningUnlockTime)` to `HH:mm`, returning null if invalid or equal. */
+        fun normalizeWindow(nightLockTime: String?, morningUnlockTime: String?): Pair<String, String>? {
+            val nightMin = parseTimeMinutes(nightLockTime) ?: return null
+            val morningMin = parseTimeMinutes(morningUnlockTime) ?: return null
+            if (nightMin == morningMin) return null
+            return formatTimeMinutes(nightMin) to formatTimeMinutes(morningMin)
+        }
     }
 
     /** True when [nowMs] falls inside the scheduled night-lock window for [zone]. */
@@ -120,6 +128,7 @@ data class LockSchedule(
         val targetMin = parseTimeMinutes(if (isNightLock) nightLockTime else morningUnlockTime) ?: return null
         val nightMin = parseTimeMinutes(nightLockTime) ?: return null
         val morningMin = parseTimeMinutes(morningUnlockTime) ?: return null
+        if (nightMin == morningMin) return null
         val targetTime = LocalTime.of(targetMin / 60, targetMin % 60)
         val nowZdt = Instant.ofEpochMilli(nowMs).atZone(zone)
         val overnight = nightMin > morningMin
@@ -174,12 +183,28 @@ data class ExtraTimeState(
 
 /** Package classification sets for Lock-All protection, Camera + Gallery allowlist, and App Stores. */
 object LockAllPackages {
-    /** App stores that must stay locked on `restore_normal` (never accidentally unsuspended). */
+    /** Core app stores that stay locked on `restore_normal` and enforcement-off. */
     val APP_STORE_PACKAGES: Set<String> = setOf(
         "com.android.vending",
         "com.huawei.appmarket",
         "com.hihonor.appmarket",
     )
+
+    /** Additional OEM & third-party app stores enforced when installed on the child device. */
+    val EXTRA_APP_STORE_PACKAGES: Set<String> = setOf(
+        "com.sec.android.app.samsungapps",
+        "com.xiaomi.market",
+        "com.heytap.market",
+        "com.oppo.market",
+        "com.bbk.appstore",
+        "com.aurora.store",
+        "org.fdroid.fdroid",
+    )
+
+    /** Full set of known app stores that must be truly Android-suspended during lock/lock-all. */
+    val ALL_APP_STORE_PACKAGES: Set<String> = APP_STORE_PACKAGES + EXTRA_APP_STORE_PACKAGES
+
+    fun isAppStorePackage(packageName: String): Boolean = packageName in ALL_APP_STORE_PACKAGES
 
     /** Critical system packages that can never be suspended during Lock-All. Messaging/chat apps are NOT protected. */
     val CRITICAL_SYSTEM_PACKAGES: Set<String> = setOf(
@@ -238,7 +263,7 @@ object LockAllPackages {
     fun isSafeCameraGalleryCandidate(packageName: String, isSystemApp: Boolean): Boolean {
         if (packageName in CAMERA_GALLERY_PACKAGES) return true
         if (!isSystemApp) return false
-        if (packageName in APP_STORE_PACKAGES) return false
+        if (isAppStorePackage(packageName)) return false
         if (packageName == AppLockPolicy.YOUTUBE_PACKAGE) return false
         if (AppLockClassifier.classify(packageName, -1) != AppGroup.UNGROUPED) return false
         val lower = packageName.lowercase()
@@ -285,7 +310,7 @@ object LockAllPackages {
             fallbackPolicy
         }
         val nextRules = base.rules.toMutableMap()
-        for (store in APP_STORE_PACKAGES) {
+        for (store in ALL_APP_STORE_PACKAGES) {
             if (store in installedPackages || store in nextRules) {
                 val existing = nextRules[store] ?: AppLockRule(store)
                 nextRules[store] = existing.copy(mode = AppOverrideMode.BLOCK, tempUnlockUntilMs = null)

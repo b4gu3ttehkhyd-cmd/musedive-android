@@ -59,10 +59,13 @@ import androidx.compose.ui.unit.dp
 import gg.neighbor.musedive.AppStatus
 import gg.neighbor.musedive.BuildConfig
 import gg.neighbor.musedive.R
+import gg.neighbor.musedive.applock.LockScheduleManager
 import gg.neighbor.musedive.applock.MuseDeviceAdminReceiver
 import gg.neighbor.musedive.core.command.AppGroup
 import gg.neighbor.musedive.core.command.AppLockPolicy
 import gg.neighbor.musedive.core.command.AppOverrideMode
+import gg.neighbor.musedive.core.command.LockAllMode
+import gg.neighbor.musedive.core.command.LockSchedule
 import gg.neighbor.musedive.core.command.Params
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
@@ -404,12 +407,91 @@ fun AppLockPage(onOpenParentDashboard: () -> Unit, onOpenServer: () -> Unit, onB
     val parentMode by app.prefs.parentMode.collectAsState()
     val shizukuState by app.virtualDisplay.shizuku.collectAsState()
     val embeddedRunning by app.virtualDisplay.embeddedRunning.collectAsState()
+    val cleanRemovalState by app.appLock.cleanRemovalState.collectAsState()
     var refreshTick by remember { mutableIntStateOf(0) }
+    var repairBusy by remember { mutableStateOf(false) }
+    var repairResult by remember { mutableStateOf<gg.neighbor.musedive.applock.AppLockController.CleanRemovalResult?>(null) }
     val summary = remember(refreshTick, parentMode) { app.appLock.readLocalSummary() }
+    val savedSchedule = summary.schedule
+    var schedEnabled by remember(savedSchedule) { mutableStateOf(savedSchedule.enabled) }
+    var schedNight by remember(savedSchedule) { mutableStateOf(savedSchedule.nightLockTime) }
+    var schedMorning by remember(savedSchedule) { mutableStateOf(savedSchedule.morningUnlockTime) }
+    var schedMode by remember(savedSchedule) { mutableStateOf(savedSchedule.nightLockMode) }
+    var schedError by remember { mutableStateOf<String?>(null) }
+    var schedNotice by remember { mutableStateOf<String?>(null) }
 
     fun runLockAction(vararg pairs: Pair<String, JsonPrimitive>) {
         scope.launch {
             app.appLock.handleAppLock(Params(JsonObject(pairs.toMap())))
+            refreshTick++
+        }
+    }
+
+    fun saveLocalSchedule(targetEnabled: Boolean, targetMode: LockAllMode = schedMode) {
+        val normalized = LockSchedule.normalizeWindow(schedNight, schedMorning)
+        if (normalized == null) {
+            if (!targetEnabled) {
+                schedEnabled = false
+                schedError = null
+                scope.launch {
+                    val res = app.appLock.handleAppLock(
+                        Params(
+                            JsonObject(
+                                mapOf(
+                                    "action" to JsonPrimitive("set_schedule"),
+                                    "enabled" to JsonPrimitive(false),
+                                    "mode" to JsonPrimitive(targetMode.wire),
+                                ),
+                            ),
+                        ),
+                    )
+                    val ok = (res["ok"] as? JsonPrimitive)?.content == "true"
+                    if (ok) {
+                        schedNotice = "Night schedule disabled."
+                        schedError = null
+                    } else {
+                        schedNotice = null
+                        schedError = (res["error"] as? JsonPrimitive)?.content ?: "Could not save schedule."
+                    }
+                    refreshTick++
+                }
+            } else {
+                schedError = "Enter valid, different 24h times like 23:30 and 06:00."
+                schedNotice = null
+            }
+            return
+        }
+        schedError = null
+        schedEnabled = targetEnabled
+        schedNight = normalized.first
+        schedMorning = normalized.second
+        schedMode = targetMode
+        scope.launch {
+            val res = app.appLock.handleAppLock(
+                Params(
+                    JsonObject(
+                        mapOf(
+                            "action" to JsonPrimitive("set_schedule"),
+                            "enabled" to JsonPrimitive(targetEnabled),
+                            "night_lock_time" to JsonPrimitive(normalized.first),
+                            "morning_unlock_time" to JsonPrimitive(normalized.second),
+                            "mode" to JsonPrimitive(targetMode.wire),
+                        ),
+                    ),
+                ),
+            )
+            val ok = (res["ok"] as? JsonPrimitive)?.content == "true"
+            if (ok) {
+                schedError = null
+                schedNotice = if (targetEnabled) {
+                    "Night schedule enabled (${normalized.first}–${normalized.second})."
+                } else {
+                    "Night schedule disabled."
+                }
+            } else {
+                schedNotice = null
+                schedError = (res["error"] as? JsonPrimitive)?.content ?: "Could not save schedule."
+            }
             refreshTick++
         }
     }
@@ -481,6 +563,108 @@ fun AppLockPage(onOpenParentDashboard: () -> Unit, onOpenServer: () -> Unit, onB
                     title = "Start Built-in Server for stronger app suspend",
                     onClick = onOpenServer,
                     outward = false,
+                )
+            }
+            ActionRow(
+                title = if (repairBusy) "Unsuspending all apps & app stores…" else "Unsuspend all apps & app stores (Repair)",
+                onClick = {
+                    if (!repairBusy) {
+                        repairBusy = true
+                        scope.launch {
+                            repairResult = app.appLock.repairSuspendedAppsSuspend()
+                            repairBusy = false
+                            refreshTick++
+                        }
+                    }
+                },
+                outward = false,
+            )
+            val feedbackText = repairResult?.message ?: cleanRemovalState.message.takeIf { cleanRemovalState.isBlocked }
+            val feedbackOk = repairResult?.complete ?: cleanRemovalState.isComplete
+            if (!feedbackText.isNullOrBlank()) {
+                Text(
+                    feedbackText,
+                    style = MuseType.small,
+                    color = if (feedbackOk) Signal.done else Signal.stop,
+                )
+            }
+        }
+
+        Module {
+            val activeNow = summary.lockAll.isLocked && summary.lockAll.source == "schedule"
+            val scheduleStatus = when {
+                activeNow -> "Active now (${savedSchedule.nightLockTime}–${savedSchedule.morningUnlockTime})"
+                savedSchedule.enabled -> "On (${savedSchedule.nightLockTime}–${savedSchedule.morningUnlockTime})"
+                else -> "Off"
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Night-Lock Schedule", style = MuseType.phase)
+                    Text(
+                        "Locks apps automatically on this device at night and restores normal limits in the morning. Works locally offline without Muse pairing.",
+                        style = MuseType.small,
+                        color = palette.ink2,
+                    )
+                }
+                Spacer(Modifier.width(Space.m))
+                Switch(
+                    checked = schedEnabled,
+                    onCheckedChange = { saveLocalSchedule(targetEnabled = it) },
+                )
+            }
+            StatusRow(
+                name = "Night schedule",
+                ok = savedSchedule.enabled,
+                value = scheduleStatus,
+                onOff = scheduleStatus,
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                OutlinedTextField(
+                    value = schedNight,
+                    onValueChange = { schedNight = it.take(5); schedError = null; schedNotice = null },
+                    label = { Text("Night lock (HH:mm)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = schedMorning,
+                    onValueChange = { schedMorning = it.take(5); schedError = null; schedNotice = null },
+                    label = { Text("Morning unlock") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(Space.xs),
+            ) {
+                PageChip("Lock all", schedMode == LockAllMode.ALL) {
+                    schedMode = LockAllMode.ALL
+                    if (schedEnabled) saveLocalSchedule(targetEnabled = true, targetMode = LockAllMode.ALL)
+                }
+                PageChip("Except Camera + Gallery", schedMode == LockAllMode.EXCEPT_CAMERA_GALLERY) {
+                    schedMode = LockAllMode.EXCEPT_CAMERA_GALLERY
+                    if (schedEnabled) saveLocalSchedule(targetEnabled = true, targetMode = LockAllMode.EXCEPT_CAMERA_GALLERY)
+                }
+            }
+            schedError?.let { Text(it, style = MuseType.small, color = Signal.stop) }
+            schedNotice?.let { Text(it, style = MuseType.small, color = Signal.done) }
+            Key(
+                text = "Save Schedule",
+                onClick = { saveLocalSchedule(targetEnabled = schedEnabled) },
+                modifier = Modifier.fillMaxWidth(),
+                fill = Signal.hero,
+            )
+            val exactAlarmsOk = remember(refreshTick) { LockScheduleManager.canScheduleExactAlarms(context) }
+            if (savedSchedule.enabled && !exactAlarmsOk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                ActionRow(
+                    title = "Allow Exact Alarms in Settings for on-the-minute night lock",
+                    onClick = {
+                        SettingsLinks.open(
+                            context,
+                            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${context.packageName}")),
+                        )
+                    },
                 )
             }
         }
@@ -616,7 +800,11 @@ fun ParentSettingsPage(onOpenParentDashboard: () -> Unit, onBack: () -> Unit) {
     val parentMode by app.prefs.parentMode.collectAsState()
     val childLabel by app.prefs.parentChildLabel.collectAsState()
     val unreadAlerts by app.parentSync.unreadAlerts.collectAsState()
-    val snapshot by app.parentSync.snapshot.collectAsState()
+    val childPresence by app.parentSync.childPresence.collectAsState()
+
+    LaunchedEffect(Unit) {
+        app.parentSync.refreshPresence()
+    }
 
     var showSwitchToParentPin by remember { mutableStateOf(false) }
     var showChangePin by remember { mutableStateOf(false) }
@@ -695,10 +883,10 @@ fun ParentSettingsPage(onOpenParentDashboard: () -> Unit, onBack: () -> Unit) {
             Module {
                 Text("Remote Child Control", style = MuseType.phase)
                 StatusRow(
-                    name = "Target child phone",
-                    ok = snapshot != null,
-                    value = childLabel,
-                    onOff = childLabel,
+                    name = childLabel,
+                    ok = childPresence.isOnline,
+                    value = childPresence.statusLabel,
+                    onOff = childPresence.statusLabel,
                 )
                 val dashLabel = if (unreadAlerts > 0) {
                     "Open Parent Dashboard ($unreadAlerts alerts)"
@@ -726,6 +914,7 @@ fun ServerPage(onBack: () -> Unit) {
 
     val shizukuState by app.virtualDisplay.shizuku.collectAsState()
     val embeddedRunning by app.virtualDisplay.embeddedRunning.collectAsState()
+    val cleanRemovalState by app.appLock.cleanRemovalState.collectAsState()
     val externalInstalled = remember { app.virtualDisplay.isExternalShizukuInstalled }
     val adbCmd = remember { app.virtualDisplay.adbStartCommand }
     val supportsWireless = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
@@ -772,6 +961,36 @@ fun ServerPage(onBack: () -> Unit) {
     }
 
     SubPageFrame(title = "Built-in Server (Shizuku)", onBack = onBack) {
+        if (cleanRemovalState.isBlocked || cleanRemovalState.isComplete) {
+            Module {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Lamp(
+                        color = if (cleanRemovalState.isBlocked) Signal.stop else Signal.done,
+                        lit = true,
+                        size = 10.dp,
+                    )
+                    Spacer(Modifier.width(Space.s))
+                    Text(
+                        if (cleanRemovalState.isBlocked) {
+                            "Pending Clean Removal (${cleanRemovalState.pendingPackages.size} apps/stores)"
+                        } else {
+                            "Clean Removal Verified Complete"
+                        },
+                        style = MuseType.phase,
+                    )
+                }
+                Text(
+                    if (cleanRemovalState.isBlocked) {
+                        "Start or reconnect the Built-in Server below. MuseDive will automatically unsuspend all remaining apps and app stores and verify none stay stuck."
+                    } else {
+                        cleanRemovalState.message ?: "All suspended apps and app stores were automatically unsuspended and verified clear."
+                    },
+                    style = MuseType.small,
+                    color = if (cleanRemovalState.isBlocked) Signal.stop else Signal.done,
+                )
+            }
+        }
+
         // 1. Live Status
         Module {
             Text("Status", style = MuseType.phase)
@@ -788,7 +1007,15 @@ fun ServerPage(onBack: () -> Unit) {
             )
             Key(
                 text = "Check Status Again",
-                onClick = { app.virtualDisplay.refreshShizukuStatus() },
+                onClick = {
+                    val state = app.virtualDisplay.refreshShizukuStatus()
+                    if (state == ShizukuState.READY) {
+                        app.virtualDisplay.ensureShellService()
+                        if (app.appLock.hasPendingCleanRemoval() || app.appLock.hasSuspendedPackages()) {
+                            app.appLock.retryPendingCleanRemovalAsync()
+                        }
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -1000,19 +1227,27 @@ fun ServerPage(onBack: () -> Unit) {
     }
 }
 
-/** Page 6: Other Settings — Uninstall Lock, Owner PIN removal, and App Info. */
+/** Page 6: Other Settings — Uninstall Lock, Owner PIN clean removal, Suspended-App Repair, and App Info. */
 @Composable
-fun OtherSettingsPage(setup: SetupState, onBack: () -> Unit) {
+fun OtherSettingsPage(
+    setup: SetupState,
+    onOpenServer: () -> Unit = {},
+    onBack: () -> Unit,
+) {
     val context = LocalContext.current
     val app = context.museDive
     val palette = LocalPalette.current
     val scope = rememberCoroutineScope()
     val parentMode by app.prefs.parentMode.collectAsState()
+    val cleanRemovalState by app.appLock.cleanRemovalState.collectAsState()
+    val shizukuState by app.virtualDisplay.shizuku.collectAsState()
     var deviceAdminActive by remember(setup) { mutableStateOf(app.appLock.isDeviceAdminActive()) }
     var deviceAdminNotice by remember { mutableStateOf<String?>(null) }
     var showUninstallDialog by remember { mutableStateOf(false) }
     var removingBusy by remember { mutableStateOf(false) }
-    var offlineWarningCount by remember { mutableStateOf<Int?>(null) }
+    var repairBusy by remember { mutableStateOf(false) }
+    var repairFeedback by remember { mutableStateOf<gg.neighbor.musedive.applock.AppLockController.CleanRemovalResult?>(null) }
+    var blockedResult by remember { mutableStateOf<gg.neighbor.musedive.applock.AppLockController.CleanRemovalResult?>(null) }
     var pinInput by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
 
@@ -1035,24 +1270,44 @@ fun OtherSettingsPage(setup: SetupState, onBack: () -> Unit) {
         runCatching { context.startActivity(del) }
     }
 
-    offlineWarningCount?.let { count ->
+    blockedResult?.let { blocked ->
+        val sample = blocked.remainingSuspendedPackages.take(5).joinToString(", ")
+        val extra = (blocked.remainingSuspendedPackages.size - 5).coerceAtLeast(0)
         AlertDialog(
-            onDismissRequest = { offlineWarningCount = null },
-            title = { Text("Built-in Server Offline") },
-            text = {
+            onDismissRequest = { blockedResult = null },
+            title = {
                 Text(
-                    "$count app(s) were suspended earlier, and the built-in server is currently stopped so MuseDive could not unsuspend them automatically. Start the built-in server first to unblock them cleanly, or continue uninstalling anyway.",
-                    style = MuseType.small,
+                    if (blocked.serverWasOffline) "Clean Removal Blocked — Server Offline"
+                    else "Clean Removal Blocked — Apps Still Suspended",
                 )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                    Text(
+                        if (blocked.serverWasOffline) {
+                            "Built-in Server (Shizuku / ADB shell) is offline, so MuseDive cannot unsuspend or verify ${blocked.remainingSuspendedCount} app(s)/store(s). Do NOT uninstall yet or suspended apps and app stores will remain stuck. Reconnect Built-in Server and MuseDive will automatically finish unsuspending them."
+                        } else {
+                            "${blocked.remainingSuspendedCount} app(s)/store(s) still report suspended after retry. Do NOT uninstall until all packages verify unsuspended."
+                        },
+                        style = MuseType.small,
+                    )
+                    if (sample.isNotBlank()) {
+                        Text(
+                            "Pending: $sample" + if (extra > 0) " +$extra more" else "",
+                            style = MuseType.mono,
+                            color = Signal.stop,
+                        )
+                    }
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    offlineWarningCount = null
-                    launchSystemUninstall()
-                }) { Text("Uninstall Anyway") }
+                    blockedResult = null
+                    onOpenServer()
+                }) { Text("Open Built-in Server") }
             },
             dismissButton = {
-                TextButton(onClick = { offlineWarningCount = null }) { Text("Cancel") }
+                TextButton(onClick = { blockedResult = null }) { Text("Close") }
             },
         )
     }
@@ -1071,9 +1326,9 @@ fun OtherSettingsPage(setup: SetupState, onBack: () -> Unit) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
                     Text(
-                        if (removingBusy) "Unblocking all suspended apps and removing Uninstall Lock…"
-                        else if (needsPin) "Enter the Owner PIN to pause protection, unsuspend all locked apps, remove Uninstall Lock, and uninstall MuseDive."
-                        else "This will unsuspend any apps MuseDive suspended, remove Uninstall Lock, and open Uninstall.",
+                        if (removingBusy) "Unsuspending all apps & app stores and verifying OS state…"
+                        else if (needsPin) "Enter the Owner PIN to pause protection, unsuspend ALL locked apps and app stores, verify nothing stays suspended, remove Uninstall Lock, and uninstall MuseDive."
+                        else "This will unsuspend ALL apps and app stores MuseDive suspended, verify nothing stays suspended, remove Uninstall Lock, and open Uninstall.",
                         style = MuseType.small,
                     )
                     if (needsPin && !removingBusy) {
@@ -1098,7 +1353,7 @@ fun OtherSettingsPage(setup: SetupState, onBack: () -> Unit) {
                         scope.launch {
                             val res = app.appLock.prepareCleanRemovalSuspend(enteredPin)
                             removingBusy = false
-                            if (!res.ok) {
+                            if (!res.pinValid) {
                                 pinError = "Incorrect Owner PIN"
                                 pinInput = ""
                             } else {
@@ -1106,16 +1361,16 @@ fun OtherSettingsPage(setup: SetupState, onBack: () -> Unit) {
                                 pinInput = ""
                                 pinError = null
                                 deviceAdminActive = app.appLock.isDeviceAdminActive()
-                                if (res.serverWasOffline && res.remainingSuspendedCount > 0) {
-                                    offlineWarningCount = res.remainingSuspendedCount
-                                } else {
+                                if (res.complete) {
                                     launchSystemUninstall()
+                                } else {
+                                    blockedResult = res
                                 }
                             }
                         }
                     },
                 ) {
-                    Text(if (removingBusy) "Unblocking…" else "Remove & Uninstall")
+                    Text(if (removingBusy) "Verifying…" else "Remove & Uninstall")
                 }
             },
             dismissButton = {
@@ -1134,6 +1389,64 @@ fun OtherSettingsPage(setup: SetupState, onBack: () -> Unit) {
     }
 
     SubPageFrame(title = "Other Settings", onBack = onBack) {
+        if (cleanRemovalState.isBlocked || cleanRemovalState.isComplete) {
+            Module {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Lamp(
+                        color = if (cleanRemovalState.isBlocked) Signal.stop else Signal.done,
+                        lit = true,
+                        size = 10.dp,
+                    )
+                    Spacer(Modifier.width(Space.s))
+                    Text(
+                        if (cleanRemovalState.isBlocked) "Clean Removal Blocked"
+                        else "Clean Removal Complete",
+                        style = MuseType.phase,
+                    )
+                }
+                Text(
+                    cleanRemovalState.message ?: if (cleanRemovalState.isBlocked) {
+                        "Reconnect Built-in Server (Shizuku) before uninstalling so suspended apps and app stores are not left stuck."
+                    } else {
+                        "All apps and app stores are verified unsuspended. Safe to uninstall."
+                    },
+                    style = MuseType.small,
+                    color = if (cleanRemovalState.isBlocked) Signal.stop else Signal.done,
+                )
+                if (cleanRemovalState.isBlocked) {
+                    if (cleanRemovalState.pendingPackages.isNotEmpty()) {
+                        val sample = cleanRemovalState.pendingPackages.take(5).joinToString(", ")
+                        val extra = (cleanRemovalState.pendingPackages.size - 5).coerceAtLeast(0)
+                        Text(
+                            "Pending (${cleanRemovalState.pendingPackages.size}): $sample" +
+                                if (extra > 0) " +$extra more" else "",
+                            style = MuseType.mono,
+                            color = palette.ink2,
+                        )
+                    }
+                    Key(
+                        text = "Open Built-in Server (Shizuku)",
+                        onClick = onOpenServer,
+                        modifier = Modifier.fillMaxWidth(),
+                        fill = Signal.hero,
+                    )
+                    Key(
+                        text = if (repairBusy) "Retrying Unsuspend…" else "Retry Unsuspend All Now",
+                        enabled = !repairBusy,
+                        onClick = {
+                            repairBusy = true
+                            scope.launch {
+                                repairFeedback = app.appLock.retryPendingCleanRemovalSuspend()
+                                repairBusy = false
+                                deviceAdminActive = app.appLock.isDeviceAdminActive()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+
         if (!parentMode) {
             Module {
                 Text("Uninstall Protection", style = MuseType.phase)
@@ -1181,9 +1494,50 @@ fun OtherSettingsPage(setup: SetupState, onBack: () -> Unit) {
         }
 
         Module {
+            Text("Repair Suspended Apps", style = MuseType.phase)
+            Text(
+                "Unsuspend every app and app store (Play Store, AppGallery, Honor AppMarket) suspended by MuseDive without uninstalling. Requires Built-in Server (Shizuku) to be running.",
+                style = MuseType.small,
+                color = palette.ink2,
+            )
+            StatusRow(
+                name = "Built-in server",
+                ok = shizukuState == ShizukuState.READY,
+                value = if (shizukuState == ShizukuState.READY) "Running" else "Offline",
+                onOff = if (shizukuState == ShizukuState.READY) "Running" else "Offline",
+            )
+            Key(
+                text = if (repairBusy) "Unsuspending & Verifying…" else "Unsuspend All Apps & Stores (Repair)",
+                enabled = !repairBusy,
+                onClick = {
+                    repairBusy = true
+                    scope.launch {
+                        repairFeedback = app.appLock.repairSuspendedAppsSuspend()
+                        repairBusy = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (shizukuState != ShizukuState.READY) {
+                ActionRow(
+                    title = "Open Built-in Server (Shizuku) to reconnect",
+                    onClick = onOpenServer,
+                    outward = false,
+                )
+            }
+            repairFeedback?.let { res ->
+                Text(
+                    res.message,
+                    style = MuseType.small,
+                    color = if (res.complete) Signal.done else Signal.stop,
+                )
+            }
+        }
+
+        Module {
             Text("Owner Removal & App Info", style = MuseType.phase)
             Text(
-                "To uninstall MuseDive cleanly and restore any suspended apps, use Owner Remove below.",
+                "To uninstall MuseDive cleanly and verify all suspended apps and app stores are restored first, use Owner Remove below.",
                 style = MuseType.small,
                 color = palette.ink2,
             )

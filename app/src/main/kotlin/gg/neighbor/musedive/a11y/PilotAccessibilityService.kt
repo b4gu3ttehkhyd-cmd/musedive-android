@@ -24,6 +24,7 @@ class PilotAccessibilityService : AccessibilityService() {
         override fun run() {
             if (current !== this@PilotAccessibilityService) return
             ensureLinkRunning()
+            museDive.appLock.checkScheduleCatchUpIfDue()
             watchdogHandler.postDelayed(this, PERIODIC_WATCHDOG_MS)
         }
     }
@@ -113,10 +114,10 @@ class PilotAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 2. App-lock foreground tracking & Accessibility overlay fallback when embedded server is offline.
+        // 2. App-lock foreground tracking & Accessibility overlay fallback when embedded server is offline or suspension failed.
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val decision = lock.onForegroundApp(pkg)
-            if (decision != null && decision.locked && !museDive.virtualDisplay.isServerConnected) {
+            if (decision != null && decision.locked && (!museDive.virtualDisplay.isServerConnected || lock.isOverlayBlocked(pkg))) {
                 enforceOverlayBlock(pkg, lock.labelFor(pkg), lock.reasonLabel(decision))
             } else if (decision == null && !SettingsGuard.isGuardedHostPackage(pkg)) {
                 lockOverlay.dismiss()
