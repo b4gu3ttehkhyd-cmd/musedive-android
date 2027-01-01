@@ -30,7 +30,8 @@ class BootAndWatchdogReceiver : BroadcastReceiver() {
         when (intent?.action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_LOCKED_BOOT_COMPLETED -> {
                 if (!app.appLock.isParentDevice()) {
-                    app.appLock.onBootCompleted()
+                    val pending = runCatching { goAsync() }.getOrNull()
+                    app.appLock.onBootCompleted { runCatching { pending?.finish() } }
                 }
                 if (app.prefs.agreed.value && app.prefs.shouldRun && !MuseLinkService.running.value) {
                     MuseLinkService.start(context)
@@ -38,7 +39,10 @@ class BootAndWatchdogReceiver : BroadcastReceiver() {
             }
             Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
                 if (!app.appLock.isParentDevice()) {
-                    app.appLock.onSystemClockChanged(intent.action ?: "time_changed")
+                    val pending = runCatching { goAsync() }.getOrNull()
+                    app.appLock.onSystemClockChanged(intent.action ?: "time_changed") {
+                        runCatching { pending?.finish() }
+                    }
                 }
             }
             ACTION_WATCHDOG_RESTART -> {
@@ -51,14 +55,22 @@ class BootAndWatchdogReceiver : BroadcastReceiver() {
             }
             LockScheduleManager.ACTION_SCHEDULE_NIGHT_LOCK -> {
                 if (!app.appLock.isParentDevice()) {
-                    holdBriefWakeLock(context, "musedive:night_lock", 15_000L)
-                    app.appLock.onScheduledNightLockAlarm()
+                    val wl = holdBriefWakeLock(context, "musedive:night_lock", 15_000L)
+                    val pending = runCatching { goAsync() }.getOrNull()
+                    app.appLock.onScheduledNightLockAlarm {
+                        runCatching { if (wl?.isHeld == true) wl.release() }
+                        runCatching { pending?.finish() }
+                    }
                 }
             }
             LockScheduleManager.ACTION_SCHEDULE_MORNING_UNLOCK -> {
                 if (!app.appLock.isParentDevice()) {
-                    holdBriefWakeLock(context, "musedive:morning_unlock", 15_000L)
-                    app.appLock.onScheduledMorningUnlockAlarm()
+                    val wl = holdBriefWakeLock(context, "musedive:morning_unlock", 15_000L)
+                    val pending = runCatching { goAsync() }.getOrNull()
+                    app.appLock.onScheduledMorningUnlockAlarm {
+                        runCatching { if (wl?.isHeld == true) wl.release() }
+                        runCatching { pending?.finish() }
+                    }
                 }
             }
             LockScheduleManager.ACTION_KEEPALIVE_PING -> {
@@ -76,14 +88,14 @@ class BootAndWatchdogReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun holdBriefWakeLock(context: Context, tag: String, timeoutMs: Long) {
+    private fun holdBriefWakeLock(context: Context, tag: String, timeoutMs: Long): PowerManager.WakeLock? =
         runCatching {
-            val pm = context.getSystemService(PowerManager::class.java) ?: return
-            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag)
-            wl.setReferenceCounted(false)
-            wl.acquire(timeoutMs)
-        }
-    }
+            val pm = context.getSystemService(PowerManager::class.java) ?: return null
+            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag).apply {
+                setReferenceCounted(false)
+                acquire(timeoutMs)
+            }
+        }.getOrNull()
 
     companion object {
         const val ACTION_WATCHDOG_RESTART = "gg.neighbor.musedive.WATCHDOG_RESTART"

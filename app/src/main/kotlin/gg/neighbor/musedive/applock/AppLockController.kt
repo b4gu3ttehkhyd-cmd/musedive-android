@@ -46,7 +46,9 @@ import gg.neighbor.musedive.core.link.LinkResult
 import gg.neighbor.musedive.core.link.ParentRelayTurn
 import gg.neighbor.musedive.link.MuseLinkService
 import gg.neighbor.musedive.museDive
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -138,6 +140,8 @@ class AppLockController internal constructor(
     private val homePackagesOverride: (() -> Set<String>)?,
     private val imePackagesOverride: (() -> Set<String>)?,
     private val cameraGalleryOverride: (() -> Set<String>)?,
+    private val nowMsProvider: () -> Long = System::currentTimeMillis,
+    private val zoneIdProvider: () -> ZoneId = ZoneId::systemDefault,
 ) : AppLockActions {
     constructor(context: Context) : this(context, null, null, null, null, null, null)
 
@@ -180,7 +184,7 @@ class AppLockController internal constructor(
     @Volatile private var usageAccessWasGranted: Boolean = false
     @Volatile private var lastScreenOffMs: Long = 0L
     @Volatile private var lastScreenOnMs: Long = 0L
-    @Volatile private var clockAnchorWallMs: Long = System.currentTimeMillis()
+    @Volatile private var clockAnchorWallMs: Long = nowMsProvider()
     @Volatile private var clockAnchorElapsedMs: Long = SystemClock.elapsedRealtime()
     @Volatile private var lastOnlineBeaconMs: Long = 0L
     @Volatile private var lastScheduleCheckMs: Long = 0L
@@ -268,7 +272,7 @@ class AppLockController internal constructor(
         }
         usageAccessWasGranted = hasUsageStatsPermission()
         if (!isParentDevice()) {
-            LockScheduleManager.syncScheduleAlarms(app, lockSchedule, isParentDevice = false)
+            LockScheduleManager.syncScheduleAlarms(app, lockSchedule, isParentDevice = false, nowMs = nowMs(), zone = zoneId())
         }
     }
 
@@ -330,6 +334,8 @@ class AppLockController internal constructor(
         val youtubeMode: AppOverrideMode,
         val youtubeUsedSec: Int,
         val alerts: List<AppLockAlert>,
+        val schedule: LockSchedule = LockSchedule(),
+        val lockAll: LockAllState = LockAllState(),
     )
 
     fun hasUsageStatsPermission(): Boolean = UsageStatsReader.hasPermission(app)
@@ -349,6 +355,8 @@ class AppLockController internal constructor(
                 youtubeMode = ytRule?.mode ?: AppOverrideMode.INHERIT,
                 youtubeUsedSec = usageByPackage[AppLockPolicy.YOUTUBE_PACKAGE] ?: 0,
                 alerts = alerts.toList(),
+                schedule = lockSchedule,
+                lockAll = lockAllState,
             )
         }
     }
@@ -548,11 +556,14 @@ class AppLockController internal constructor(
         val hadSuspended: Boolean
         synchronized(lock) {
             policy = policy.copy(enabled = false, hideFromRecents = false)
+            lockSchedule = lockSchedule.copy(enabled = false)
             hadSuspended = suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty()
             knownSuspended = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
             overlayBlockedPackages.clear()
             persistPolicyLocked()
+            persistScheduleLocked()
         }
+        LockScheduleManager.cancelScheduleAlarms(app)
         val serverUp = vd.isServerConnected
         if (serverUp) {
             runCatching { vd.configureWatchdog(false, app.packageName, "", "", emptyList()) }
@@ -583,12 +594,14 @@ class AppLockController internal constructor(
         val toUnsuspend: List<String>
         synchronized(lock) {
             policy = policy.copy(enabled = false, hideFromRecents = false)
+            lockSchedule = lockSchedule.copy(enabled = false)
             toUnsuspend = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
             suspendedPackages.clear()
             pendingUnsuspend.clear()
             overlayBlockedPackages.clear()
             persistAllLocked()
         }
+        LockScheduleManager.cancelScheduleAlarms(app)
         worker.execute {
             runCatching { vd.configureWatchdog(false, app.packageName, "", "", emptyList()) }
             runCatching { vd.unsuspendAll(toUnsuspend) }
@@ -722,26 +735,36 @@ class AppLockController internal constructor(
         }
     }
 
-    fun onBootCompleted() {
-        if (isParentDevice()) return
-        clockAnchorWallMs = System.currentTimeMillis()
+    fun onBootCompleted(onComplete: (() -> Unit)? = null) {
+        if (isParentDevice()) {
+            onComplete?.invoke()
+            return
+        }
+        clockAnchorWallMs = nowMs()
         clockAnchorElapsedMs = SystemClock.elapsedRealtime()
         recordAlert(
             "reboot_needs_adb",
             "Phone rebooted: lock state persisted & already-suspended apps stay suspended; run ADB start command to re-enable embedded server.",
         )
         worker.execute {
-            if (isParentDevice()) return@execute
-            val sched = synchronized(lock) { lockSchedule }
-            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
-            checkScheduleCatchUpNow()
-            reconcileNow()
+            try {
+                if (isParentDevice()) return@execute
+                val sched = synchronized(lock) { lockSchedule }
+                LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = nowMs(), zone = zoneId())
+                checkScheduleCatchUpNow()
+                reconcileNow()
+            } finally {
+                onComplete?.invoke()
+            }
         }
     }
 
-    fun onSystemClockChanged(actionName: String) {
-        if (isParentDevice()) return
-        val wallNow = System.currentTimeMillis()
+    fun onSystemClockChanged(actionName: String, onComplete: (() -> Unit)? = null) {
+        if (isParentDevice()) {
+            onComplete?.invoke()
+            return
+        }
+        val wallNow = nowMs()
         val elapsedNow = SystemClock.elapsedRealtime()
         val expectedWall = clockAnchorWallMs + (elapsedNow - clockAnchorElapsedMs)
         val driftMs = kotlin.math.abs(wallNow - expectedWall)
@@ -755,57 +778,117 @@ class AppLockController internal constructor(
             )
         }
         worker.execute {
-            if (isParentDevice()) return@execute
-            val sched = synchronized(lock) { lockSchedule }
-            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
-            checkScheduleCatchUpNow()
+            try {
+                if (isParentDevice()) return@execute
+                val sched = synchronized(lock) { lockSchedule }
+                LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = nowMs(), zone = zoneId())
+                checkScheduleCatchUpNow()
+            } finally {
+                onComplete?.invoke()
+            }
         }
     }
 
-    fun onScheduledNightLockAlarm() {
-        if (isParentDevice()) return
+    fun onScheduledNightLockAlarm(onComplete: (() -> Unit)? = null) {
+        if (isParentDevice()) {
+            onComplete?.invoke()
+            return
+        }
         worker.execute {
-            if (isParentDevice()) return@execute
-            val sched = synchronized(lock) { lockSchedule }
-            if (!sched.enabled) return@execute
-            val nowMs = System.currentTimeMillis()
-            val cycleDate = sched.activeNightCycleDate(nowMs) ?: todayStr()
-            if (sched.lastTriggeredNightDate == cycleDate && synchronized(lock) { lockAllState.isLocked }) {
-                LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
-                return@execute
+            try {
+                handleScheduledNightLockNow()
+            } finally {
+                onComplete?.invoke()
             }
-            val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
-            applyLockAllInternal(mode = mode, source = "schedule", requestId = "sched-night-$cycleDate")
+        }
+    }
+
+    internal fun handleScheduledNightLockNow() {
+        if (isParentDevice()) return
+        val sched = synchronized(lock) { lockSchedule }
+        if (!sched.enabled) {
+            LockScheduleManager.cancelScheduleAlarms(app)
+            return
+        }
+        val now = nowMs()
+        val zone = zoneId()
+        // Allow up to 60s early AlarmManager delivery, but ignore stale alarms firing hours outside the window.
+        val cycleDate = sched.activeNightCycleDate(now, zone)
+            ?: sched.activeNightCycleDate(now + EARLY_ALARM_GRACE_MS, zone)
+        if (cycleDate == null) {
+            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = now, zone = zone)
+            return
+        }
+        val curState = synchronized(lock) { lockAllState }
+        val nextAnchor = if (sched.isInsideNightWindow(now, zone)) now else now + EARLY_ALARM_GRACE_MS
+        // Never overwrite an active manual parent Lock-All's source with "schedule".
+        if (curState.isLocked && curState.source != "schedule") {
             synchronized(lock) {
                 lockSchedule = lockSchedule.copy(lastTriggeredNightDate = cycleDate)
                 persistScheduleLocked()
             }
-            LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false)
-            sendDeviceOnlineBeaconAsync(force = true)
+            LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false, nowMs = nextAnchor, zone = zone)
+            return
+        }
+        val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
+        if (sched.lastTriggeredNightDate == cycleDate && curState.isLocked && curState.mode == mode) {
+            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = nextAnchor, zone = zone)
+            return
+        }
+        applyLockAllInternal(mode = mode, source = "schedule", requestId = null)
+        synchronized(lock) {
+            lockSchedule = lockSchedule.copy(lastTriggeredNightDate = cycleDate)
+            persistScheduleLocked()
+        }
+        LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false, nowMs = nextAnchor, zone = zone)
+        sendDeviceOnlineBeaconAsync(force = true)
+    }
+
+    fun onScheduledMorningUnlockAlarm(onComplete: (() -> Unit)? = null) {
+        if (isParentDevice()) {
+            onComplete?.invoke()
+            return
+        }
+        worker.execute {
+            try {
+                handleScheduledMorningUnlockNow()
+            } finally {
+                onComplete?.invoke()
+            }
         }
     }
 
-    fun onScheduledMorningUnlockAlarm() {
+    internal fun handleScheduledMorningUnlockNow() {
         if (isParentDevice()) return
-        worker.execute {
-            if (isParentDevice()) return@execute
-            val sched = synchronized(lock) { lockSchedule }
-            if (!sched.enabled) return@execute
-            val today = todayStr()
-            if (sched.lastTriggeredMorningDate == today && synchronized(lock) { !lockAllState.isLocked }) {
-                LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false)
-                return@execute
-            }
-            if (synchronized(lock) { lockAllState.isLocked }) {
-                restoreNormalInternal(source = "schedule", requestId = "sched-morning-$today")
-            }
-            synchronized(lock) {
-                lockSchedule = lockSchedule.copy(lastTriggeredMorningDate = today)
-                persistScheduleLocked()
-            }
-            LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false)
-            sendDeviceOnlineBeaconAsync(force = true)
+        val sched = synchronized(lock) { lockSchedule }
+        if (!sched.enabled) {
+            LockScheduleManager.cancelScheduleAlarms(app)
+            return
         }
+        val now = nowMs()
+        val zone = zoneId()
+        // Ignore stale morning alarms that fire firmly inside the night window (allowing up to 60s early delivery).
+        if (sched.isInsideNightWindow(now, zone) && sched.isInsideNightWindow(now + EARLY_ALARM_GRACE_MS, zone)) {
+            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = now, zone = zone)
+            return
+        }
+        val today = todayStr()
+        val curState = synchronized(lock) { lockAllState }
+        val nextAnchor = if (!sched.isInsideNightWindow(now, zone)) now else now + EARLY_ALARM_GRACE_MS
+        if (sched.lastTriggeredMorningDate == today && !curState.isLocked) {
+            LockScheduleManager.syncScheduleAlarms(app, sched, isParentDevice = false, nowMs = nextAnchor, zone = zone)
+            return
+        }
+        // Only auto-unlock schedule-initiated locks so manual parent Lock-All is never weakened.
+        if (curState.isLocked && curState.source == "schedule") {
+            restoreNormalInternal(source = "schedule", requestId = null)
+        }
+        synchronized(lock) {
+            lockSchedule = lockSchedule.copy(lastTriggeredMorningDate = today)
+            persistScheduleLocked()
+        }
+        LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false, nowMs = nextAnchor, zone = zone)
+        sendDeviceOnlineBeaconAsync(force = true)
     }
 
     fun checkScheduleCatchUpAsync() {
@@ -813,16 +896,38 @@ class AppLockController internal constructor(
         worker.execute { checkScheduleCatchUpNow() }
     }
 
-    private fun checkScheduleCatchUpNow() {
+    fun checkScheduleCatchUpIfDue() {
+        if (isParentDevice()) return
+        if (!synchronized(lock) { lockSchedule.enabled }) return
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (nowElapsed - lastScheduleCheckMs >= SCHEDULE_CHECK_INTERVAL_MS) {
+            lastScheduleCheckMs = nowElapsed
+            checkScheduleCatchUpAsync()
+        }
+    }
+
+    internal fun checkScheduleCatchUpNow() {
         if (isParentDevice()) return
         val sched = synchronized(lock) { lockSchedule }
         if (!sched.enabled) return
-        val nowMs = System.currentTimeMillis()
-        val activeCycle = sched.activeNightCycleDate(nowMs)
+        val now = nowMs()
+        val zone = zoneId()
+        val activeCycle = sched.activeNightCycleDate(now, zone)
         if (activeCycle != null) {
-            if (sched.lastTriggeredNightDate != activeCycle) {
-                val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
-                applyLockAllInternal(mode = mode, source = "schedule", requestId = "sched-night-$activeCycle")
+            val curState = synchronized(lock) { lockAllState }
+            val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
+            if (curState.isLocked && curState.source != "schedule") {
+                if (sched.lastTriggeredNightDate != activeCycle) {
+                    synchronized(lock) {
+                        lockSchedule = lockSchedule.copy(lastTriggeredNightDate = activeCycle)
+                        persistScheduleLocked()
+                    }
+                }
+            } else if (
+                sched.lastTriggeredNightDate != activeCycle ||
+                (curState.isLocked && curState.source == "schedule" && curState.mode != mode)
+            ) {
+                applyLockAllInternal(mode = mode, source = "schedule", requestId = null)
                 synchronized(lock) {
                     lockSchedule = lockSchedule.copy(lastTriggeredNightDate = activeCycle)
                     persistScheduleLocked()
@@ -831,15 +936,15 @@ class AppLockController internal constructor(
         } else {
             val today = todayStr()
             val curState = synchronized(lock) { lockAllState }
-            if (curState.isLocked && curState.source == "schedule" && sched.lastTriggeredMorningDate != today) {
-                restoreNormalInternal(source = "schedule", requestId = "sched-morning-$today")
+            if (curState.isLocked && curState.source == "schedule") {
+                restoreNormalInternal(source = "schedule", requestId = null)
                 synchronized(lock) {
                     lockSchedule = lockSchedule.copy(lastTriggeredMorningDate = today)
                     persistScheduleLocked()
                 }
             }
         }
-        LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false)
+        LockScheduleManager.syncScheduleAlarms(app, synchronized(lock) { lockSchedule }, isParentDevice = false, nowMs = now, zone = zone)
     }
 
     fun onServerConnected() {
@@ -912,6 +1017,36 @@ class AppLockController internal constructor(
     fun onForegroundApp(packageName: String): AppLockDecision? {
         currentFrontPackage = packageName
         if (isParentDevice()) return null
+        val sched = synchronized(lock) { lockSchedule }
+        if (sched.enabled) {
+            val now = nowMs()
+            val zone = zoneId()
+            val activeCycle = sched.activeNightCycleDate(now, zone)
+            val curState = synchronized(lock) { lockAllState }
+            if (
+                activeCycle != null &&
+                sched.lastTriggeredNightDate != activeCycle &&
+                (!curState.isLocked || curState.source == "schedule")
+            ) {
+                checkScheduleCatchUpAsync()
+                val mode = if (sched.nightLockMode == LockAllMode.NONE) LockAllMode.ALL else sched.nightLockMode
+                val camGallery = cameraGalleryAllowlist()
+                val exempt = isProtected(packageName) ||
+                    (mode == LockAllMode.EXCEPT_CAMERA_GALLERY && packageName in camGallery)
+                if (!exempt) {
+                    if (!vd.isServerConnected) {
+                        synchronized(lock) { overlayBlockedPackages += packageName }
+                    }
+                    val detected = installedMap()
+                    val det = detected[packageName] ?: AppLockClassifier.classify(packageName, -1)
+                    val effGroup = AppLockEvaluator.effectiveGroup(packageName, det, synchronized(lock) { policy })
+                    val ownUsed = synchronized(lock) { usageByPackage[packageName] ?: 0 }
+                    return AppLockDecision(true, "lock_all:${mode.wire}", effGroup, ownUsed, 0, false)
+                }
+            } else if (activeCycle == null && curState.isLocked && curState.source == "schedule") {
+                checkScheduleCatchUpAsync()
+            }
+        }
         val decision = evaluatePackage(packageName)
         if (!decision.locked) {
             synchronized(lock) { overlayBlockedPackages.remove(packageName) }
@@ -931,7 +1066,7 @@ class AppLockController internal constructor(
     /** Called every ~1 second by MuseLinkService to track usage, roll midnight, check schedules, and drain UID 2000 watchdog events. */
     fun tickOneSecond() {
         if (isParentDevice()) return
-        val nowMs = System.currentTimeMillis()
+        val nowMs = nowMs()
         val nowElapsed = SystemClock.elapsedRealtime()
         checkMidnightRollover()
 
@@ -957,12 +1092,7 @@ class AppLockController internal constructor(
         }
 
         // Schedule catch-up every 30s in case an OEM delayed an AlarmManager trigger.
-        if (nowElapsed - lastScheduleCheckMs >= SCHEDULE_CHECK_INTERVAL_MS) {
-            lastScheduleCheckMs = nowElapsed
-            if (synchronized(lock) { lockSchedule.enabled }) {
-                checkScheduleCatchUpAsync()
-            }
-        }
+        checkScheduleCatchUpIfDue()
 
         // Authoritative sync from Android UsageStatsManager every ~10s so limits fire even across Accessibility gaps.
         if (nowElapsed - lastUsageStatsSyncMs >= USAGE_STATS_SYNC_INTERVAL_MS) {
@@ -1219,14 +1349,20 @@ class AppLockController internal constructor(
                 )
             }
             "set_schedule" -> {
-                val enabled = params.flag("enabled")
-                val nightTime = params.string("night_lock_time")?.trim()?.takeIf { it.isNotEmpty() }
-                val morningTime = params.string("morning_unlock_time")?.trim()?.takeIf { it.isNotEmpty() }
-                if (nightTime != null && LockSchedule.parseTimeMinutes(nightTime) == null) {
-                    return@withContext LinkResult.error("invalid night_lock_time (expected HH:mm)")
+                val reqId = params.string("request_id")?.trim()?.takeIf { it.isNotEmpty() }
+                if (reqId != null && hasAppliedRequest(reqId)) {
+                    return@withContext LinkResult.ok(buildStatusJson(extra = mapOf("idempotent_replay" to JsonPrimitive(true))))
                 }
-                if (morningTime != null && LockSchedule.parseTimeMinutes(morningTime) == null) {
-                    return@withContext LinkResult.error("invalid morning_unlock_time (expected HH:mm)")
+                val enabled = params.flag("enabled")
+                val nightTimeRaw = params.string("night_lock_time")?.trim()?.takeIf { it.isNotEmpty() }
+                val morningTimeRaw = params.string("morning_unlock_time")?.trim()?.takeIf { it.isNotEmpty() }
+                val nightMin = nightTimeRaw?.let {
+                    LockSchedule.parseTimeMinutes(it)
+                        ?: return@withContext LinkResult.error("invalid night_lock_time (expected HH:mm)")
+                }
+                val morningMin = morningTimeRaw?.let {
+                    LockSchedule.parseTimeMinutes(it)
+                        ?: return@withContext LinkResult.error("invalid morning_unlock_time (expected HH:mm)")
                 }
                 val rawMode = params.string("mode")
                 val parsedMode = if (rawMode != null) {
@@ -1236,19 +1372,43 @@ class AppLockController internal constructor(
                 val daysStr = params.string("days")
                 val parsedDays = daysStr?.split(',')?.mapNotNull { it.trim().toIntOrNull()?.takeIf { d -> d in 1..7 } }?.toSet()
                     ?.takeIf { it.isNotEmpty() }
+                val cur = synchronized(lock) { lockSchedule }
+                val effNight = nightMin?.let(LockSchedule::formatTimeMinutes) ?: cur.nightLockTime
+                val effMorning = morningMin?.let(LockSchedule::formatTimeMinutes) ?: cur.morningUnlockTime
+                if (LockSchedule.normalizeWindow(effNight, effMorning) == null) {
+                    return@withContext LinkResult.error("night_lock_time and morning_unlock_time must be different")
+                }
                 val updated = synchronized(lock) {
-                    lockSchedule = lockSchedule.copy(
-                        enabled = enabled ?: lockSchedule.enabled,
-                        nightLockTime = nightTime ?: lockSchedule.nightLockTime,
-                        morningUnlockTime = morningTime ?: lockSchedule.morningUnlockTime,
-                        nightLockMode = parsedMode ?: lockSchedule.nightLockMode,
-                        daysOfWeek = parsedDays ?: lockSchedule.daysOfWeek,
+                    val prev = lockSchedule
+                    val nextEnabled = enabled ?: prev.enabled
+                    val nextMode = parsedMode ?: prev.nightLockMode
+                    val nextDays = parsedDays ?: prev.daysOfWeek
+                    val configChanged = nextEnabled != prev.enabled ||
+                        effNight != prev.nightLockTime ||
+                        effMorning != prev.morningUnlockTime ||
+                        nextMode != prev.nightLockMode ||
+                        nextDays != prev.daysOfWeek
+                    lockSchedule = prev.copy(
+                        enabled = nextEnabled,
+                        nightLockTime = effNight,
+                        morningUnlockTime = effMorning,
+                        nightLockMode = nextMode,
+                        daysOfWeek = nextDays,
+                        lastTriggeredNightDate = if (configChanged) null else prev.lastTriggeredNightDate,
+                        lastTriggeredMorningDate = if (configChanged) null else prev.lastTriggeredMorningDate,
                     )
+                    reqId?.let(::recordAppliedRequestLocked)
                     persistScheduleLocked()
                     lockSchedule
                 }
-                LockScheduleManager.syncScheduleAlarms(app, updated, isParentDevice = false)
-                if (updated.enabled) checkScheduleCatchUpNow()
+                LockScheduleManager.syncScheduleAlarms(app, updated, isParentDevice = false, nowMs = nowMs(), zone = zoneId())
+                if (updated.enabled) {
+                    checkScheduleCatchUpNow()
+                } else if (synchronized(lock) { lockAllState.isLocked && lockAllState.source == "schedule" }) {
+                    // Release an active schedule-initiated night lock when the schedule is turned off;
+                    // never weaken a manual parent Lock-All.
+                    restoreNormalInternal(source = "schedule", requestId = null)
+                }
                 LinkResult.ok(buildStatusJson())
             }
             "block" -> {
@@ -2076,6 +2236,9 @@ class AppLockController internal constructor(
         }
 
         checkMidnightRollover()
+        if (synchronized(lock) { lockSchedule.enabled }) {
+            checkScheduleCatchUpNow()
+        }
         syncUsageFromSystem(force = true)
         val desiredLocked = computeAllLockedPackages()
         val enforcementOff = synchronized(lock) { !policy.enabled && !lockAllState.isLocked }
@@ -2485,7 +2648,11 @@ class AppLockController internal constructor(
         persistSuspensionStateLocked()
     }
 
-    private fun todayStr(): String = LocalDate.now().toString()
+    private fun nowMs(): Long = nowMsProvider()
+
+    private fun zoneId(): ZoneId = zoneIdProvider()
+
+    private fun todayStr(): String = Instant.ofEpochMilli(nowMs()).atZone(zoneId()).toLocalDate().toString()
 
     companion object {
         private const val OWNER_MAINTENANCE_MS = 120_000L
@@ -2496,6 +2663,7 @@ class AppLockController internal constructor(
         private const val A11Y_REBIND_COOLDOWN_MS = 30_000L
         private const val USAGE_STATS_SYNC_INTERVAL_MS = 10_000L
         private const val SCHEDULE_CHECK_INTERVAL_MS = 30_000L
+        private const val EARLY_ALARM_GRACE_MS = 60_000L
         private const val CLOCK_TAMPER_THRESHOLD_MS = 120_000L
         private const val ONLINE_BEACON_MIN_MS = 45_000L
         private const val ONLINE_BEACON_PERIODIC_MS = 10L * 60_000L

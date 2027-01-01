@@ -24,6 +24,7 @@ class PilotAccessibilityService : AccessibilityService() {
         override fun run() {
             if (current !== this@PilotAccessibilityService) return
             ensureLinkRunning()
+            museDive.appLock.checkScheduleCatchUpIfDue()
             watchdogHandler.postDelayed(this, PERIODIC_WATCHDOG_MS)
         }
     }

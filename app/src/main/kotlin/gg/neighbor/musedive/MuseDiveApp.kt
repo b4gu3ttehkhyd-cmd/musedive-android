@@ -35,8 +35,11 @@ class MuseDiveApp : Application() {
             }
         }
         virtualDisplay.onServerLost = { appLock.onServerLost(it) }
-        if (!prefs.parentMode.value && appLock.isEnabled()) {
+        if (!appLock.isParentDevice() && (appLock.isEnabled() || appLock.currentLockSchedule().enabled)) {
             virtualDisplay.ensureShellService()
+        }
+        if (!appLock.isParentDevice() && appLock.currentLockSchedule().enabled) {
+            appLock.checkScheduleCatchUpAsync()
         }
     }
 }
