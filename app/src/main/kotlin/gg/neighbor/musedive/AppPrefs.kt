@@ -52,7 +52,9 @@ class AppPrefs(context: Context) {
     }
 
     fun loadAppLockPolicyJson(): String? = prefs.getString(APP_LOCK_POLICY, null)
-    fun saveAppLockPolicyJson(json: String) = prefs.edit().putString(APP_LOCK_POLICY, json).apply()
+    fun saveAppLockPolicyJson(json: String) {
+        prefs.edit().putString(APP_LOCK_POLICY, json).commit()
+    }
 
     fun loadAppLockUsageDate(): String? = prefs.getString(APP_LOCK_USAGE_DATE, null)
     fun loadAppLockUsageJson(): String? = prefs.getString(APP_LOCK_USAGE_JSON, null)
@@ -63,10 +65,14 @@ class AppPrefs(context: Context) {
     fun saveAppLockUsageBaselineJson(json: String) = prefs.edit().putString(APP_LOCK_USAGE_BASELINE_JSON, json).apply()
 
     fun loadSuspendedPackages(): Set<String> = prefs.getStringSet(APP_LOCK_SUSPENDED, emptySet()).orEmpty().toSet()
-    fun saveSuspendedPackages(packages: Set<String>) = prefs.edit().putStringSet(APP_LOCK_SUSPENDED, packages).apply()
+    fun saveSuspendedPackages(packages: Set<String>) {
+        prefs.edit().putStringSet(APP_LOCK_SUSPENDED, packages.toSet()).commit()
+    }
 
     fun loadPendingUnsuspend(): Set<String> = prefs.getStringSet(APP_LOCK_PENDING_UNSUSPEND, emptySet()).orEmpty().toSet()
-    fun savePendingUnsuspend(packages: Set<String>) = prefs.edit().putStringSet(APP_LOCK_PENDING_UNSUSPEND, packages).apply()
+    fun savePendingUnsuspend(packages: Set<String>) {
+        prefs.edit().putStringSet(APP_LOCK_PENDING_UNSUSPEND, packages.toSet()).commit()
+    }
 
     private val _parentMode = MutableStateFlow(prefs.getBoolean(PARENT_MODE, false))
     /** Owner's Parent Mode: remotely monitor and control the child's MuseDive through Tofu/Muse. */
@@ -148,7 +154,9 @@ class AppPrefs(context: Context) {
     fun savePendingPushAlertsJson(json: String) = prefs.edit().putString(PENDING_PUSH_ALERTS, json).apply()
 
     fun loadLockAllStateJson(): String? = prefs.getString(APP_LOCK_LOCK_ALL_JSON, null)
-    fun saveLockAllStateJson(json: String) = prefs.edit().putString(APP_LOCK_LOCK_ALL_JSON, json).apply()
+    fun saveLockAllStateJson(json: String) {
+        prefs.edit().putString(APP_LOCK_LOCK_ALL_JSON, json).commit()
+    }
 
     fun loadLockScheduleJson(): String? = prefs.getString(APP_LOCK_SCHEDULE_JSON, null)
     fun saveLockScheduleJson(json: String) = prefs.edit().putString(APP_LOCK_SCHEDULE_JSON, json).apply()

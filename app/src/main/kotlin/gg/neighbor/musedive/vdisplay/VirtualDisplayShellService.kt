@@ -9,6 +9,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
@@ -26,6 +27,7 @@ import android.view.InputEvent
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import gg.neighbor.musedive.core.command.LockAllRestore
 import java.io.ByteArrayOutputStream
 import kotlin.system.exitProcess
 
@@ -34,29 +36,47 @@ import kotlin.system.exitProcess
  * virtual display, launch apps onto it, capture its frames, and inject display-scoped touch/key input.
  */
 class VirtualDisplayShellService : IVirtualDisplayService.Stub {
+    internal interface ShellOps {
+        fun runCmd(vararg args: String): Boolean
+        fun runCmdOutput(vararg args: String): String
+        fun queryPackageSuspended(packageName: String): Boolean?
+        val trackedFilePath: String
+    }
+
     private val injectedContext: Context?
     private val embeddedMode: Boolean
+    private val shellOps: ShellOps?
 
     constructor() : super() {
         injectedContext = null
         embeddedMode = false
+        shellOps = null
     }
 
     constructor(context: Context) : super() {
         injectedContext = context
         embeddedMode = false
+        shellOps = null
     }
 
     constructor(embedded: Boolean) : super() {
         injectedContext = null
         embeddedMode = embedded
+        shellOps = null
         if (embedded) {
             ensureWatchdogThreadLockedOrAsync()
         }
     }
 
+    internal constructor(shellOps: ShellOps) : super() {
+        injectedContext = null
+        embeddedMode = false
+        this.shellOps = shellOps
+    }
+
     private val displayLock = Any()
     private val imageLock = Any()
+    private val suspendOpLock = Any()
     private val watchdogLock = Any()
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -71,7 +91,7 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     @Volatile private var watchdogAppPackage: String = DEFAULT_APP_PACKAGE
     @Volatile private var watchdogA11yComponent: String = ""
     @Volatile private var watchdogServiceComponent: String = ""
-    @Volatile private var watchdogLockedPackages: List<String> = emptyList()
+    @Volatile private var watchdogLockedSet: Set<String> = emptySet()
     private var watchdogThread: Thread? = null
     private val watchdogEvents = ArrayDeque<String>()
     private val suspendedByUs = linkedSetOf<String>()
@@ -447,56 +467,75 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         }
     }
 
-    override fun setPackageSuspended(packageName: String?, suspended: Boolean): Boolean {
+    override fun setPackageSuspended(packageName: String?, suspended: Boolean): Boolean = synchronized(suspendOpLock) {
+        setPackageSuspendedLocked(packageName, suspended)
+    }
+
+    private fun setPackageSuspendedLocked(packageName: String?, suspended: Boolean): Boolean {
         val pkg = packageName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         if (suspended && (pkg == watchdogAppPackage || pkg in PROTECTED_PACKAGES)) {
             lastErr = "protected_package:$pkg"
             return false
         }
-        val cmd = if (suspended) "suspend" else "unsuspend"
-        val ok = runCmd("cmd", "package", cmd, "--user", "0", pkg) || runCmd("pm", cmd, pkg)
+        if (!suspended) {
+            removeFromWatchdogLocked(setOf(pkg))
+            val verifiedUnsuspended = unsuspendSingleVerified(pkg)
+            if (!verifiedUnsuspended) {
+                lastErr = "unsuspend_still_suspended:$pkg"
+                return false
+            }
+            synchronized(watchdogLock) {
+                loadTrackedSuspendedLocked()
+                suspendedByUs.remove(pkg)
+                saveTrackedSuspendedLocked()
+            }
+            return true
+        }
+        val ok = suspendSingleVerified(pkg)
         if (!ok) {
-            lastErr = "${cmd}_failed:$pkg"
+            lastErr = "suspend_failed:$pkg"
             return false
         }
         synchronized(watchdogLock) {
             loadTrackedSuspendedLocked()
-            if (suspended) suspendedByUs += pkg else suspendedByUs.remove(pkg)
+            suspendedByUs += pkg
             saveTrackedSuspendedLocked()
         }
-        if (suspended) {
-            runCmd("am", "force-stop", pkg)
-            ensureWatchdogThreadLockedOrAsync()
-        }
+        runCmd("am", "force-stop", pkg)
+        ensureWatchdogThreadLockedOrAsync()
         return true
     }
 
-    override fun unsuspendAll(knownPackages: Array<String>?): Int {
+    override fun unsuspendAll(knownPackages: Array<String>?): Int = synchronized(suspendOpLock) {
         val targets = linkedSetOf<String>()
         synchronized(watchdogLock) {
             loadTrackedSuspendedLocked()
             targets += suspendedByUs
-            targets += watchdogLockedPackages
+            targets += watchdogLockedSet
         }
         knownPackages?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }?.let { targets += it }
-        var unsuspendedCount = 0
+        if (targets.isEmpty()) return 0
+
+        removeFromWatchdogLocked(targets)
         val cleared = linkedSetOf<String>()
-        for (pkg in targets) {
-            val ok = runCmd("cmd", "package", "unsuspend", "--user", "0", pkg) || runCmd("pm", "unsuspend", pkg)
-            if (ok) {
-                unsuspendedCount++
-                cleared += pkg
+        for (chunk in targets.chunked(BATCH_CHUNK_SIZE)) {
+            runCmd(*buildList {
+                add("cmd"); add("package"); add("unsuspend"); add("--user"); add("0"); addAll(chunk)
+            }.toTypedArray())
+            for (pkg in chunk) {
+                val unsuspended = !isPackageSuspended(pkg) || unsuspendSingleVerified(pkg)
+                if (unsuspended) cleared += pkg
             }
         }
         synchronized(watchdogLock) {
+            loadTrackedSuspendedLocked()
             suspendedByUs.removeAll(cleared)
-            watchdogLockedPackages = watchdogLockedPackages.filterNot { it in cleared }
             saveTrackedSuspendedLocked()
         }
-        return unsuspendedCount
+        cleared.size
     }
 
-    override fun suspendPackagesBatch(packages: Array<String>?): Array<String> {
+    override fun suspendPackagesBatch(packages: Array<String>?): Array<String> = synchronized(suspendOpLock) {
         val deduped = linkedSetOf<String>()
         val failed = linkedSetOf<String>()
         packages?.forEach { raw ->
@@ -512,16 +551,16 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
 
         val succeeded = linkedSetOf<String>()
         for (chunk in deduped.chunked(BATCH_CHUNK_SIZE)) {
-            val batchOk = runCmd(*buildList {
+            runCmd(*buildList {
                 add("cmd"); add("package"); add("suspend"); add("--user"); add("0"); addAll(chunk)
             }.toTypedArray())
-            if (batchOk) {
-                succeeded += chunk
-            } else {
-                // Retry individually only for chunks that failed so blocked/failed counts remain exact.
-                for (pkg in chunk) {
-                    val ok = runCmd("cmd", "package", "suspend", "--user", "0", pkg) || runCmd("pm", "suspend", pkg)
-                    if (ok) succeeded += pkg else failed += pkg
+            for (pkg in chunk) {
+                if (isPackageSuspended(pkg)) {
+                    succeeded += pkg
+                } else if (suspendSingleVerified(pkg)) {
+                    succeeded += pkg
+                } else {
+                    failed += pkg
                 }
             }
         }
@@ -541,24 +580,30 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             }
             ensureWatchdogThreadLockedOrAsync()
         }
-        return failed.toTypedArray()
+        failed.toTypedArray()
     }
 
-    override fun unsuspendPackagesBatch(packages: Array<String>?): Array<String> {
+    override fun unsuspendPackagesBatch(packages: Array<String>?): Array<String> = synchronized(suspendOpLock) {
         val deduped = packages?.map(String::trim)?.filter(String::isNotEmpty)?.distinct().orEmpty()
         if (deduped.isEmpty()) return emptyArray()
+
+        // Immediately drop targets from the watchdog set before unsuspending so the watchdog cannot re-suspend them.
+        removeFromWatchdogLocked(deduped.toSet())
+
         val succeeded = linkedSetOf<String>()
         val failed = linkedSetOf<String>()
         for (chunk in deduped.chunked(BATCH_CHUNK_SIZE)) {
-            val batchOk = runCmd(*buildList {
+            // Note: AOSP `cmd package unsuspend` exits 0 even on partial/total failure, so we ALWAYS verify per package.
+            runCmd(*buildList {
                 add("cmd"); add("package"); add("unsuspend"); add("--user"); add("0"); addAll(chunk)
             }.toTypedArray())
-            if (batchOk) {
-                succeeded += chunk
-            } else {
-                for (pkg in chunk) {
-                    val ok = runCmd("cmd", "package", "unsuspend", "--user", "0", pkg) || runCmd("pm", "unsuspend", pkg)
-                    if (ok) succeeded += pkg else failed += pkg
+            for (pkg in chunk) {
+                if (!isPackageSuspended(pkg)) {
+                    succeeded += pkg
+                } else if (unsuspendSingleVerified(pkg)) {
+                    succeeded += pkg
+                } else {
+                    failed += pkg
                 }
             }
         }
@@ -569,7 +614,39 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
                 saveTrackedSuspendedLocked()
             }
         }
-        return failed.toTypedArray()
+        if (failed.isNotEmpty()) {
+            lastErr = "unsuspend_batch_failed:${failed.take(5).joinToString(",")}"
+        }
+        failed.toTypedArray()
+    }
+
+    private fun unsuspendSingleVerified(pkg: String): Boolean {
+        runCmd("cmd", "package", "unsuspend", "--user", "0", pkg)
+        if (!isPackageSuspended(pkg)) return true
+        runCmd("pm", "unsuspend", "--user", "0", pkg)
+        if (!isPackageSuspended(pkg)) return true
+        runCmd("pm", "unsuspend", pkg)
+        return !isPackageSuspended(pkg)
+    }
+
+    private fun suspendSingleVerified(pkg: String): Boolean {
+        val cmdOk = runCmd("cmd", "package", "suspend", "--user", "0", pkg)
+        if (isPackageSuspended(pkg)) return true
+        val pmUserOk = runCmd("pm", "suspend", "--user", "0", pkg)
+        if (isPackageSuspended(pkg)) return true
+        val pmOk = runCmd("pm", "suspend", pkg)
+        if (isPackageSuspended(pkg)) return true
+        // Only trust command exit code if we failed to query suspension state (no shellOps & pre-Q empty dumpsys).
+        return (cmdOk || pmUserOk || pmOk) && isPackageSuspended(pkg)
+    }
+
+    private fun removeFromWatchdogLocked(packages: Set<String>) {
+        if (packages.isEmpty()) return
+        synchronized(watchdogLock) {
+            if (watchdogLockedSet.isNotEmpty()) {
+                watchdogLockedSet = watchdogLockedSet - packages
+            }
+        }
     }
 
     override fun listThirdPartyPackages(): Array<String> {
@@ -585,15 +662,38 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             .toTypedArray()
     }
 
+    override fun listTrackedSuspendedPackages(): Array<String> = synchronized(watchdogLock) {
+        loadTrackedSuspendedLocked()
+        suspendedByUs.toTypedArray()
+    }
+
+    override fun filterSuspendedPackages(packages: Array<String>?): Array<String> {
+        val deduped = packages?.map(String::trim)?.filter(String::isNotEmpty)?.distinct().orEmpty()
+        if (deduped.isEmpty()) return emptyArray()
+        val suspended = linkedSetOf<String>()
+        for (pkg in deduped) {
+            if (isPackageSuspended(pkg)) suspended += pkg
+        }
+        return suspended.toTypedArray()
+    }
+
     override fun isPackageSuspended(packageName: String?): Boolean {
         val pkg = packageName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        shellOps?.queryPackageSuspended(pkg)?.let { return it }
+        if (shellOps == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val pm = resolveShellContext()?.packageManager
-            val direct = runCatching { pm?.isPackageSuspended(pkg) }.getOrNull()
-            if (direct != null) return direct
+            if (pm != null) {
+                try {
+                    return pm.isPackageSuspended(pkg)
+                } catch (_: PackageManager.NameNotFoundException) {
+                    return false
+                } catch (_: Throwable) {
+                    // Fall through to dumpsys package check.
+                }
+            }
         }
         val dump = runCmdOutput("dumpsys", "package", pkg)
-        return dump.contains("suspended=true", ignoreCase = true)
+        return LockAllRestore.isPackageSuspendedInDumpsys(dump, userId = 0)
     }
 
     override fun forceStopPackage(packageName: String?): Boolean {
@@ -615,7 +715,7 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             if (cleanPkg.isNotEmpty()) watchdogAppPackage = cleanPkg
             watchdogA11yComponent = a11yComponent?.trim().orEmpty()
             watchdogServiceComponent = serviceComponent?.trim().orEmpty()
-            watchdogLockedPackages = lockedPackages?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.orEmpty()
+            watchdogLockedSet = lockedPackages?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }?.toSet().orEmpty()
             loadTrackedSuspendedLocked()
             if (active && watchdogAppPackage.isNotEmpty()) {
                 runCmd("appops", "set", watchdogAppPackage, "GET_USAGE_STATS", "allow")
@@ -674,6 +774,7 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     }
 
     private fun startWatchdogThreadLocked() {
+        if (shellOps != null) return
         if (watchdogThread == null || watchdogThread?.isAlive != true) {
             watchdogThread = Thread(::runWatchdogLoop, "musedive-uid2000-watchdog").apply {
                 isDaemon = true
@@ -682,11 +783,13 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         }
     }
 
+    private fun trackedFile(): java.io.File = java.io.File(shellOps?.trackedFilePath ?: SUSPENDED_TRACK_FILE)
+
     private fun loadTrackedSuspendedLocked() {
         if (trackedLoaded) return
         trackedLoaded = true
         runCatching {
-            val file = java.io.File(SUSPENDED_TRACK_FILE)
+            val file = trackedFile()
             if (file.exists()) {
                 file.readLines()
                     .map(String::trim)
@@ -698,7 +801,7 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
 
     private fun saveTrackedSuspendedLocked() {
         runCatching {
-            val file = java.io.File(SUSPENDED_TRACK_FILE)
+            val file = trackedFile()
             if (suspendedByUs.isEmpty()) {
                 if (file.exists()) file.delete()
             } else {
@@ -711,6 +814,26 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
         if (watchdogEvents.lastOrNull() == code) return@synchronized
         if (watchdogEvents.size >= 32) watchdogEvents.removeFirst()
         watchdogEvents.addLast(code)
+    }
+
+    internal fun reassertLockedPackagesPass(snapshot: Set<String> = watchdogLockedSet) {
+        val appPkg = watchdogAppPackage.ifBlank { DEFAULT_APP_PACKAGE }
+        for (pkg in snapshot) {
+            if (!watchdogActive) break
+            if (pkg == appPkg || pkg in PROTECTED_PACKAGES) continue
+            val reasserted = synchronized(suspendOpLock) {
+                if (!watchdogActive || pkg !in watchdogLockedSet) {
+                    false
+                } else if (!isPackageSuspended(pkg)) {
+                    setPackageSuspendedLocked(pkg, true)
+                } else {
+                    false
+                }
+            }
+            if (reasserted) {
+                queueWatchdogEvent("suspend_reasserted:$pkg")
+            }
+        }
     }
 
     private fun runWatchdogLoop() {
@@ -743,7 +866,6 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             if (!watchdogActive) continue
             val a11yComp = watchdogA11yComponent
             val svcComp = watchdogServiceComponent
-            val locked = watchdogLockedPackages
 
             // 1. Re-assert Accessibility service if turned off OR if HarmonyOS left it enabled in Settings but unbound.
             if (a11yComp.isNotEmpty()) {
@@ -795,33 +917,32 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             }
 
             // 4. Re-assert pm suspend for locked packages if anything unsuspended them externally.
+            val locked = watchdogLockedSet
             if (locked.isNotEmpty() && tick % 2 == 0) {
-                for (pkg in locked) {
-                    if (!watchdogActive) break
-                    if (pkg == appPkg || pkg in PROTECTED_PACKAGES) continue
-                    if (!isPackageSuspended(pkg)) {
-                        if (setPackageSuspended(pkg, true)) {
-                            queueWatchdogEvent("suspend_reasserted:$pkg")
-                        }
-                    }
-                }
+                reassertLockedPackagesPass(locked)
             }
             tick++
         }
     }
 
-    private fun runCmd(vararg args: String): Boolean = runCatching {
-        val proc = ProcessBuilder(*args).redirectErrorStream(true).start()
-        proc.inputStream.bufferedReader().readText()
-        proc.waitFor() == 0
-    }.getOrDefault(false)
+    private fun runCmd(vararg args: String): Boolean {
+        shellOps?.let { return it.runCmd(*args) }
+        return runCatching {
+            val proc = ProcessBuilder(*args).redirectErrorStream(true).start()
+            proc.inputStream.bufferedReader().readText()
+            proc.waitFor() == 0
+        }.getOrDefault(false)
+    }
 
-    private fun runCmdOutput(vararg args: String): String = runCatching {
-        val proc = ProcessBuilder(*args).redirectErrorStream(true).start()
-        val out = proc.inputStream.bufferedReader().readText()
-        proc.waitFor()
-        out
-    }.getOrDefault("")
+    private fun runCmdOutput(vararg args: String): String {
+        shellOps?.let { return it.runCmdOutput(*args) }
+        return runCatching {
+            val proc = ProcessBuilder(*args).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            proc.waitFor()
+            out
+        }.getOrDefault("")
+    }
 
     private companion object {
         const val DISPLAY_NAME = "MuseDiveVirtual"

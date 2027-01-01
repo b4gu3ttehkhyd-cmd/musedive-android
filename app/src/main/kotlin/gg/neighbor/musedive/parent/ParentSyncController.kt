@@ -455,11 +455,27 @@ class ParentSyncController(context: Context) : ParentSyncActions {
                     val delivered = runRelayOnce(next.id, prompt, label = "Delivering: ${next.label}…", parseAsFrame = false)
                     val afterMs = System.currentTimeMillis()
                     if (delivered) {
-                        val summary = buildAppliedSummary(next.kind)
-                        synchronized(queueLock) {
-                            val updated = OfflineCommandQueue.markApplied(_pendingCommands.value, next.id, summary)
-                            _pendingCommands.value = updated
-                            persistQueueLocked(updated)
+                        val restoreFailedMsg = restoreFailureMessageIfAny(next.kind)
+                        if (restoreFailedMsg != null) {
+                            _error.value = restoreFailedMsg
+                            synchronized(queueLock) {
+                                val updated = OfflineCommandQueue.markRetryOrFail(
+                                    _pendingCommands.value,
+                                    next.id,
+                                    restoreFailedMsg,
+                                    afterMs,
+                                    terminal = true,
+                                )
+                                _pendingCommands.value = updated
+                                persistQueueLocked(updated)
+                            }
+                        } else {
+                            val summary = buildAppliedSummary(next.kind)
+                            synchronized(queueLock) {
+                                val updated = OfflineCommandQueue.markApplied(_pendingCommands.value, next.id, summary)
+                                _pendingCommands.value = updated
+                                persistQueueLocked(updated)
+                            }
                         }
                     } else {
                         val reason = _error.value ?: "Child offline — queued until reconnect"
@@ -480,6 +496,18 @@ class ParentSyncController(context: Context) : ParentSyncActions {
             } finally {
                 flushingQueue.set(false)
             }
+        }
+    }
+
+    private fun restoreFailureMessageIfAny(kind: CommandKind): String? {
+        if (kind != CommandKind.RESTORE_NORMAL && kind != CommandKind.MORNING_UNLOCK) return null
+        val la = _snapshot.value?.lockAll ?: return null
+        if (la.lastRestoreFailedCount <= 0) return null
+        val sample = la.lastRestoreFailedPackages.take(5).joinToString(", ")
+        return if (sample.isNotEmpty()) {
+            "Restore incomplete: ${la.lastRestoreFailedCount} app(s) still suspended ($sample)"
+        } else {
+            "Restore incomplete: ${la.lastRestoreFailedCount} app(s) still suspended"
         }
     }
 

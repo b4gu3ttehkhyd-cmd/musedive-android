@@ -367,30 +367,116 @@ class VirtualDisplayController(context: Context) {
     }
 
     /**
-     * Unsuspends [packages] in one batch pass via UID 2000, returning failed package names.
-     * Falls back to per-package unsuspension if talking to an older running embedded server.
+     * Unsuspends [packages] in one batch pass via UID 2000, verifies per-package OS state,
+     * and returns every package that could not be confirmed unsuspended.
+     * Falls back to per-package unsuspension and verification if talking to an older running embedded server.
      */
     fun unsuspendPackagesBatch(packages: Collection<String>): Set<String> {
         val arr = packages.map(String::trim).filter(String::isNotEmpty).distinct().toTypedArray()
         if (arr.isEmpty()) return emptySet()
-        val stub = remote ?: EmbeddedServerProvider.service()?.also {
-            remote = it
-            usingEmbedded = true
-            _embeddedRunning.value = true
-        } ?: return arr.toSet()
-        val failed = runCatching { stub.unsuspendPackagesBatch(arr) }.getOrNull()
-        if (failed != null) return failed.toSet()
-        val fallbackFailed = linkedSetOf<String>()
-        for (pkg in arr) {
-            if (!runCatching { stub.setPackageSuspended(pkg, false) }.getOrDefault(false)) {
-                fallbackFailed += pkg
+        val stub = resolveShellStub() ?: return arr.toSet()
+
+        val failed = linkedSetOf<String>()
+        val batchResult = try {
+            stub.unsuspendPackagesBatch(arr)
+        } catch (_: RemoteException) {
+            if (!isBinderAlive(stub)) {
+                handleRemoteLost()
+                return arr.toSet()
+            }
+            null
+        } catch (_: SecurityException) {
+            handleRemoteLost()
+            return arr.toSet()
+        } catch (_: Throwable) {
+            null
+        }
+
+        if (batchResult != null) {
+            failed += batchResult
+        } else {
+            for (pkg in arr) {
+                val ok = try {
+                    stub.setPackageSuspended(pkg, false)
+                } catch (_: RemoteException) {
+                    if (!isBinderAlive(stub)) {
+                        handleRemoteLost()
+                        failed += arr.filter { it !in failed }
+                        return failed
+                    }
+                    false
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!ok) failed += pkg
             }
         }
-        return fallbackFailed
+
+        // Verify per-package suspension state even if talking to an older un-restarted embedded server.
+        val toVerify = arr.filter { it !in failed }
+        if (toVerify.isNotEmpty()) {
+            val stillSuspended = filterSuspendedWithStub(stub, toVerify)
+                ?: run {
+                    // Binder died during verification; treat unverified packages as failed so nothing is silently hidden.
+                    failed += toVerify
+                    return failed
+                }
+            for (pkg in stillSuspended) {
+                val retryOk = try {
+                    stub.setPackageSuspended(pkg, false)
+                } catch (_: RemoteException) {
+                    if (!isBinderAlive(stub)) {
+                        handleRemoteLost()
+                        failed += stillSuspended
+                        return failed
+                    }
+                    false
+                } catch (_: Throwable) {
+                    false
+                }
+                val stillAfterRetry = try {
+                    stub.isPackageSuspended(pkg)
+                } catch (_: RemoteException) {
+                    if (!isBinderAlive(stub)) {
+                        handleRemoteLost()
+                        failed += pkg
+                        return failed
+                    }
+                    true
+                } catch (_: Throwable) {
+                    true
+                }
+                if (!retryOk || stillAfterRetry) {
+                    failed += pkg
+                }
+            }
+        }
+        return failed
     }
 
     fun listThirdPartyPackages(): List<String> = callShellRemote(emptyList()) {
         runCatching { it.listThirdPartyPackages()?.toList().orEmpty() }.getOrDefault(emptyList())
+    }
+
+    /** Returns the persistent UID 2000 list of packages suspended by MuseDive (`/data/local/tmp/musedive_suspended.txt`). */
+    fun listTrackedSuspendedPackages(): List<String> {
+        val stub = resolveShellStub() ?: return emptyList()
+        return try {
+            stub.listTrackedSuspendedPackages()?.toList().orEmpty()
+        } catch (_: RemoteException) {
+            if (!isBinderAlive(stub)) handleRemoteLost()
+            emptyList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    /** Returns the subset of [packages] currently suspended according to Android OS (`isPackageSuspended`). */
+    fun filterSuspendedPackages(packages: Collection<String>): Set<String> {
+        val distinct = packages.map(String::trim).filter(String::isNotEmpty).distinct()
+        if (distinct.isEmpty()) return emptySet()
+        val stub = resolveShellStub() ?: return emptySet()
+        return filterSuspendedWithStub(stub, distinct) ?: emptySet()
     }
 
     fun isPackageSuspended(packageName: String): Boolean = callShellRemote(false) {
@@ -399,6 +485,50 @@ class VirtualDisplayController(context: Context) {
 
     fun forceStopPackage(packageName: String): Boolean = callShellRemote(false) {
         it.forceStopPackage(packageName)
+    }
+
+    private fun resolveShellStub(): IVirtualDisplayService? =
+        remote ?: EmbeddedServerProvider.service()?.also {
+            remote = it
+            usingEmbedded = true
+            _embeddedRunning.value = true
+        }
+
+    private fun isBinderAlive(stub: IVirtualDisplayService): Boolean =
+        runCatching { stub.asBinder()?.isBinderAlive != false }.getOrDefault(false)
+
+    /** Returns null only if the remote binder died; otherwise returns the subset still suspended. */
+    private fun filterSuspendedWithStub(stub: IVirtualDisplayService, packages: List<String>): Set<String>? {
+        if (packages.isEmpty()) return emptySet()
+        val bulk = try {
+            stub.filterSuspendedPackages(packages.toTypedArray())
+        } catch (_: RemoteException) {
+            if (!isBinderAlive(stub)) {
+                handleRemoteLost()
+                return null
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+        if (bulk != null) return bulk.toSet()
+
+        val result = linkedSetOf<String>()
+        for (pkg in packages) {
+            val suspended = try {
+                stub.isPackageSuspended(pkg)
+            } catch (_: RemoteException) {
+                if (!isBinderAlive(stub)) {
+                    handleRemoteLost()
+                    return null
+                }
+                false
+            } catch (_: Throwable) {
+                false
+            }
+            if (suspended) result += pkg
+        }
+        return result
     }
 
     fun configureWatchdog(

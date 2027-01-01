@@ -47,6 +47,8 @@ data class LockAllState(
     val lastRestoreAtMs: Long = 0L,
     val lastRestoreRestoredCount: Int = 0,
     val lastRestoreFailedCount: Int = 0,
+    val lastRestoreFailedPackages: List<String> = emptyList(),
+    val suspendedPackages: List<String> = emptyList(),
 ) {
     val isLocked: Boolean get() = active && mode != LockAllMode.NONE
 }

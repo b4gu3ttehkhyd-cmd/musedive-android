@@ -152,12 +152,105 @@ class LockAllTest {
             source = "schedule",
             requestId = "req-99",
             snapshot = LockAllPolicySnapshot(true, 60, 45, AppLockPolicy.defaultRules(), 54_000L),
+            lastRestoreAtMs = 60_000L,
+            lastRestoreRestoredCount = 40,
+            lastRestoreFailedCount = 2,
+            lastRestoreFailedPackages = listOf("com.example.stuck1", "com.example.stuck2"),
+            suspendedPackages = listOf("com.whatsapp", "com.supercell.clashroyale"),
         )
         val decodedState = LockAllJson.decodeLockAllState(LockAllJson.encodeLockAllState(state, includeSnapshot = true))
         assertEquals(state, decodedState)
         assertNotNull(decodedState.snapshot)
 
+        val compactDecoded = LockAllJson.decodeLockAllState(LockAllJson.encodeLockAllState(state, includeSnapshot = false))
+        assertEquals(listOf("com.example.stuck1", "com.example.stuck2"), compactDecoded.lastRestoreFailedPackages)
+        assertEquals(2, compactDecoded.lastRestoreFailedCount)
+        assertEquals(emptyList(), compactDecoded.suspendedPackages)
+
         val sched = LockSchedule(enabled = true, nightLockTime = "23:30", morningUnlockTime = "06:00", nightLockMode = LockAllMode.EXCEPT_CAMERA_GALLERY)
         assertEquals(sched, LockAllJson.decodeSchedule(LockAllJson.encodeSchedule(sched)))
+    }
+
+    @Test
+    fun restoreUnsuspendTargetsIncludesTrackedServerAndOsSuspendedMinusDesiredAndStores() {
+        val targets = LockAllRestore.selectRestoreUnsuspendTargets(
+            trackedSuspended = listOf("com.whatsapp", "com.android.vending"),
+            pendingUnsuspend = listOf("com.example.pending"),
+            lockAllSuspended = listOf("com.example.fromlockall", "com.huawei.appmarket"),
+            serverTrackedSuspended = listOf("com.example.servertracked", "com.hihonor.appmarket"),
+            osSuspendedCandidates = listOf("com.example.orphaned", "com.supercell.clashroyale"),
+            desiredLocked = setOf("com.supercell.clashroyale"),
+        )
+
+        assertEquals(
+            listOf(
+                "com.whatsapp",
+                "com.example.pending",
+                "com.example.fromlockall",
+                "com.example.servertracked",
+                "com.example.orphaned",
+            ),
+            targets,
+        )
+        assertFalse("com.supercell.clashroyale" in targets)
+        for (store in LockAllPackages.APP_STORE_PACKAGES) {
+            assertFalse(store in targets, "store $store must never be in restore unsuspend targets")
+        }
+    }
+
+    @Test
+    fun enforcementOffUnsuspendTargetsExcludesAllStorePackages() {
+        assertEquals(
+            setOf("com.android.vending", "com.huawei.appmarket", "com.hihonor.appmarket"),
+            LockAllPackages.APP_STORE_PACKAGES,
+        )
+        val targets = LockAllRestore.selectEnforcementOffUnsuspendTargets(
+            trackedSuspended = listOf("com.google.android.youtube", "com.android.vending"),
+            pendingUnsuspend = listOf("com.instagram.android"),
+            lockAllSuspended = listOf("com.whatsapp", "com.huawei.appmarket"),
+            serverTrackedSuspended = listOf("com.hihonor.appmarket", "com.supercell.clashroyale"),
+            osSuspendedCandidates = listOf("com.example.orphaned", "com.android.vending"),
+        )
+
+        assertEquals(
+            listOf(
+                "com.google.android.youtube",
+                "com.instagram.android",
+                "com.whatsapp",
+                "com.supercell.clashroyale",
+                "com.example.orphaned",
+            ),
+            targets,
+        )
+        assertFalse("com.android.vending" in targets)
+        assertFalse("com.huawei.appmarket" in targets)
+        assertFalse("com.hihonor.appmarket" in targets)
+    }
+
+    @Test
+    fun dumpsysPackageSuspensionParserScopesToUserZero() {
+        val user0Suspended = """
+            Packages:
+              Package [com.example.app] (abc123):
+                User 0: ceDataInode=10 installed=true hidden=false suspended=true distractionFlags=0 stopped=true
+                  suspendParams:
+                    com.android.shell:
+                User 10: ceDataInode=20 installed=true hidden=false suspended=false
+        """.trimIndent()
+        assertTrue(LockAllRestore.isPackageSuspendedInDumpsys(user0Suspended, userId = 0))
+        assertFalse(LockAllRestore.isPackageSuspendedInDumpsys(user0Suspended, userId = 10))
+
+        val onlyOtherUserSuspended = """
+            Packages:
+              Package [com.example.app] (abc123):
+                User 0: ceDataInode=10 installed=true hidden=false suspended=false
+                User 999: ceDataInode=20 installed=true hidden=false suspended=true
+        """.trimIndent()
+        assertFalse(LockAllRestore.isPackageSuspendedInDumpsys(onlyOtherUserSuspended, userId = 0))
+        assertTrue(LockAllRestore.isPackageSuspendedInDumpsys(onlyOtherUserSuspended, userId = 999))
+
+        val oemSingleBlock = "packageName=com.example.app suspended=true"
+        assertTrue(LockAllRestore.isPackageSuspendedInDumpsys(oemSingleBlock, userId = 0))
+        assertFalse(LockAllRestore.isPackageSuspendedInDumpsys("Unable to find package: com.example.missing", userId = 0))
     }
 }
