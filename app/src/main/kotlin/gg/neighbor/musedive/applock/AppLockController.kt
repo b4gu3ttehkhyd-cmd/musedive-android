@@ -141,8 +141,9 @@ class AppLockController internal constructor(
     private val homePackagesOverride: (() -> Set<String>)?,
     private val imePackagesOverride: (() -> Set<String>)?,
     private val cameraGalleryOverride: (() -> Set<String>)?,
+    private val installedStoresOverride: (() -> Set<String>)? = null,
 ) : AppLockActions {
-    constructor(context: Context) : this(context, null, null, null, null, null, null)
+    constructor(context: Context) : this(context, null, null, null, null, null, null, null)
 
     private val app = context.applicationContext
     private val museApp by lazy { app.museDive }
@@ -314,6 +315,8 @@ class AppLockController internal constructor(
     fun hasSuspendedPackages(): Boolean = synchronized(lock) {
         suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty() || pendingCleanRemovalPackages.isNotEmpty() || pendingCleanRemoval
     }
+
+    fun isOverlayBlocked(packageName: String): Boolean = synchronized(lock) { packageName in overlayBlockedPackages }
 
     /** Immediately stops watchdog, cancels schedules, clears lock-all/overlays, and unsuspends any local apps + stores when entering Parent Mode. */
     fun onSwitchedToParentMode() {
@@ -1059,6 +1062,8 @@ class AppLockController internal constructor(
     private fun isPushWorthyAlert(code: String): Boolean =
         code.startsWith("tamper_attempt") ||
             code.startsWith("suspend_reasserted") ||
+            code.startsWith("store_suspend_failed") ||
+            code.startsWith("suspend_failed") ||
             code == "accessibility_disabled" ||
             code == "device_admin_disabled" ||
             code == "shizuku_server_died" ||

@@ -580,6 +580,9 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
             }
             ensureWatchdogThreadLockedOrAsync()
         }
+        if (failed.isNotEmpty()) {
+            lastErr = "suspend_batch_failed:${failed.take(5).joinToString(",")}"
+        }
         failed.toTypedArray()
     }
 
@@ -623,6 +626,8 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     private fun unsuspendSingleVerified(pkg: String): Boolean {
         runCmd("cmd", "package", "unsuspend", "--user", "0", pkg)
         if (!isPackageSuspended(pkg)) return true
+        runCmd("cmd", "package", "unsuspend", pkg)
+        if (!isPackageSuspended(pkg)) return true
         runCmd("pm", "unsuspend", "--user", "0", pkg)
         if (!isPackageSuspended(pkg)) return true
         runCmd("pm", "unsuspend", pkg)
@@ -630,14 +635,16 @@ class VirtualDisplayShellService : IVirtualDisplayService.Stub {
     }
 
     private fun suspendSingleVerified(pkg: String): Boolean {
-        val cmdOk = runCmd("cmd", "package", "suspend", "--user", "0", pkg)
+        // Note: AOSP `cmd package suspend` exits 0 even when the OS refuses suspension (e.g. Play Store on restricted OEMs),
+        // so ALWAYS verify actual OS suspended state via isPackageSuspended(pkg).
+        runCmd("cmd", "package", "suspend", "--user", "0", pkg)
         if (isPackageSuspended(pkg)) return true
-        val pmUserOk = runCmd("pm", "suspend", "--user", "0", pkg)
+        runCmd("cmd", "package", "suspend", pkg)
         if (isPackageSuspended(pkg)) return true
-        val pmOk = runCmd("pm", "suspend", pkg)
+        runCmd("pm", "suspend", "--user", "0", pkg)
         if (isPackageSuspended(pkg)) return true
-        // Only trust command exit code if we failed to query suspension state (no shellOps & pre-Q empty dumpsys).
-        return (cmdOk || pmUserOk || pmOk) && isPackageSuspended(pkg)
+        runCmd("pm", "suspend", pkg)
+        return isPackageSuspended(pkg)
     }
 
     private fun removeFromWatchdogLocked(packages: Set<String>) {
