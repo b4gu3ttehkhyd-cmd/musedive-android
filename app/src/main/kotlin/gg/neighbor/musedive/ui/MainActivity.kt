@@ -64,6 +64,12 @@ class MainActivity : ComponentActivity() {
         syncRecentsExclusion()
         museDive.appLock.maybeRebindAccessibilityAsync()
         val shizuku = museDive.virtualDisplay.refreshShizukuStatus()
+        if (museDive.appLock.hasPendingCleanRemoval() || museDive.appLock.hasSuspendedPackages()) {
+            museDive.virtualDisplay.ensureShellService()
+            if (museDive.virtualDisplay.isServerConnected) {
+                museDive.appLock.retryPendingCleanRemovalAsync()
+            }
+        }
         if (shizuku == VirtualDisplayController.ShizukuState.READY &&
             museDive.prefs.backgroundDisplay.value &&
             MuseLinkService.running.value &&
@@ -295,6 +301,10 @@ private fun Root(
             },
         )
         Screen.SERVER -> ServerPage(onBack = { screen = Screen.HOME })
-        Screen.OTHER -> OtherSettingsPage(setup = setup, onBack = { screen = Screen.HOME })
+        Screen.OTHER -> OtherSettingsPage(
+            setup = setup,
+            onOpenServer = { screen = Screen.SERVER },
+            onBack = { screen = Screen.HOME },
+        )
     }
 }

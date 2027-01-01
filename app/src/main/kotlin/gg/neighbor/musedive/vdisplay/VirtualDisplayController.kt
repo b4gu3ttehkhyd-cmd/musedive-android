@@ -59,8 +59,10 @@ class VirtualDisplayController(context: Context) {
     val density: Float = DEFAULT_DENSITY_DPI / 160f
 
     val isActive: Boolean get() = _activeDisplayId.value != null && remote != null
-    val isServerConnected: Boolean get() = remote != null
-    val isEmbeddedServer: Boolean get() = usingEmbedded && remote != null
+    val isServerConnected: Boolean
+        get() = (remote?.let(::isBinderAlive) == true) || EmbeddedServerProvider.isAlive()
+    val isEmbeddedServer: Boolean
+        get() = (usingEmbedded && remote?.let(::isBinderAlive) == true) || EmbeddedServerProvider.isAlive()
     val isExternalShizukuInstalled: Boolean
         get() = runCatching { app.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE) != null }.getOrDefault(false)
 

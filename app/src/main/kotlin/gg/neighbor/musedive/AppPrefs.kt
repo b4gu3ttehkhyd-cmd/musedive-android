@@ -74,6 +74,17 @@ class AppPrefs(context: Context) {
         prefs.edit().putStringSet(APP_LOCK_PENDING_UNSUSPEND, packages.toSet()).commit()
     }
 
+    fun loadPendingCleanRemoval(): Boolean = prefs.getBoolean(APP_LOCK_PENDING_CLEAN_REMOVAL, false)
+    fun savePendingCleanRemoval(pending: Boolean) {
+        prefs.edit().putBoolean(APP_LOCK_PENDING_CLEAN_REMOVAL, pending).commit()
+    }
+
+    fun loadPendingCleanRemovalPackages(): Set<String> =
+        prefs.getStringSet(APP_LOCK_PENDING_CLEAN_REMOVAL_PACKAGES, emptySet()).orEmpty().toSet()
+    fun savePendingCleanRemovalPackages(packages: Set<String>) {
+        prefs.edit().putStringSet(APP_LOCK_PENDING_CLEAN_REMOVAL_PACKAGES, packages.toSet()).commit()
+    }
+
     private val _parentMode = MutableStateFlow(prefs.getBoolean(PARENT_MODE, false))
     /** Owner's Parent Mode: remotely monitor and control the child's MuseDive through Tofu/Muse. */
     val parentMode: StateFlow<Boolean> = _parentMode.asStateFlow()
@@ -192,6 +203,8 @@ class AppPrefs(context: Context) {
         private const val APP_LOCK_USAGE_FLOOR_JSON = "app_lock_usage_floor_json"
         private const val APP_LOCK_SUSPENDED = "app_lock_suspended"
         private const val APP_LOCK_PENDING_UNSUSPEND = "app_lock_pending_unsuspend"
+        private const val APP_LOCK_PENDING_CLEAN_REMOVAL = "app_lock_pending_clean_removal"
+        private const val APP_LOCK_PENDING_CLEAN_REMOVAL_PACKAGES = "app_lock_pending_clean_removal_packages"
         private const val APP_LOCK_ALERTS = "app_lock_alerts"
         private const val PENDING_PUSH_ALERTS = "pending_push_alerts"
         private const val APP_LOCK_LOCK_ALL_JSON = "app_lock_lock_all_json"

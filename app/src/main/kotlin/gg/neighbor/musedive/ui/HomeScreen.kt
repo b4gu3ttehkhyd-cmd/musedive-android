@@ -22,6 +22,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +46,7 @@ import gg.neighbor.musedive.ui.theme.Space
 import gg.neighbor.musedive.ui.theme.StatusRow
 import gg.neighbor.musedive.vdisplay.VirtualDisplayController.DisplayState
 import gg.neighbor.musedive.vdisplay.VirtualDisplayController.ShizukuState
+import kotlinx.coroutines.launch
 
 /** Simple home screen: easy-to-find Start/Stop button and clean menu entries into each settings page. */
 @Composable
@@ -66,6 +68,9 @@ fun HomeScreen(
     val shizukuState by app.virtualDisplay.shizuku.collectAsState()
     val embeddedRunning by app.virtualDisplay.embeddedRunning.collectAsState()
     val displayState by app.virtualDisplay.displayState.collectAsState()
+    val cleanRemovalState by app.appLock.cleanRemovalState.collectAsState()
+    val scope = rememberCoroutineScope()
+    var retryingClean by remember { mutableStateOf(false) }
     val deviceAdminActive = remember(setup) { app.appLock.isDeviceAdminActive() }
     val lockSummary = remember(setup, parentMode) { app.appLock.readLocalSummary() }
     var showServicePinDialog by remember { mutableStateOf(false) }
@@ -124,10 +129,11 @@ fun HomeScreen(
         shizukuState == ShizukuState.READY -> "Running"
         else -> "Not running — tap to start wirelessly or by USB"
     }
-    val otherSummary = if (parentMode) {
-        "Owner removal & app info"
-    } else {
-        "Uninstall lock: ${if (deviceAdminActive) "On" else "Off"}"
+    val otherSummary = when {
+        cleanRemovalState.isBlocked ->
+            "Clean removal blocked • ${cleanRemovalState.pendingPackages.size} app(s)/store(s) pending"
+        parentMode -> "Owner removal, repair & app info"
+        else -> "Uninstall lock: ${if (deviceAdminActive) "On" else "Off"} • Repair & removal"
     }
 
     if (showServicePinDialog) {
@@ -168,6 +174,50 @@ fun HomeScreen(
                     Text("Parent", style = MuseType.mono, color = Signal.hero)
                 } else if (onLockChildMode != null) {
                     Text("Owner Unlocked", style = MuseType.mono, color = Signal.stop)
+                }
+            }
+
+            if (cleanRemovalState.isBlocked) {
+                Module {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Lamp(color = Signal.stop, lit = true, size = 10.dp)
+                        Spacer(Modifier.width(Space.s))
+                        Text("Clean Removal Blocked — Apps Still Suspended", style = MuseType.phase)
+                    }
+                    Text(
+                        cleanRemovalState.message
+                            ?: "Reconnect Built-in Server (Shizuku) before uninstalling so suspended apps and app stores are not left stuck.",
+                        style = MuseType.small,
+                        color = Signal.stop,
+                    )
+                    if (cleanRemovalState.pendingPackages.isNotEmpty()) {
+                        val sample = cleanRemovalState.pendingPackages.take(5).joinToString(", ")
+                        val extra = (cleanRemovalState.pendingPackages.size - 5).coerceAtLeast(0)
+                        Text(
+                            "Pending (${cleanRemovalState.pendingPackages.size}): $sample" +
+                                if (extra > 0) " +$extra more" else "",
+                            style = MuseType.mono,
+                            color = palette.ink2,
+                        )
+                    }
+                    Key(
+                        text = "Open Built-in Server (Shizuku)",
+                        onClick = { onOpenPage(Screen.SERVER) },
+                        modifier = Modifier.fillMaxWidth(),
+                        fill = Signal.hero,
+                    )
+                    Key(
+                        text = if (retryingClean) "Retrying Unsuspend…" else "Retry Unsuspend All Now",
+                        enabled = !retryingClean,
+                        onClick = {
+                            retryingClean = true
+                            scope.launch {
+                                app.appLock.retryPendingCleanRemovalSuspend()
+                                retryingClean = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
 
@@ -272,7 +322,8 @@ fun HomeScreen(
                 HomeMenuRow(
                     title = "Other Settings",
                     summary = otherSummary,
-                    ok = parentMode || deviceAdminActive,
+                    ok = !cleanRemovalState.isBlocked && (parentMode || deviceAdminActive),
+                    alert = cleanRemovalState.isBlocked,
                     onClick = { onOpenPage(Screen.OTHER) },
                 )
             }

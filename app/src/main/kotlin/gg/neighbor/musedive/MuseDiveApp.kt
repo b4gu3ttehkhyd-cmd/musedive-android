@@ -35,8 +35,12 @@ class MuseDiveApp : Application() {
             }
         }
         virtualDisplay.onServerLost = { appLock.onServerLost(it) }
-        if (!prefs.parentMode.value && appLock.isEnabled()) {
+        val needsCleanRecovery = appLock.hasPendingCleanRemoval() || appLock.hasSuspendedPackages()
+        if ((!prefs.parentMode.value && appLock.isEnabled()) || needsCleanRecovery) {
             virtualDisplay.ensureShellService()
+        }
+        if (needsCleanRecovery) {
+            appLock.retryPendingCleanRemovalAsync()
         }
     }
 }
