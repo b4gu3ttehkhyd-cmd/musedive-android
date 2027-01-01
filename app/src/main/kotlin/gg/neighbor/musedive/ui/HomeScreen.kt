@@ -65,6 +65,7 @@ fun HomeScreen(
     val backgroundDisplay by app.prefs.backgroundDisplay.collectAsState()
     val parentMode by app.prefs.parentMode.collectAsState()
     val parentAlerts by app.parentSync.unreadAlerts.collectAsState()
+    val parentChildPresence by app.parentSync.childPresence.collectAsState()
     val shizukuState by app.virtualDisplay.shizuku.collectAsState()
     val embeddedRunning by app.virtualDisplay.embeddedRunning.collectAsState()
     val displayState by app.virtualDisplay.displayState.collectAsState()
@@ -125,8 +126,8 @@ fun HomeScreen(
         }
     }
     val parentSummary = when {
-        parentMode && parentAlerts > 0 -> "On • $parentAlerts new alerts (PIN required)"
-        parentMode -> "On • Open Parent Dashboard (PIN required)"
+        parentMode && parentAlerts > 0 -> "Child ${parentChildPresence.statusLabel} • $parentAlerts new alerts"
+        parentMode -> "Child ${parentChildPresence.statusLabel} • Open Parent Dashboard"
         else -> "Off (Child phone • PIN required)"
     }
     val serverSummary = when {
