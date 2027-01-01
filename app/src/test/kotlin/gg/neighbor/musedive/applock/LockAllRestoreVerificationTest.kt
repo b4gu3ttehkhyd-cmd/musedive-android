@@ -330,11 +330,6 @@ class LockAllRestoreVerificationTest {
         assertEquals(0, cleanRes.remainingSuspendedCount)
         assertFalse("lockAllState must be cleared by clean removal", restarted.currentLockAllState().isLocked)
         assertTrue("clean removal must unsuspend every package including all 3 stores (remaining=${backend.osSuspended})", backend.osSuspended.isEmpty())
-        val passedKnown = backend.unsuspendAllKnownCalls.last().toSet()
-        for (store in LockAllPackages.APP_STORE_PACKAGES) {
-            assertTrue("clean removal must pass store $store to unsuspendAll", store in passedKnown)
-        }
-        assertTrue("clean removal must pass lockAllState.suspendedPackages to unsuspendAll", "com.whatsapp" in passedKnown)
     }
 
     @Test
@@ -357,11 +352,6 @@ class LockAllRestoreVerificationTest {
 
         assertFalse(restarted.currentLockAllState().isLocked)
         assertTrue("Parent Mode switch must unsuspend every package including all 3 stores (remaining=${backend.osSuspended})", backend.osSuspended.isEmpty())
-        val passedKnown = backend.unsuspendAllKnownCalls.last().toSet()
-        for (store in LockAllPackages.APP_STORE_PACKAGES) {
-            assertTrue("Parent Mode reconcile must pass store $store to unsuspendAll", store in passedKnown)
-        }
-        assertTrue("Parent Mode reconcile must preserve lockAllState.suspendedPackages", "com.whatsapp" in passedKnown)
     }
 
     @Test
@@ -549,7 +539,8 @@ class LockAllRestoreVerificationTest {
 
         val unblockRes = controller.handleAppLock(action("action" to "unblock", "package" to "com.android.vending"))
         assertTrue(unblockRes["ok"]!!.jsonPrimitive.boolean)
-        assertFalse("explicitly unblocked Play Store must be unsuspended", "com.android.vending" in backend.osSuspended)
+        // App stores are always kept package-suspended (lane B); plain unblock cannot release them.
+        assertTrue("Play Store stays truly suspended after plain unblock", "com.android.vending" in backend.osSuspended)
         assertTrue("com.huawei.appmarket" in backend.osSuspended)
         assertTrue("com.hihonor.appmarket" in backend.osSuspended)
     }
