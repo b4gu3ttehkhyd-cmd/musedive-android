@@ -289,6 +289,10 @@ class AppLockController internal constructor(
     /** Immediately stops watchdog, cancels schedules, clears lock-all/overlays, and unsuspends any local apps when entering Parent Mode. */
     fun onSwitchedToParentMode() {
         synchronized(lock) {
+            if (lockAllState.suspendedPackages.isNotEmpty()) {
+                pendingUnsuspend += lockAllState.suspendedPackages
+                persistSuspensionStateLocked()
+            }
             lockAllState = LockAllState()
             persistLockAllLocked()
         }
@@ -548,10 +552,21 @@ class AppLockController internal constructor(
         val hadSuspended: Boolean
         synchronized(lock) {
             policy = policy.copy(enabled = false, hideFromRecents = false)
-            hadSuspended = suspendedPackages.isNotEmpty() || pendingUnsuspend.isNotEmpty()
-            knownSuspended = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
+            hadSuspended = suspendedPackages.isNotEmpty() ||
+                pendingUnsuspend.isNotEmpty() ||
+                lockAllState.suspendedPackages.isNotEmpty()
+            knownSuspended = (
+                suspendedPackages +
+                    pendingUnsuspend +
+                    lockAllState.suspendedPackages +
+                    policy.rules.keys +
+                    AppLockPolicy.YOUTUBE_PACKAGE +
+                    LockAllPackages.APP_STORE_PACKAGES
+                ).distinct()
+            lockAllState = LockAllState()
             overlayBlockedPackages.clear()
             persistPolicyLocked()
+            persistLockAllLocked()
         }
         val serverUp = vd.isServerConnected
         if (serverUp) {
@@ -583,7 +598,15 @@ class AppLockController internal constructor(
         val toUnsuspend: List<String>
         synchronized(lock) {
             policy = policy.copy(enabled = false, hideFromRecents = false)
-            toUnsuspend = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
+            toUnsuspend = (
+                suspendedPackages +
+                    pendingUnsuspend +
+                    lockAllState.suspendedPackages +
+                    policy.rules.keys +
+                    AppLockPolicy.YOUTUBE_PACKAGE +
+                    LockAllPackages.APP_STORE_PACKAGES
+                ).distinct()
+            lockAllState = LockAllState()
             suspendedPackages.clear()
             pendingUnsuspend.clear()
             overlayBlockedPackages.clear()
@@ -1846,6 +1869,10 @@ class AppLockController internal constructor(
             return failed
         }
         val stillSuspended = vd.filterSuspendedPackages(claimedOk)
+        if (!vd.isServerConnected) {
+            failed += claimedOk
+            return failed
+        }
         for (pkg in stillSuspended) {
             if (!vd.isServerConnected) {
                 failed += pkg
@@ -2049,7 +2076,14 @@ class AppLockController internal constructor(
         if (isParentDevice()) {
             val toUnsuspend: List<String>
             synchronized(lock) {
-                toUnsuspend = (suspendedPackages + pendingUnsuspend + policy.rules.keys + AppLockPolicy.YOUTUBE_PACKAGE).distinct()
+                toUnsuspend = (
+                    suspendedPackages +
+                        pendingUnsuspend +
+                        lockAllState.suspendedPackages +
+                        policy.rules.keys +
+                        AppLockPolicy.YOUTUBE_PACKAGE +
+                        LockAllPackages.APP_STORE_PACKAGES
+                    ).distinct()
                 overlayBlockedPackages.clear()
                 if (usageByPackage.isNotEmpty() || usageBaselineByPackage.isNotEmpty() || usageFloorByPackage.isNotEmpty()) {
                     usageByPackage.clear()
